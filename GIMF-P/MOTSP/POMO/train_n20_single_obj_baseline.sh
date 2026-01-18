@@ -10,6 +10,10 @@
 # - NO edge-aware auxiliary losses (无辅助损失)
 # - NO edge head / edge bias (无Edge预测头)
 #
+# Available regions:
+#   hangzhou (杭州), shanghai (上海), chongqing (重庆), chengdu (成都),
+#   lasa (拉萨), xian (西安), shenyang (沈阳), hegang (鹤岗), all
+#
 # Usage:
 #   ./train_n20_single_obj_baseline.sh           # Use default GPU 0
 #   ./train_n20_single_obj_baseline.sh 1         # Use GPU 1
@@ -17,11 +21,44 @@
 ##########################################################################################
 
 #=============================================================================
+# Environment Setup (环境激活)
+#=============================================================================
+# 激活 conda 环境 torch_cuda
+if [ -f "$(conda info --base)/etc/profile.d/conda.sh" ]; then
+    source "$(conda info --base)/etc/profile.d/conda.sh"
+    conda activate torch_cuda
+    echo "Activated conda environment: torch_cuda"
+else
+    echo "Warning: conda.sh not found. Trying direct activation..."
+    conda activate torch_cuda || {
+        echo "Error: Failed to activate torch_cuda environment"
+        echo "Please ensure conda is initialized and torch_cuda environment exists"
+        exit 1
+    }
+fi
+
+# 验证 Python 环境
+PYTHON_ENV=$(python -c "import sys; print(sys.executable)" 2>/dev/null)
+if [ $? -eq 0 ]; then
+    echo "Using Python: $PYTHON_ENV"
+else
+    echo "Error: Failed to verify Python environment"
+    exit 1
+fi
+
+#=============================================================================
 # Configurable Parameters - BASELINE (修改这里的参数即可)
 #=============================================================================
 
 # Basic settings
 GPU=${1:-0}                     # GPU device number
+
+# Dataset settings - 选择训练地区
+# Available: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all
+# Default: 6个城市 (排除拉萨和鹤岗，因为路网结构差异较大)
+REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
+TRAIN_FOLDERS="04-15"           # Training folder range (12 locations per region)
+TEST_FOLDERS="00-03"            # Test folder range (4 locations per region)
 
 # Training settings
 EPOCHS=200                      # Number of training epochs
@@ -69,6 +106,11 @@ echo "MOTSP N20 Single Objective Training - BASELINE"
 echo "=============================================="
 echo "GPU Device: $GPU"
 echo ""
+echo "Dataset Configuration:"
+echo "  - regions: $REGIONS"
+echo "  - train_folders: $TRAIN_FOLDERS"
+echo "  - test_folders: $TEST_FOLDERS"
+echo ""
 echo "Environment Configuration (BASELINE):"
 echo "  - problem_size: 20"
 echo "  - pomo_size: 20"
@@ -109,6 +151,9 @@ cd "$(dirname "$0")"
 echo "Starting BASELINE training..."
 CMD="python train_motsp_n20_single_obj.py \
     --gpu $GPU \
+    --regions $REGIONS \
+    --train_folders $TRAIN_FOLDERS \
+    --test_folders $TEST_FOLDERS \
     --epochs $EPOCHS \
     --batch_size $BATCH_SIZE \
     --lr $LEARNING_RATE \

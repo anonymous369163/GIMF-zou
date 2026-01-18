@@ -1,6 +1,8 @@
 ##########################################################################################
 # Machine Environment Config
 import argparse
+import glob
+import os
 
 # Parse command line arguments
 parser = argparse.ArgumentParser(description='Train MOTSP with single objective')
@@ -15,6 +17,16 @@ parser.add_argument('--batch_size', type=int, default=64, help='Training batch s
 parser.add_argument('--lr', type=float, default=1e-4, help='Learning rate (default: 1e-4)')
 parser.add_argument('--seed', type=int, default=1234, help='Random seed (default: 1234)')
 parser.add_argument('--validation_interval', type=int, default=10, help='Validate every N epochs (default: 10, 0 to disable)')
+
+# Dataset settings
+parser.add_argument('--dataset_root', type=str, default='../../../MMDataset/Gen_dataset',
+                    help='Root directory of dataset (default: ../../../MMDataset/Gen_dataset)')
+parser.add_argument('--regions', type=str, default='hangzhou',
+                    help='Comma-separated list of regions to use. Options: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all (default: hangzhou)')
+parser.add_argument('--train_folders', type=str, default='04-15',
+                    help='Training folder range, e.g., "04-15" means folders 04 to 15 (default: 04-15)')
+parser.add_argument('--test_folders', type=str, default='00-03',
+                    help='Test folder range for validation, e.g., "00-03" means folders 00 to 03 (default: 00-03)')
 
 # Environment settings
 parser.add_argument('--use_basemap', type=int, default=1, help='Use basemap as additional channel (default: 1)')
@@ -40,6 +52,116 @@ parser.add_argument('--edge_rank_enable', type=int, default=1, help='Enable edge
 parser.add_argument('--edge_rank_weight', type=float, default=0.1, help='Edge ranking loss weight (default: 0.1)')
 
 args = parser.parse_args()
+
+##########################################################################################
+# Region name to coordinate mapping
+REGION_MAPPING = {
+    'hangzhou': '30.256330_120.159448',    # 杭州
+    'shanghai': '31.240186_121.496062',    # 上海
+    'chongqing': '29.558731_106.522964',   # 重庆
+    'chengdu': '30.657398_104.065859',     # 成都
+    'lasa': '29.657377_91.117333',         # 拉萨
+    'xian': '34.269888_108.947180',        # 西安
+    'shenyang': '41.796906_123.410659',    # 沈阳
+    'hegang': '47.332394_130.278898',      # 鹤岗
+}
+
+# Reverse mapping for display
+COORD_TO_NAME = {v: k for k, v in REGION_MAPPING.items()}
+
+def parse_folder_range(range_str):
+    """Parse folder range string like '04-15' to list of folder indices"""
+    if '-' in range_str:
+        start, end = range_str.split('-')
+        return list(range(int(start), int(end) + 1))
+    else:
+        # Single folder or comma-separated list
+        return [int(x) for x in range_str.split(',')]
+
+def get_selected_regions(regions_arg):
+    """Parse regions argument and return list of region coordinates"""
+    regions_arg = regions_arg.lower().strip()
+    
+    if regions_arg == 'all':
+        return list(REGION_MAPPING.values())
+    
+    selected = []
+    for region in regions_arg.split(','):
+        region = region.strip()
+        if region in REGION_MAPPING:
+            selected.append(REGION_MAPPING[region])
+        elif region in REGION_MAPPING.values():
+            # Already a coordinate string
+            selected.append(region)
+        else:
+            raise ValueError(f"Unknown region: {region}. Available: {list(REGION_MAPPING.keys())} or 'all'")
+    
+    return selected
+
+def build_datasets_from_regions(dataset_root, regions, folder_indices):
+    """
+    Build DATASETS list by scanning specified regions and folders.
+    
+    Args:
+        dataset_root: Root directory of the dataset (e.g., ../../../MMDataset/Gen_dataset)
+        regions: List of region coordinate strings (e.g., ['30.256330_120.159448'])
+        folder_indices: List of folder indices to include (e.g., [4, 5, 6, ...])
+    
+    Returns:
+        List of dataset configurations
+    """
+    datasets = []
+    
+    for region_coord in regions:
+        region_path = os.path.join(dataset_root, region_coord)
+        
+        if not os.path.exists(region_path):
+            print(f"Warning: Region path does not exist: {region_path}")
+            continue
+        
+        # Scan all subfolders in this region
+        subfolders = sorted(glob.glob(os.path.join(region_path, '*_*_*_*')))
+        
+        for subfolder in subfolders:
+            folder_name = os.path.basename(subfolder)
+            
+            # Extract folder index (first two digits)
+            try:
+                folder_idx = int(folder_name.split('_')[0])
+            except (ValueError, IndexError):
+                continue
+            
+            # Check if this folder should be included
+            if folder_idx not in folder_indices:
+                continue
+            
+            # Find npz and basemap files
+            npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
+            
+            if not npz_files or not basemap_files:
+                print(f"Warning: Missing files in {subfolder}")
+                continue
+            
+            # Extract location info from folder name for dataset name
+            parts = folder_name.split('_')
+            if len(parts) >= 3:
+                lat, lon = parts[1], parts[2]
+                loc_name = f"loc_{lat}_{lon}"
+            else:
+                loc_name = folder_name
+            
+            # Add region prefix to distinguish same locations from different regions
+            region_name = COORD_TO_NAME.get(region_coord, region_coord[:10])
+            
+            datasets.append({
+                'name': f'{region_name}_{loc_name}',
+                'npz_path': npz_files[0],
+                'basemap_path': basemap_files[0],
+                'region': region_coord,
+            })
+    
+    return datasets
 
 DEBUG_MODE = args.debug
 USE_CUDA = not DEBUG_MODE
@@ -69,73 +191,47 @@ from MOTSPTrainer import TSPTrainer as Trainer
 
 # Multi-dataset configuration
 # Each dataset entry contains: name, npz_path, basemap_path
-# Using new dataset from MMDataset/30.256330_120.159448
-# Dataset structure: MMDataset/30.256330_120.159448/xx_lat_lon_radius/distance_dataset_train_*.npz
-# Training set: 12 locations (75% of 16 total locations)
-# Test set: 4 locations (25% of 16 total locations) - reserved for testing (folders 00-03)
-DATASETS = [
-    # Training locations (folders 04-15)
-    {
-        'name': 'loc_30.283276_120.065850',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/04_30.283276_120.065850_3000.0/distance_dataset_train_30.283276_120.065850_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/04_30.283276_120.065850_3000.0/mask_prob_30.283276_120.065850_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.283276_120.128249',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/05_30.283276_120.128249_3000.0/distance_dataset_train_30.283276_120.128249_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/05_30.283276_120.128249_3000.0/mask_prob_30.283276_120.128249_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.283276_120.190647',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/06_30.283276_120.190647_3000.0/distance_dataset_train_30.283276_120.190647_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/06_30.283276_120.190647_3000.0/mask_prob_30.283276_120.190647_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.283276_120.253046',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/07_30.283276_120.253046_3000.0/distance_dataset_train_30.283276_120.253046_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/07_30.283276_120.253046_3000.0/mask_prob_30.283276_120.253046_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.229377_120.065850',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/08_30.229377_120.065850_3000.0/distance_dataset_train_30.229377_120.065850_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/08_30.229377_120.065850_3000.0/mask_prob_30.229377_120.065850_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.229377_120.128249',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/09_30.229377_120.128249_3000.0/distance_dataset_train_30.229377_120.128249_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/09_30.229377_120.128249_3000.0/mask_prob_30.229377_120.128249_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.229377_120.190647',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/10_30.229377_120.190647_3000.0/distance_dataset_train_30.229377_120.190647_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/10_30.229377_120.190647_3000.0/mask_prob_30.229377_120.190647_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.229377_120.253046',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/11_30.229377_120.253046_3000.0/distance_dataset_train_30.229377_120.253046_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/11_30.229377_120.253046_3000.0/mask_prob_30.229377_120.253046_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.175448_120.065850',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/12_30.175448_120.065850_3000.0/distance_dataset_train_30.175448_120.065850_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/12_30.175448_120.065850_3000.0/mask_prob_30.175448_120.065850_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.175448_120.128249',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/13_30.175448_120.128249_3000.0/distance_dataset_train_30.175448_120.128249_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/13_30.175448_120.128249_3000.0/mask_prob_30.175448_120.128249_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.175448_120.190647',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/14_30.175448_120.190647_3000.0/distance_dataset_train_30.175448_120.190647_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/14_30.175448_120.190647_3000.0/mask_prob_30.175448_120.190647_3000.0_z16.tif',
-    },
-    {
-        'name': 'loc_30.175448_120.253046',
-        'npz_path': '../../../MMDataset/30.256330_120.159448/15_30.175448_120.253046_3000.0/distance_dataset_train_30.175448_120.253046_3000.0_p20.npz',
-        'basemap_path': '../../../MMDataset/30.256330_120.159448/15_30.175448_120.253046_3000.0/mask_prob_30.175448_120.253046_3000.0_z16.tif',
-    },
-]
+# Dataset structure: MMDataset/Gen_dataset/{region_coord}/xx_lat_lon_radius/distance_dataset_train_*.npz
+# 
+# Available regions:
+#   hangzhou  (30.256330_120.159448) - 杭州
+#   shanghai  (31.240186_121.496062) - 上海
+#   chongqing (29.558731_106.522964) - 重庆
+#   chengdu   (30.657398_104.065859) - 成都
+#   lasa      (29.657377_91.117333)  - 拉萨
+#   xian      (34.269888_108.947180) - 西安
+#   shenyang  (41.796906_123.410659) - 沈阳
+#   hegang    (47.332394_130.278898) - 鹤岗
+#
+# Each region has 16 subfolders (00-15), typically:
+#   Training set: folders 04-15 (12 locations, 75%)
+#   Test set: folders 00-03 (4 locations, 25%)
+
+# Parse selected regions and folder ranges
+selected_regions = get_selected_regions(args.regions)
+train_folder_indices = parse_folder_range(args.train_folders)
+
+# Build datasets dynamically from selected regions
+DATASETS = build_datasets_from_regions(
+    dataset_root=args.dataset_root,
+    regions=selected_regions,
+    folder_indices=train_folder_indices
+)
+
+# Print dataset summary
+print(f"\n{'='*60}")
+print(f"Dataset Configuration:")
+print(f"  Dataset root: {args.dataset_root}")
+print(f"  Selected regions: {args.regions}")
+print(f"  Regions resolved: {[COORD_TO_NAME.get(r, r) for r in selected_regions]}")
+print(f"  Training folders: {args.train_folders} -> {train_folder_indices}")
+print(f"  Total training locations: {len(DATASETS)}")
+if DATASETS:
+    print(f"  Sample dataset entry: {DATASETS[0]['name']}")
+print(f"{'='*60}\n")
+
+if not DATASETS:
+    raise ValueError(f"No datasets found! Check dataset_root and regions settings.")
 
 env_params = {
     'problem_size': 20,
@@ -284,15 +380,29 @@ def _get_dataset_names():
     if env_params.get('use_custom_dataset', False):
         datasets = env_params.get('datasets', [])
         if datasets:
-            # Use dataset count and short source identifier to avoid long paths
+            # Count total locations
             num_datasets = len(datasets)
-            # Extract source identifier from first dataset path
-            first_path = datasets[0].get('npz_path', '')
-            if '30.256330_120.159448' in first_path:
-                source_id = 'newdata'  # Short identifier for new dataset
+            
+            # Get unique regions from datasets
+            regions = set()
+            for ds in datasets:
+                region = ds.get('region', '')
+                if region:
+                    region_name = COORD_TO_NAME.get(region, region[:8])
+                    regions.add(region_name)
+            
+            # Create region identifier
+            if len(regions) == 1:
+                region_id = list(regions)[0]
+            elif len(regions) == len(REGION_MAPPING):
+                region_id = 'all'
             else:
-                source_id = 'custom'
-            return f'{num_datasets}loc_{source_id}'
+                # Use abbreviated names for multiple regions
+                region_id = '+'.join(sorted(regions)[:3])
+                if len(regions) > 3:
+                    region_id += f'+{len(regions)-3}more'
+            
+            return f'{num_datasets}loc_{region_id}'
         return 'custom'
     return 'random'
 

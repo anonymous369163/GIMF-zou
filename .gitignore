@@ -27,3 +27,7 @@ profiler_logs/
 **/basemap_cache/
 **/*_cache/
 /GIMF-P/MOTSP/backup
+/MMDataset/Gen_dataset
+/CLIP_model
+/GIMF-P/MOTSP/POMO/backup
+.cursor/skills/env-infor/SKILL.md
