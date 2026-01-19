@@ -332,7 +332,11 @@ class TSP_Encoder(nn.Module):
 
         coord_dim = 2 * num_objectives
         self.embedding = nn.Linear(coord_dim, embedding_dim)
-        self.embedding_patch = PatchEmbedding(**model_params)
+        self.pretrained_satdino = bool(model_params.get('pretrained_satdino', False))
+        if self.pretrained_satdino:
+            self.embedding_patch = SatDINOPatchEmbedding(**model_params)
+        else:
+            self.embedding_patch = PatchEmbedding(**model_params)
         self.layers = nn.ModuleList([EncoderLayer(**model_params) for _ in range(encoder_layer_num - fusion_layer_num)])
         self.layers_img = nn.ModuleList([EncoderLayer(**model_params) for _ in range(encoder_layer_num - fusion_layer_num)])
         self.fusion_layers = nn.ModuleList([EncoderFusionLayer(**model_params) for _ in range(fusion_layer_num)])
@@ -671,3 +675,162 @@ class Feed_Forward_Module(nn.Module):
 
     def forward(self, input1):
         return self.W2(F.relu(self.W1(input1)))
+
+ 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import sys
+import os
+
+# Add SatDINO parent directory to path so 'satdino' module can be found
+satdino_parent_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../SatDINO/SatDINO-main"))
+if satdino_parent_path not in sys.path:
+    sys.path.insert(0, satdino_parent_path)
+try:
+    from satdino.vision_transformer_satdino import vit_small
+    SATDINO_AVAILABLE = True
+except ImportError:
+    SATDINO_AVAILABLE = False
+    vit_small = None  # Will raise error if used when not available
+
+class SatDINOBackboneHook(nn.Module):
+    """
+    用 hook 抓某个 transformer block 的 tokens 输出。
+    """
+    def __init__(self, ckpt_path: str, device: torch.device,
+                 layer_idx: int = -1, freeze: bool = True):
+        super().__init__()
+        if not SATDINO_AVAILABLE:
+            raise ImportError("SatDINO module not available. Please ensure SatDINO is properly installed.")
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        self.backbone = vit_small(patch_size=16)
+        self.backbone.load_state_dict(ckpt["teacher"], strict=True)
+
+        self.layer_idx = layer_idx if layer_idx >= 0 else (len(self.backbone.blocks) - 1)
+        self._cache = {}
+        self._hook = self.backbone.blocks[self.layer_idx].register_forward_hook(self._hook_fn)
+
+        if freeze:
+            for p in self.backbone.parameters():
+                p.requires_grad = False
+
+        self.backbone.to(device)
+
+    def _hook_fn(self, module, inp, out):
+        # out: [B, 1+N, C]
+        self._cache["tokens"] = out
+
+    def forward(self, x):
+        self._cache.clear()
+        _ = self.backbone(x)
+        return self._cache["tokens"]  # [B, 1+N, C]
+
+
+class SatDINOPatchEmbedding(nn.Module):
+    """
+    用 SatDINO 替代原 PatchEmbedding：
+    输出 (B, num_patches, embedding_dim) 以兼容你现有 layers_img / fusion / decoder。
+    """
+    def __init__(self, **model_params):
+        super().__init__()
+        self.model_params = model_params
+
+        self.img_size = int(model_params["img_size"])
+        self.patch_size = int(model_params["patch_size"])
+        self.embed_dim = int(model_params["embedding_dim"])
+
+        # 你 decoder 里用这个算 num_patches，因此这里也必须对齐
+        self.patches = self.img_size // self.patch_size  # p
+        self.num_patches = self.patches * self.patches
+
+        # --- SatDINO 配置 ---
+        ckpt_path = model_params.get("satdino_ckpt_path", None)
+        if ckpt_path is None:
+            raise ValueError("Please set model_params['satdino_ckpt_path'] to your satdino .pth checkpoint.")
+
+        layer_idx = int(model_params.get("satdino_layer_idx", -1))
+        freeze = bool(model_params.get("satdino_freeze", True))
+
+        # 归一化（建议你把你数据集统计的 mean/std 填进 model_params）
+        mean = model_params.get("satdino_mean", (0.485, 0.456, 0.406))
+        std = model_params.get("satdino_std", (0.229, 0.224, 0.225))
+        self.register_buffer("mean", torch.tensor(mean).view(1,3,1,1), persistent=False)
+        self.register_buffer("std", torch.tensor(std).view(1,3,1,1), persistent=False)
+
+        # 注意：这里不在 init 里拿 device，forward 时用输入的 device
+        self._ckpt_path = ckpt_path
+        self._layer_idx = layer_idx
+        self._freeze = freeze
+        self.sat = None  # lazy init
+
+        # SatDINO vit_small embed_dim=384
+        self.sat_dim = 384
+        self.proj = nn.Linear(self.sat_dim, self.embed_dim)
+
+        # 保留你原来的 position_proj（很推荐）
+        self.position_proj = nn.Sequential(
+            nn.Linear(2, self.embed_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.embed_dim, self.embed_dim)
+        )
+
+        # 用于把 SatDINO 的 patch 网格自适应到 (p,p)
+        self.pool = nn.AdaptiveAvgPool2d((self.patches, self.patches))
+
+    def _lazy_build(self, device):
+        if self.sat is None:
+            self.sat = SatDINOBackboneHook(
+                ckpt_path=self._ckpt_path,
+                device=device,
+                layer_idx=self._layer_idx,
+                freeze=self._freeze
+            )
+
+    def forward(self, x):
+        """
+        x: (B, C, H, W) 期望 C=3（若不是，建议你在数据侧/前处理先改成 3）
+        return: (B, p*p, embedding_dim)
+        """
+        self._lazy_build(x.device)
+
+        # 1) 可选：把输入 resize 到 SatDINO 更熟悉的尺度（你也可以在数据管道里做）
+        # 这里不强制 224，直接让 backbone 处理；若其内部不支持插值 pos embed，
+        # 你就把 img_size 设成 224 或在数据侧 resize 到 224。
+        # x = F.interpolate(x, size=(224,224), mode="bilinear", align_corners=False)
+
+        # 2) 归一化到 SatDINO 训练分布
+        x = (x - self.mean) / (self.std + 1e-6)
+
+        # 3) 取中间层 tokens: [B, 1+N, 384]
+        tokens = self.sat(x)
+
+        # 4) 去掉 CLS -> patch tokens [B, N, 384]
+        patch = tokens[:, 1:, :]
+
+        # 5) reshape 成 feature map [B, 384, Ht, Wt]
+        B, N, C = patch.shape
+        s = int(N ** 0.5)
+        if s * s != N:
+            raise ValueError(f"SatDINO patch tokens N={N} is not square; cannot reshape.")
+        fmap = patch.transpose(1, 2).contiguous().view(B, C, s, s)
+
+        # 6) 自适应池化到 (p,p)，确保 num_patches 对齐 decoder 的计算
+        fmap = self.pool(fmap)  # [B,384,p,p]
+
+        # 7) flatten 回 tokens [B, p*p, 384] -> proj -> [B, p*p, E]
+        patch2 = fmap.flatten(2).transpose(1, 2).contiguous()  # [B,p*p,384]
+        out = self.proj(patch2)  # [B,p*p,E]
+
+        # 8) 加回空间位置编码（与你原 PatchEmbedding 一致）
+        device = x.device
+        grid_x, grid_y = torch.meshgrid(
+            torch.arange(self.patches, device=device),
+            torch.arange(self.patches, device=device),
+            indexing='ij'
+        )
+        xy = torch.stack([grid_x, grid_y], dim=-1).reshape(1, -1, 2).float()
+        xy = xy / max(1, (self.patches - 1))
+        out = out + self.position_proj(xy)
+
+        return out

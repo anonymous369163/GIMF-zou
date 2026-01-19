@@ -17,6 +17,10 @@ Usage:
         --checkpoint_basemap path/to/with_basemap.pt \
         --checkpoint_no_basemap path/to/without_basemap.pt
     
+    # Test using dynamic dataset from regions
+    python test_model.py --checkpoint path/to/checkpoint.pt --config basemap_whiteB3x3 \
+        --regions hangzhou,shanghai,chongqing,chengdu,xian,shenyang --test_folders 00-03
+    
     # Specify GPU
     python test_model.py --checkpoint path/to/checkpoint.pt --gpu 0
 """
@@ -26,6 +30,7 @@ import os
 import sys
 import math
 import time
+import glob
 
 # Path Config
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -42,7 +47,123 @@ from MOTSPModel import TSPModel as Model
 
 
 ##########################################################################################
-# Dataset Configuration
+# Region Configuration (Same as training code)
+##########################################################################################
+
+REGION_MAPPING = {
+    'hangzhou': '30.256330_120.159448',    # 杭州
+    'shanghai': '31.240186_121.496062',    # 上海
+    'chongqing': '29.558731_106.522964',   # 重庆
+    'chengdu': '30.657398_104.065859',     # 成都
+    'lasa': '29.657377_91.117333',         # 拉萨
+    'xian': '34.269888_108.947180',        # 西安
+    'shenyang': '41.796906_123.410659',    # 沈阳
+    'hegang': '47.332394_130.278898',      # 鹤岗
+}
+
+# Reverse mapping for display
+COORD_TO_NAME = {v: k for k, v in REGION_MAPPING.items()}
+
+
+def parse_folder_range(range_str):
+    """Parse folder range string like '04-15' to list of folder indices"""
+    if '-' in range_str:
+        start, end = range_str.split('-')
+        return list(range(int(start), int(end) + 1))
+    else:
+        # Single folder or comma-separated list
+        return [int(x) for x in range_str.split(',')]
+
+
+def get_selected_regions(regions_arg):
+    """Parse regions argument and return list of region coordinates"""
+    regions_arg = regions_arg.lower().strip()
+    
+    if regions_arg == 'all':
+        return list(REGION_MAPPING.values())
+    
+    selected = []
+    for region in regions_arg.split(','):
+        region = region.strip()
+        if region in REGION_MAPPING:
+            selected.append(REGION_MAPPING[region])
+        elif region in REGION_MAPPING.values():
+            # Already a coordinate string
+            selected.append(region)
+        else:
+            raise ValueError(f"Unknown region: {region}. Available: {list(REGION_MAPPING.keys())} or 'all'")
+    
+    return selected
+
+
+def build_datasets_from_regions(dataset_root, regions, folder_indices):
+    """
+    Build DATASETS list by scanning specified regions and folders.
+    
+    Args:
+        dataset_root: Root directory of the dataset (e.g., ../../../MMDataset/Gen_dataset)
+        regions: List of region coordinate strings (e.g., ['30.256330_120.159448'])
+        folder_indices: List of folder indices to include (e.g., [0, 1, 2, 3])
+    
+    Returns:
+        List of dataset configurations
+    """
+    datasets = []
+    
+    for region_coord in regions:
+        region_path = os.path.join(dataset_root, region_coord)
+        
+        if not os.path.exists(region_path):
+            print(f"Warning: Region path does not exist: {region_path}")
+            continue
+        
+        # Scan all subfolders in this region
+        subfolders = sorted(glob.glob(os.path.join(region_path, '*_*_*_*')))
+        
+        for subfolder in subfolders:
+            folder_name = os.path.basename(subfolder)
+            
+            # Extract folder index (first two digits)
+            try:
+                folder_idx = int(folder_name.split('_')[0])
+            except (ValueError, IndexError):
+                continue
+            
+            # Check if this folder should be included
+            if folder_idx not in folder_indices:
+                continue
+            
+            # Find npz and basemap files
+            npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
+            
+            if not npz_files or not basemap_files:
+                print(f"Warning: Missing files in {subfolder}")
+                continue
+            
+            # Extract location info from folder name for dataset name
+            parts = folder_name.split('_')
+            if len(parts) >= 3:
+                lat, lon = parts[1], parts[2]
+                loc_name = f"loc_{lat}_{lon}"
+            else:
+                loc_name = folder_name
+            
+            # Add region prefix to distinguish same locations from different regions
+            region_name = COORD_TO_NAME.get(region_coord, region_coord[:10])
+            
+            datasets.append({
+                'name': f'{region_name}_{loc_name}',
+                'npz_path': npz_files[0],
+                'basemap_path': basemap_files[0],
+                'region': region_coord,
+            })
+    
+    return datasets
+
+
+##########################################################################################
+# Legacy Dataset Configuration (for backward compatibility)
 ##########################################################################################
 
 DATASETS = [
@@ -182,8 +303,8 @@ def get_env_params(use_basemap=True, point_style=None, point_dilation=None,
     }
 
 
-def get_model_params(use_basemap=True, problem_size=20):
-    """Get model parameters based on basemap usage."""
+def get_model_params(use_basemap=True, problem_size=20, use_edge_head=False):
+    """Get model parameters based on basemap usage and edge head configuration."""
     in_channels = 2 if use_basemap else 1
     pixel_density = 56
     patch_size = 16
@@ -207,11 +328,19 @@ def get_model_params(use_basemap=True, problem_size=20):
         'bn_num': 10,
         'bn_img_num': 10,
         'img_size': img_size,
+        # Edge-aware auxiliary module (for inference, edge_head doesn't affect output)
+        'use_edge_head': use_edge_head,
+        'use_edge_bias': False,  # Edge bias disabled during inference
+        'edge_head_hidden_dim': 256,
+        'edge_head_use_euclid': True,
+        'edge_bias_alpha': 1.0,
+        'edge_bias_clip': 5.0,
     }
 
 
 # Pre-defined model configurations
 MODEL_CONFIGS = {
+    # ======== Baseline (No Basemap) Configurations ========
     'no_basemap': {
         'name': 'No Basemap (黑点白底 1x1)',
         'use_basemap': False,
@@ -219,7 +348,10 @@ MODEL_CONFIGS = {
         'point_dilation': '1x1',
         'basemap_normalize': 'none',  # No basemap, no normalization needed
         'basemap_norm_clip': None,
+        'use_edge_head': False,
     },
+    
+    # ======== Basemap Configurations ========
     'basemap_blackW1x1': {
         'name': 'Basemap + 黑点白底 1x1 (ch2_roadnet)',
         'use_basemap': True,
@@ -227,19 +359,48 @@ MODEL_CONFIGS = {
         'point_dilation': '1x1',
         'basemap_normalize': 'none',  # Old models trained without zscore
         'basemap_norm_clip': None,
+        'use_edge_head': False,
     },
     'basemap_whiteB3x3': {
-        'name': 'Basemap + 白点黑底 3x3 (ch2_blackW3x3)',
+        'name': 'Basemap + 白点黑底 3x3 (ch2_blackW3x3_zscore)',
         'use_basemap': True,
         'point_style': 'white_on_black',
         'point_dilation': '3x3',
         'basemap_normalize': 'zscore',  # New model trained with zscore normalization
         'basemap_norm_clip': 3.0,
+        'use_edge_head': True,  # Edge-aware model with aux supervision
+    },
+    
+    # ======== 20260118 Trained Models ========
+    # Model 1: With basemap, white_on_black, 3x3 dilation, zscore normalization, edge head
+    # Trained with: train_n20_single_obj.sh
+    # Path: result/20260118_170150_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off
+    'basemap_whiteB3x3_aux': {
+        'name': 'Basemap + 白点黑底 3x3 + Aux (ch2_blackW3x3_zscore_aux)',
+        'use_basemap': True,
+        'point_style': 'white_on_black',
+        'point_dilation': '3x3',
+        'basemap_normalize': 'zscore',
+        'basemap_norm_clip': 3.0,
+        'use_edge_head': True,  # Model has edge head for aux supervision
+    },
+    
+    # Model 2: No basemap, black_on_white, 1x1, baseline
+    # Trained with: train_n20_single_obj_baseline.sh  
+    # Path: result/20260118_170101_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off
+    'no_basemap_baseline': {
+        'name': 'No Basemap Baseline (黑点白底 1x1, 无Aux)',
+        'use_basemap': False,
+        'point_style': 'black_on_white',
+        'point_dilation': '1x1',
+        'basemap_normalize': 'none',
+        'basemap_norm_clip': None,
+        'use_edge_head': False,  # No edge head in baseline
     },
 }
 
 
-def load_optimal_solutions(script_dir, dataset_names=None):
+def load_optimal_solutions(script_dir, datasets_list=None, dataset_names=None):
     """Load pre-computed optimal solutions for all datasets.
     
     This function supports two modes:
@@ -251,25 +412,36 @@ def load_optimal_solutions(script_dir, dataset_names=None):
     
     Args:
         script_dir: Directory of the script for resolving relative paths.
-        dataset_names: Optional list of dataset names to load. If None, load all.
+        datasets_list: Optional list of dataset configurations to use (from build_datasets_from_regions).
+                      If None, uses the default DATASETS list.
+        dataset_names: Optional list of dataset names to filter. If None, load all.
     """
     optimal_data = {}
     source_data = {}
     
-    datasets_to_load = DATASETS
+    # Use provided datasets_list or fall back to default DATASETS
+    if datasets_list is not None:
+        datasets_to_load = datasets_list
+    else:
+        datasets_to_load = DATASETS
+    
+    # Filter by dataset names if provided
     if dataset_names:
-        datasets_to_load = [d for d in DATASETS if d['name'] in dataset_names]
+        datasets_to_load = [d for d in datasets_to_load if d['name'] in dataset_names]
         if not datasets_to_load:
             print(f"Warning: No matching datasets found for: {dataset_names}")
-            print(f"Available datasets: {[d['name'] for d in DATASETS]}")
+            print(f"Available datasets: {[d['name'] for d in (datasets_list or DATASETS)]}")
     
     for ds_config in datasets_to_load:
         name = ds_config['name']
         npz_path = ds_config['npz_path']
         basemap_path = ds_config.get('basemap_path', None)
         
-        # Resolve paths
-        source_path = os.path.normpath(os.path.join(script_dir, npz_path))
+        # Resolve paths - handle both absolute and relative paths
+        if os.path.isabs(npz_path):
+            source_path = npz_path
+        else:
+            source_path = os.path.normpath(os.path.join(script_dir, npz_path))
         
         if not os.path.exists(source_path):
             print(f'Warning: Source dataset not found for {name}: {source_path}')
@@ -307,10 +479,19 @@ def load_optimal_solutions(script_dir, dataset_names=None):
             }
             print(f'Loaded {len(sample_indices)} optimal solutions for {name} (from OR-Tools in data file)')
         
+        # Handle basemap path - both absolute and relative paths
+        if basemap_path:
+            if os.path.isabs(basemap_path):
+                resolved_basemap_path = basemap_path
+            else:
+                resolved_basemap_path = os.path.normpath(os.path.join(script_dir, basemap_path))
+        else:
+            resolved_basemap_path = None
+        
         source_data[name] = {
             'matched_node_norm': src_data['matched_node_norm'][sample_indices],  # 使用匹配到路网的节点坐标
             'undirected_dist_norm': src_data['undirected_dist_norm'][sample_indices],
-            'basemap_path': os.path.normpath(os.path.join(script_dir, basemap_path)) if basemap_path else None,
+            'basemap_path': resolved_basemap_path,
         }
     
     return optimal_data, source_data
@@ -485,7 +666,8 @@ def print_comparison(results_basemap, results_no_basemap):
         print(f"\n✓ Both models perform equally")
 
 
-def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_names=None):
+def test_single_model(checkpoint_path, config_name, gpu, batch_size, 
+                      datasets_list=None, dataset_names=None):
     """
     Test a single model with specified configuration.
     
@@ -494,6 +676,7 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_nam
         config_name: Configuration name from MODEL_CONFIGS or dict with config
         gpu: GPU device number (-1 for CPU)
         batch_size: Batch size for evaluation
+        datasets_list: Optional list of dataset configurations (from build_datasets_from_regions)
         dataset_names: Optional list of dataset names to evaluate on
     """
     # Get configuration
@@ -509,6 +692,7 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_nam
     point_dilation = config.get('point_dilation')
     basemap_normalize = config.get('basemap_normalize', 'none')
     basemap_norm_clip = config.get('basemap_norm_clip', None)
+    use_edge_head = config.get('use_edge_head', False)
     model_name = config.get('name', f"Model ({config_name})")
     
     # Setup device
@@ -529,6 +713,7 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_nam
     print(f"  point_style: {point_style}")
     print(f"  point_dilation: {point_dilation}")
     print(f"  basemap_normalize: {basemap_normalize}")
+    print(f"  use_edge_head: {use_edge_head}")
     
     env_params = get_env_params(
         use_basemap=use_basemap,
@@ -537,11 +722,16 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_nam
         basemap_normalize=basemap_normalize,
         basemap_norm_clip=basemap_norm_clip
     )
-    model_params = get_model_params(use_basemap=use_basemap)
+    model_params = get_model_params(use_basemap=use_basemap, use_edge_head=use_edge_head)
     
     model = Model(**model_params)
     checkpoint = torch.load(checkpoint_path, map_location=device)
-    model.load_state_dict(checkpoint['model_state_dict'])
+    # Use strict=False to ignore extra keys like edge_head from aux_pretrain models
+    load_result = model.load_state_dict(checkpoint['model_state_dict'], strict=False)
+    if load_result.unexpected_keys:
+        print(f"  Note: Ignoring unexpected keys (aux pretrain layers): {load_result.unexpected_keys}")
+    if load_result.missing_keys:
+        print(f"  Note: Missing keys (will use random init): {load_result.missing_keys}")
     model.to(device)
     print(f"Loaded checkpoint from epoch {checkpoint.get('epoch', 'unknown')}")
     
@@ -550,7 +740,11 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_nam
     
     # Load optimal solutions
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    optimal_data, source_data = load_optimal_solutions(script_dir, dataset_names=dataset_names)
+    optimal_data, source_data = load_optimal_solutions(
+        script_dir, 
+        datasets_list=datasets_list,
+        dataset_names=dataset_names
+    )
     
     if not optimal_data:
         print("Error: No optimal solution data found. Run solve_optimal_ortools.py first.")
@@ -573,17 +767,19 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size, dataset_nam
     return results, avg_gap
 
 
-def compare_models(checkpoint_basemap, checkpoint_no_basemap, gpu, batch_size, dataset_names=None):
+def compare_models(checkpoint_basemap, checkpoint_no_basemap, gpu, batch_size, 
+                   datasets_list=None, dataset_names=None):
     """Compare two models: with and without basemap (legacy function)."""
     # Use the new test_multiple_models function
     checkpoints = {
         'basemap_whiteB3x3': checkpoint_basemap,
         'no_basemap': checkpoint_no_basemap,
     }
-    return test_multiple_models(checkpoints, gpu, batch_size, dataset_names=dataset_names)
+    return test_multiple_models(checkpoints, gpu, batch_size, 
+                                datasets_list=datasets_list, dataset_names=dataset_names)
 
 
-def test_multiple_models(checkpoints, gpu, batch_size, dataset_names=None):
+def test_multiple_models(checkpoints, gpu, batch_size, datasets_list=None, dataset_names=None):
     """
     Test multiple models with different configurations.
     
@@ -591,6 +787,7 @@ def test_multiple_models(checkpoints, gpu, batch_size, dataset_names=None):
         checkpoints: Dict of {config_name: checkpoint_path}
         gpu: GPU device number (-1 for CPU)
         batch_size: Batch size for evaluation
+        datasets_list: Optional list of dataset configurations (from build_datasets_from_regions)
         dataset_names: Optional list of dataset names to evaluate on
     
     Returns:
@@ -609,7 +806,11 @@ def test_multiple_models(checkpoints, gpu, batch_size, dataset_names=None):
     
     # Load optimal solutions
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    optimal_data, source_data = load_optimal_solutions(script_dir, dataset_names=dataset_names)
+    optimal_data, source_data = load_optimal_solutions(
+        script_dir, 
+        datasets_list=datasets_list,
+        dataset_names=dataset_names
+    )
     
     if not optimal_data:
         print("Error: No optimal solution data found. Run solve_optimal_ortools.py first.")
@@ -628,13 +829,14 @@ def test_multiple_models(checkpoints, gpu, batch_size, dataset_names=None):
         point_dilation = config.get('point_dilation')
         basemap_normalize = config.get('basemap_normalize', 'none')
         basemap_norm_clip = config.get('basemap_norm_clip', None)
+        use_edge_head = config.get('use_edge_head', False)
         model_name = config['name']
         
         print(f"\n{'='*70}")
         print(f"Testing: {model_name}")
         print(f"{'='*70}")
         print(f"Checkpoint: {checkpoint_path}")
-        print(f"Config: use_basemap={use_basemap}, point_style={point_style}, point_dilation={point_dilation}, basemap_normalize={basemap_normalize}")
+        print(f"Config: use_basemap={use_basemap}, point_style={point_style}, point_dilation={point_dilation}, basemap_normalize={basemap_normalize}, use_edge_head={use_edge_head}")
         
         env_params = get_env_params(
             use_basemap=use_basemap,
@@ -643,7 +845,7 @@ def test_multiple_models(checkpoints, gpu, batch_size, dataset_names=None):
             basemap_normalize=basemap_normalize,
             basemap_norm_clip=basemap_norm_clip
         )
-        model_params = get_model_params(use_basemap=use_basemap)
+        model_params = get_model_params(use_basemap=use_basemap, use_edge_head=use_edge_head)
         
         model = Model(**model_params)
         checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -651,6 +853,8 @@ def test_multiple_models(checkpoints, gpu, batch_size, dataset_names=None):
         load_result = model.load_state_dict(checkpoint['model_state_dict'], strict=False)
         if load_result.unexpected_keys:
             print(f"  Note: Ignoring unexpected keys (aux pretrain layers): {load_result.unexpected_keys}")
+        if load_result.missing_keys:
+            print(f"  Note: Missing keys (will use random init): {load_result.missing_keys}")
         model.to(device)
         print(f"Loaded checkpoint from epoch {checkpoint.get('epoch', 'unknown')}")
         
@@ -733,6 +937,67 @@ def print_multi_comparison(all_results):
     print(f"\n✓ Best Model: {best_name} with average gap {best_gap:.2f}%")
 
 
+def save_results(all_results, output_path, metadata=None):
+    """
+    Save test results to JSON file for later visualization.
+    
+    Args:
+        all_results: Dict of {config_name: {dataset_name: results}}
+        output_path: Path to save the results
+        metadata: Optional dict with additional metadata (regions, folders, etc.)
+    """
+    import json
+    from datetime import datetime
+    
+    # Convert numpy arrays to lists for JSON serialization
+    serializable_results = {}
+    for config_name, results in all_results.items():
+        serializable_results[config_name] = {}
+        for dataset_name, metrics in results.items():
+            serializable_results[config_name][dataset_name] = {
+                'gap_percent_mean': float(metrics['gap_percent_mean']),
+                'gap_percent_std': float(metrics['gap_percent_std']),
+                'gap_percent_min': float(metrics['gap_percent_min']),
+                'gap_percent_max': float(metrics['gap_percent_max']),
+                'model_distance_mean': float(metrics['model_distance_mean']),
+                'model_distance_std': float(metrics['model_distance_std']),
+                'optimal_distance_mean': float(metrics['optimal_distance_mean']),
+                'optimal_distance_std': float(metrics['optimal_distance_std']),
+                'num_samples': int(metrics['num_samples']),
+                'inference_time_per_instance': float(metrics['inference_time_per_instance']),
+                # Store individual sample data
+                'model_distances': metrics['model_distances'].tolist(),
+                'optimal_distances': metrics['optimal_distances'].tolist(),
+                'gaps': metrics['gaps'].tolist(),
+            }
+    
+    # Build output data
+    output_data = {
+        'timestamp': datetime.now().isoformat(),
+        'results': serializable_results,
+        'model_configs': {
+            config_name: {
+                'name': MODEL_CONFIGS[config_name]['name'],
+                'use_basemap': MODEL_CONFIGS[config_name]['use_basemap'],
+                'point_style': MODEL_CONFIGS[config_name]['point_style'],
+                'point_dilation': MODEL_CONFIGS[config_name]['point_dilation'],
+            } for config_name in all_results.keys()
+        }
+    }
+    
+    if metadata:
+        output_data['metadata'] = metadata
+    
+    # Ensure output directory exists
+    os.makedirs(os.path.dirname(output_path) if os.path.dirname(output_path) else '.', exist_ok=True)
+    
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump(output_data, f, indent=2, ensure_ascii=False)
+    
+    print(f"\n✓ Results saved to: {output_path}")
+    return output_path
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Test trained MOTSP models on optimal solution benchmark',
@@ -745,21 +1010,30 @@ Examples:
   # Test a single model without basemap
   python test_model.py --checkpoint path/to/checkpoint.pt --config no_basemap
   
+  # Test using dynamic dataset from multiple regions (same as training)
+  python test_model.py --checkpoint path/to/checkpoint.pt --config basemap_whiteB3x3_aux \\
+      --regions hangzhou,shanghai,chongqing,chengdu,xian,shenyang --test_folders 00-03
+  
   # Compare two models (legacy)
   python test_model.py --compare \\
       --checkpoint_basemap path/to/with_basemap.pt \\
       --checkpoint_no_basemap path/to/without_basemap.pt
   
-  # Test three models with different configurations
+  # Test multiple models with different configurations
   python test_model.py --test_all \\
       --ckpt_no_basemap path/to/no_basemap.pt \\
-      --ckpt_basemap_black_1x1 path/to/ch2_roadnet.pt \\
-      --ckpt_basemap_white_3x3 path/to/ch2_blackW3x3.pt
+      --ckpt_basemap_white_3x3 path/to/ch2_blackW3x3.pt \\
+      --regions hangzhou,shanghai,chongqing,chengdu,xian,shenyang --test_folders 00-03
         
 Available configurations:
-  - no_basemap:        No basemap, black points on white bg, 1x1
-  - basemap_blackW1x1: Basemap + black points on white bg, 1x1  (ch2_roadnet)
-  - basemap_whiteB3x3: Basemap + white points on black bg, 3x3  (ch2_blackW3x3)
+  - no_basemap:           No basemap, black points on white bg, 1x1
+  - no_basemap_baseline:  No basemap baseline (same as no_basemap, for 20260118 models)
+  - basemap_blackW1x1:    Basemap + black points on white bg, 1x1  (ch2_roadnet)
+  - basemap_whiteB3x3:    Basemap + white points on black bg, 3x3  (ch2_blackW3x3)
+  - basemap_whiteB3x3_aux: Basemap + white points + 3x3 + aux (for 20260118 models with edge head)
+
+Available regions:
+  hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all
         """
     )
     
@@ -767,13 +1041,13 @@ Available configurations:
     parser.add_argument('--compare', action='store_true',
                         help='Compare two models (with and without basemap) - legacy mode')
     parser.add_argument('--test_all', action='store_true',
-                        help='Test three models with different configurations')
+                        help='Test multiple models with different configurations')
     
     # Single model testing
     parser.add_argument('--checkpoint', type=str, default=None,
                         help='Path to model checkpoint for single model testing')
     parser.add_argument('--config', type=str, default=None,
-                        choices=['no_basemap', 'basemap_blackW1x1', 'basemap_whiteB3x3'],
+                        choices=list(MODEL_CONFIGS.keys()),
                         help='Model configuration (default: auto-detect from checkpoint name)')
     
     # Legacy comparison mode
@@ -782,7 +1056,7 @@ Available configurations:
     parser.add_argument('--checkpoint_no_basemap', type=str, default=None,
                         help='Path to model checkpoint WITHOUT basemap (legacy)')
     
-    # Three-model testing
+    # Multi-model testing
     parser.add_argument('--ckpt_no_basemap', type=str, default=None,
                         help='Checkpoint for no_basemap model')
     parser.add_argument('--ckpt_basemap_black_1x1', type=str, default=None,
@@ -790,30 +1064,92 @@ Available configurations:
     parser.add_argument('--ckpt_basemap_white_3x3', type=str, default=None,
                         help='Checkpoint for basemap + white points + 3x3 model')
     
+    # Dynamic dataset configuration (same as training)
+    parser.add_argument('--dataset_root', type=str, default='../../../MMDataset/Gen_dataset',
+                        help='Root directory of dataset (default: ../../../MMDataset/Gen_dataset)')
+    parser.add_argument('--regions', type=str, default=None,
+                        help='Comma-separated list of regions to test. Options: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all')
+    parser.add_argument('--test_folders', type=str, default='00-03',
+                        help='Test folder range, e.g., "00-03" means folders 00 to 03 (default: 00-03)')
+    
     # Common options
     parser.add_argument('--gpu', type=int, default=0,
                         help='GPU device number (default: 0, use -1 for CPU)')
     parser.add_argument('--batch_size', type=int, default=64,
                         help='Batch size for evaluation (default: 64)')
     parser.add_argument('--datasets', type=str, nargs='+', default=None,
-                        help='Specific dataset names to evaluate (default: all). E.g., --datasets 苏州')
+                        help='Specific dataset names to evaluate (default: all)')
+    
+    # Output options
+    parser.add_argument('--save_results', type=str, default=None,
+                        help='Path to save results JSON file (e.g., results/test_results.json)')
+    parser.add_argument('--output_dir', type=str, default='results',
+                        help='Directory to save results (default: results)')
     
     args = parser.parse_args()
     
+    # Build dynamic datasets if regions are specified
+    datasets_list = None
+    if args.regions:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        dataset_root = os.path.normpath(os.path.join(script_dir, args.dataset_root))
+        
+        selected_regions = get_selected_regions(args.regions)
+        test_folder_indices = parse_folder_range(args.test_folders)
+        
+        datasets_list = build_datasets_from_regions(
+            dataset_root=dataset_root,
+            regions=selected_regions,
+            folder_indices=test_folder_indices
+        )
+        
+        print(f"\n{'='*60}")
+        print(f"Test Dataset Configuration:")
+        print(f"  Dataset root: {dataset_root}")
+        print(f"  Selected regions: {args.regions}")
+        print(f"  Regions resolved: {[COORD_TO_NAME.get(r, r) for r in selected_regions]}")
+        print(f"  Test folders: {args.test_folders} -> {test_folder_indices}")
+        print(f"  Total test locations: {len(datasets_list)}")
+        if datasets_list:
+            print(f"  Sample dataset entry: {datasets_list[0]['name']}")
+        print(f"{'='*60}\n")
+        
+        if not datasets_list:
+            parser.error(f"No datasets found for regions={args.regions}, folders={args.test_folders}")
+    
     if args.test_all:
-        # Test three models
+        # Test multiple models
         checkpoints = {}
         if args.ckpt_no_basemap:
-            checkpoints['no_basemap'] = args.ckpt_no_basemap
+            # Auto-detect config type
+            if 'baseline' in args.ckpt_no_basemap.lower():
+                checkpoints['no_basemap_baseline'] = args.ckpt_no_basemap
+            else:
+                checkpoints['no_basemap'] = args.ckpt_no_basemap
         if args.ckpt_basemap_black_1x1:
             checkpoints['basemap_blackW1x1'] = args.ckpt_basemap_black_1x1
         if args.ckpt_basemap_white_3x3:
-            checkpoints['basemap_whiteB3x3'] = args.ckpt_basemap_white_3x3
+            # Auto-detect if it's aux model
+            if 'aux' in args.ckpt_basemap_white_3x3.lower():
+                checkpoints['basemap_whiteB3x3_aux'] = args.ckpt_basemap_white_3x3
+            else:
+                checkpoints['basemap_whiteB3x3'] = args.ckpt_basemap_white_3x3
         
-        if len(checkpoints) < 2:
-            parser.error("--test_all requires at least 2 checkpoints")
+        if len(checkpoints) < 1:
+            parser.error("--test_all requires at least 1 checkpoint")
         
-        test_multiple_models(checkpoints, args.gpu, args.batch_size, dataset_names=args.datasets)
+        all_results = test_multiple_models(checkpoints, args.gpu, args.batch_size, 
+                            datasets_list=datasets_list, dataset_names=args.datasets)
+        
+        # Save results if requested
+        if args.save_results and all_results:
+            metadata = {
+                'regions': args.regions,
+                'test_folders': args.test_folders,
+                'batch_size': args.batch_size,
+                'checkpoints': checkpoints,
+            }
+            save_results(all_results, args.save_results, metadata)
     
     elif args.compare:
         # Legacy comparison mode
@@ -825,6 +1161,7 @@ Available configurations:
             args.checkpoint_no_basemap,
             args.gpu,
             args.batch_size,
+            datasets_list=datasets_list,
             dataset_names=args.datasets
         )
     else:
@@ -837,12 +1174,22 @@ Available configurations:
         if config is None:
             checkpoint_name = args.checkpoint.lower()
             if 'no_basemap' in checkpoint_name:
-                config = 'no_basemap'
+                if 'baseline' in checkpoint_name or 'aux_bias_off' in checkpoint_name:
+                    config = 'no_basemap_baseline'
+                else:
+                    config = 'no_basemap'
             elif 'blackw3x3' in checkpoint_name or 'black_w3x3' in checkpoint_name:
-                config = 'basemap_whiteB3x3'
+                if 'aux' in checkpoint_name:
+                    config = 'basemap_whiteB3x3_aux'
+                else:
+                    config = 'basemap_whiteB3x3'
             elif 'ch2' in checkpoint_name:
-                # Default ch2 without blackW3x3 is black points 1x1
-                config = 'basemap_blackW1x1'
+                # ch2 with blackW3x3 and aux
+                if 'blackw3x3' in checkpoint_name or 'black_w3x3' in checkpoint_name:
+                    config = 'basemap_whiteB3x3_aux'
+                else:
+                    # Default ch2 without blackW3x3 is black points 1x1
+                    config = 'basemap_blackW1x1'
             else:
                 print("Warning: Could not auto-detect config, defaulting to basemap_whiteB3x3")
                 config = 'basemap_whiteB3x3'
@@ -853,6 +1200,7 @@ Available configurations:
             config,
             args.gpu,
             args.batch_size,
+            datasets_list=datasets_list,
             dataset_names=args.datasets
         )
 

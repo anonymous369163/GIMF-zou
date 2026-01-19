@@ -282,6 +282,15 @@ model_params = {
     'edge_head_use_euclid': True,
     'edge_bias_alpha': 1.0,
     'edge_bias_clip': 5.0,
+    
+    # SatDINO pretrained model (如果需要使用 SatDINO)
+    'pretrained_satdino': False,  # 设置为 True 启用 SatDINO
+    # 启用 SatDINO 时需要提供以下参数：
+    'satdino_ckpt_path': '../../../SatDINO/SatDINO-main/checkpoints/satdino-vit_small-16.pth',  # 相对于训练脚本的路径
+    'satdino_layer_idx': -1,          # 使用最后一层特征，也可以用 -4/-6 做更通用的中间层
+    'satdino_freeze': True,           # 先冻结，验证 OK 后再考虑解冻最后K层微调
+    'satdino_mean': (0.4289243221282959, 0.436435729265213, 0.33658021688461304),  # 数据集统计的均值
+    'satdino_std': (0.18790578842163086, 0.15177381038665771, 0.15511956810951233),  # 数据集统计的标准差
 }
 
 model_params['img_size'] = math.ceil(

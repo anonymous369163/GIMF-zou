@@ -58,8 +58,20 @@ GPU=${1:-0}                     # GPU device number
 # Available: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all
 # Default: 6个城市 (排除拉萨和鹤岗，因为路网结构差异较大)
 REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
-TRAIN_FOLDERS="04-15"           # Training folder range (12 locations per region)
-TEST_FOLDERS="00-03"            # Test folder range (4 locations per region)
+
+# Train/Test Split Strategy: Diagonal (对角线划分)
+# 16个locations按4×4网格排列，对角线选为测试集，确保测试集覆盖所有纬度
+#
+#         Col0    Col1    Col2    Col3
+# Row0:  [00]✓    01      02      03
+# Row1:   04     [05]✓    06      07
+# Row2:   08      09     [10]✓    11
+# Row3:   12      13      14     [15]✓
+#
+# 旧划分 (有问题): test=00-03 (全在最北边), train=04-15
+# 新划分 (推荐):   test=00,05,10,15 (对角线), train=01-04,06-09,11-14
+TRAIN_FOLDERS="01,02,03,04,06,07,08,09,11,12,13,14"  # 12 locations (对角线之外)
+TEST_FOLDERS="00,05,10,15"                           # 4 locations (对角线)
 
 # Training settings
 EPOCHS=200                      # Number of training epochs

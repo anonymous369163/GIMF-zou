@@ -1,0 +1,235 @@
+#!/bin/bash
+##########################################################################################
+# Test Script for MOTSP N20 Single Objective Models
+# 
+# This script tests trained models on the held-out test set (folders 00-03)
+# from the same regions used during training.
+#
+# Usage:
+#   ./test_n20_single_obj.sh                    # Test both models with default settings
+#   ./test_n20_single_obj.sh 1                  # Use GPU 1
+#   ./test_n20_single_obj.sh 0 basemap          # Test only basemap model
+#   ./test_n20_single_obj.sh 0 baseline         # Test only baseline model
+#   ./test_n20_single_obj.sh 0 compare          # Compare both models
+##########################################################################################
+
+#=============================================================================
+# Environment Setup (环境激活)
+#=============================================================================
+# 激活 conda 环境 torch_cuda
+if [ -f "$(conda info --base)/etc/profile.d/conda.sh" ]; then
+    source "$(conda info --base)/etc/profile.d/conda.sh"
+    conda activate torch_cuda
+    echo "Activated conda environment: torch_cuda"
+else
+    echo "Warning: conda.sh not found. Trying direct activation..."
+    conda activate torch_cuda || {
+        echo "Error: Failed to activate torch_cuda environment"
+        echo "Please ensure conda is initialized and torch_cuda environment exists"
+        exit 1
+    }
+fi
+
+# 验证 Python 环境
+PYTHON_ENV=$(python -c "import sys; print(sys.executable)" 2>/dev/null)
+if [ $? -eq 0 ]; then
+    echo "Using Python: $PYTHON_ENV"
+else
+    echo "Error: Failed to verify Python environment"
+    exit 1
+fi
+
+#=============================================================================
+# Configurable Parameters
+#=============================================================================
+
+# Basic settings
+GPU=${1:-0}                     # GPU device number
+MODE=${2:-compare}              # Test mode: basemap, baseline, compare, train_set
+DATASET_TYPE=${3:-test}         # Dataset type: test (00-03) or train (04-15)
+
+# Dataset settings - same as training
+REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
+
+# =========================================================================
+# Train/Test Split Strategy: Choose one of the following
+# =========================================================================
+# 
+# OLD SPLIT (used by models trained before 2026-01-19):
+#   test=00-03 (北部一排), train=04-15
+#
+# NEW SPLIT - Diagonal (recommended for new models):
+#   test=00,05,10,15 (对角线), train=01,02,03,04,06,07,08,09,11,12,13,14
+#   这样测试集覆盖所有纬度，避免域偏移
+#
+# =========================================================================
+
+# 选择划分策略: "old" 或 "diagonal"
+SPLIT_STRATEGY=${4:-old}  # 默认使用旧划分（兼容已训练模型）
+
+if [ "$SPLIT_STRATEGY" == "diagonal" ]; then
+    # 新对角线划分
+    if [ "$DATASET_TYPE" == "train" ]; then
+        EVAL_FOLDERS="01,02,03,04,06,07,08,09,11,12,13,14"
+        DATASET_DESC="训练集 (对角线划分 - 12个位置) - 见过的卫星图"
+    else
+        EVAL_FOLDERS="00,05,10,15"
+        DATASET_DESC="测试集 (对角线划分 - 4个位置) - 未见过的卫星图"
+    fi
+else
+    # 旧划分（兼容已训练模型）
+    if [ "$DATASET_TYPE" == "train" ]; then
+        EVAL_FOLDERS="04-15"
+        DATASET_DESC="训练集 (旧划分 04-15) - 见过的卫星图"
+    else
+        EVAL_FOLDERS="00-03"
+        DATASET_DESC="测试集 (旧划分 00-03) - 未见过的卫星图"
+    fi
+fi
+BATCH_SIZE=64                   # Evaluation batch size
+
+# Output settings
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+OUTPUT_DIR="test_results"
+SAVE_RESULTS=1                  # 1 to save results, 0 to skip
+
+# Model paths - 20260118 trained models
+# Model 1: With basemap, white_on_black, 3x3, zscore, edge head, aux supervision
+MODEL_BASEMAP_DIR="result/20260118_170150_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off"
+MODEL_BASEMAP_EPOCH=200
+
+# Model 2: No basemap, black_on_white, 1x1, baseline
+MODEL_BASELINE_DIR="result/20260118_170101_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off"
+MODEL_BASELINE_EPOCH=200
+
+# Construct checkpoint paths
+CKPT_BASEMAP="${MODEL_BASEMAP_DIR}/checkpoint_motsp-${MODEL_BASEMAP_EPOCH}.pt"
+CKPT_BASELINE="${MODEL_BASELINE_DIR}/checkpoint_motsp-${MODEL_BASELINE_EPOCH}.pt"
+
+#=============================================================================
+# Verify checkpoints exist
+#=============================================================================
+cd "$(dirname "$0")"
+
+echo "=============================================="
+echo "MOTSP N20 Single Objective - Model Testing"
+echo "=============================================="
+echo "GPU Device: $GPU"
+echo "Test Mode: $MODE"
+echo "Dataset Type: $DATASET_TYPE"
+echo ""
+echo "Dataset Configuration:"
+echo "  - description: $DATASET_DESC"
+echo "  - regions: $REGIONS"
+echo "  - eval_folders: $EVAL_FOLDERS"
+echo "  - batch_size: $BATCH_SIZE"
+echo ""
+
+# Check basemap model
+if [ -f "$CKPT_BASEMAP" ]; then
+    echo "Basemap model checkpoint: $CKPT_BASEMAP (FOUND)"
+else
+    echo "Warning: Basemap model checkpoint NOT FOUND: $CKPT_BASEMAP"
+    if [ "$MODE" = "basemap" ] || [ "$MODE" = "compare" ]; then
+        echo "Error: Required checkpoint not found"
+        exit 1
+    fi
+fi
+
+# Check baseline model
+if [ -f "$CKPT_BASELINE" ]; then
+    echo "Baseline model checkpoint: $CKPT_BASELINE (FOUND)"
+else
+    echo "Warning: Baseline model checkpoint NOT FOUND: $CKPT_BASELINE"
+    if [ "$MODE" = "baseline" ] || [ "$MODE" = "compare" ]; then
+        echo "Error: Required checkpoint not found"
+        exit 1
+    fi
+fi
+echo "=============================================="
+echo ""
+
+#=============================================================================
+# Run tests based on mode
+#=============================================================================
+
+# Prepare output file path
+if [ "$SAVE_RESULTS" == "1" ]; then
+    mkdir -p "$OUTPUT_DIR"
+    OUTPUT_FILE="${OUTPUT_DIR}/results_${DATASET_TYPE}_${TIMESTAMP}.json"
+    SAVE_ARG="--save_results $OUTPUT_FILE"
+    echo "Results will be saved to: $OUTPUT_FILE"
+    echo ""
+else
+    SAVE_ARG=""
+fi
+
+case $MODE in
+    basemap)
+        echo "Testing Basemap Model (with edge head + aux supervision)..."
+        echo "On: $DATASET_DESC"
+        echo ""
+        python test_model.py \
+            --checkpoint "$CKPT_BASEMAP" \
+            --config basemap_whiteB3x3_aux \
+            --regions $REGIONS \
+            --test_folders $EVAL_FOLDERS \
+            --gpu $GPU \
+            --batch_size $BATCH_SIZE \
+            $SAVE_ARG
+        ;;
+    
+    baseline)
+        echo "Testing Baseline Model (no basemap)..."
+        echo "On: $DATASET_DESC"
+        echo ""
+        python test_model.py \
+            --checkpoint "$CKPT_BASELINE" \
+            --config no_basemap_baseline \
+            --regions $REGIONS \
+            --test_folders $EVAL_FOLDERS \
+            --gpu $GPU \
+            --batch_size $BATCH_SIZE \
+            $SAVE_ARG
+        ;;
+    
+    compare)
+        echo "Comparing Both Models..."
+        echo "On: $DATASET_DESC"
+        echo ""
+        python test_model.py \
+            --test_all \
+            --ckpt_basemap_white_3x3 "$CKPT_BASEMAP" \
+            --ckpt_no_basemap "$CKPT_BASELINE" \
+            --regions $REGIONS \
+            --test_folders $EVAL_FOLDERS \
+            --gpu $GPU \
+            --batch_size $BATCH_SIZE \
+            $SAVE_ARG
+        ;;
+    
+    *)
+        echo "Error: Unknown mode '$MODE'"
+        echo "Available modes: basemap, baseline, compare"
+        echo "Dataset types: test (default, folders 00-03), train (folders 04-15)"
+        echo ""
+        echo "Usage examples:"
+        echo "  ./test_n20_single_obj.sh 0 compare test    # Test on unseen test set"
+        echo "  ./test_n20_single_obj.sh 0 compare train   # Test on training set (for validation)"
+        exit 1
+        ;;
+esac
+
+# Check exit status
+if [ $? -eq 0 ]; then
+    echo ""
+    echo "=============================================="
+    echo "Testing completed successfully!"
+    echo "=============================================="
+else
+    echo ""
+    echo "=============================================="
+    echo "Testing failed with exit code $?"
+    echo "=============================================="
+    exit 1
+fi

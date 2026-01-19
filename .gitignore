@@ -31,3 +31,5 @@ profiler_logs/
 /CLIP_model
 /GIMF-P/MOTSP/POMO/backup
 .cursor/skills/env-infor/SKILL.md
+/GIMF-P/MOTSP/POMO/test_results
+/GIMF-P/MOTSP/POMO/figures
