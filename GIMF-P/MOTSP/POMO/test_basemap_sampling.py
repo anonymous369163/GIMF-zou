@@ -851,6 +851,256 @@ def main(use_real_data=True, region='hangzhou', resolution=None, compare_resolut
     print("\n测试完成！")
 
 
+def visualize_patch_coverage(
+    img_size=256, 
+    patch_size=48, 
+    num_nodes=20,
+    region='hangzhou',
+    save_path='test_patch_coverage_48x48.png'
+):
+    """
+    可视化指定patch大小和节点数量下的覆盖情况
+    
+    Args:
+        img_size: 图像大小（默认256）
+        patch_size: 每个节点的patch/ROI大小（默认48）
+        num_nodes: 节点数量（默认20）
+        region: 区域名称
+        save_path: 保存路径
+    """
+    import math
+    
+    H = W = img_size
+    N = num_nodes
+    roi_k = patch_size
+    if roi_k % 2 == 0:
+        roi_k -= 1  # 确保是奇数用于对称的patch
+    
+    print("="*80)
+    print(f"Patch覆盖度可视化 (patch_size={patch_size}, img_size={img_size}, nodes={N})")
+    print("="*80)
+    
+    # 加载真实basemap
+    try:
+        basemap, basemap_path = load_real_basemap(resolution=img_size, region=region)
+        print(f"成功加载真实basemap: {basemap_path}")
+        bm_np = basemap[0, 0].cpu().numpy()
+    except Exception as e:
+        print(f"加载真实basemap失败: {e}，使用合成数据")
+        # 创建合成basemap
+        y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
+        bm_np = (np.sin(x / 20) * np.cos(y / 20) + 1) / 2
+        bm_np += 0.1 * (np.random.random((H, W)) - 0.5)
+    
+    # 生成随机节点坐标
+    np.random.seed(42)  # 固定随机种子以便复现
+    coords = np.array([[np.random.uniform(0.1, 0.9), np.random.uniform(0.1, 0.9)] 
+                       for _ in range(N)])
+    
+    # 创建图形 - 2x2布局
+    fig, axes = plt.subplots(2, 2, figsize=(16, 16))
+    fig.suptitle(f'Patch Coverage Analysis\n'
+                 f'Image: {img_size}×{img_size}, Patch: {patch_size}×{patch_size}, Nodes: {N}',
+                 fontsize=16, fontweight='bold')
+    
+    # === 子图1: Basemap + 所有节点的patch覆盖区域 ===
+    ax1 = axes[0, 0]
+    im1 = ax1.imshow(bm_np, cmap='viridis', origin='upper')
+    ax1.set_title(f'All Node Patches ({patch_size}×{patch_size})\n{N} nodes on {img_size}×{img_size} image',
+                  fontsize=12, fontweight='bold')
+    
+    # 创建覆盖热力图
+    coverage_map = np.zeros((H, W))
+    
+    # 绘制每个节点的patch
+    colors = plt.cm.tab20(np.linspace(0, 1, N))
+    r = (roi_k - 1) // 2
+    
+    for i in range(N):
+        h, w = coords[i, 0], coords[i, 1]
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        h_center = int(round(h_pix))
+        w_center = int(round(w_pix))
+        
+        # 计算patch边界
+        roi_h_min = max(0, h_center - r)
+        roi_h_max = min(H - 1, h_center + r)
+        roi_w_min = max(0, w_center - r)
+        roi_w_max = min(W - 1, w_center + r)
+        
+        # 更新覆盖热力图
+        coverage_map[roi_h_min:roi_h_max+1, roi_w_min:roi_w_max+1] += 1
+        
+        # 绘制patch边框
+        rect = patches.Rectangle(
+            (roi_w_min - 0.5, roi_h_min - 0.5),
+            roi_w_max - roi_w_min + 1,
+            roi_h_max - roi_h_min + 1,
+            linewidth=2, edgecolor=colors[i], facecolor=colors[i], alpha=0.3
+        )
+        ax1.add_patch(rect)
+        
+        # 绘制节点中心
+        ax1.plot(w_pix, h_pix, 'o', color='red', markersize=6)
+        ax1.text(w_pix + 2, h_pix - 2, f'{i+1}', fontsize=7, color='white', 
+                fontweight='bold', ha='left', va='bottom')
+    
+    ax1.set_xlabel('W (Width)', fontsize=11)
+    ax1.set_ylabel('H (Height)', fontsize=11)
+    plt.colorbar(im1, ax=ax1, shrink=0.8)
+    
+    # === 子图2: 覆盖热力图 ===
+    ax2 = axes[0, 1]
+    im2 = ax2.imshow(coverage_map, cmap='hot', origin='upper')
+    ax2.set_title('Coverage Heatmap\n(Pixel coverage depth)', fontsize=12, fontweight='bold')
+    ax2.set_xlabel('W (Width)', fontsize=11)
+    ax2.set_ylabel('H (Height)', fontsize=11)
+    cbar2 = plt.colorbar(im2, ax=ax2, shrink=0.8)
+    cbar2.set_label('Number of patches covering this pixel')
+    
+    # 在热力图上标注节点位置
+    for i in range(N):
+        h, w = coords[i, 0], coords[i, 1]
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        ax2.plot(w_pix, h_pix, 'o', color='cyan', markersize=4, markeredgecolor='white')
+    
+    # === 子图3: 覆盖分析图 - 显示ViT patch网格 ===
+    ax3 = axes[1, 0]
+    im3 = ax3.imshow(bm_np, cmap='viridis', origin='upper')
+    ax3.set_title(f'ViT Patch Grid ({img_size}÷{patch_size}=?)\n'
+                  f'{img_size}×{img_size} image with {patch_size}×{patch_size} ViT patches',
+                  fontsize=12, fontweight='bold')
+    
+    # 计算ViT patch网格
+    n_patches = img_size // patch_size
+    remainder = img_size % patch_size
+    
+    # 绘制ViT patch网格
+    for i in range(n_patches + 1):
+        y_pos = i * patch_size - 0.5
+        if y_pos <= img_size:
+            ax3.axhline(y=y_pos, color='white', linestyle='--', alpha=0.7, linewidth=1)
+            ax3.axvline(x=y_pos, color='white', linestyle='--', alpha=0.7, linewidth=1)
+    
+    # 标注patch编号
+    for i in range(n_patches):
+        for j in range(n_patches):
+            center_y = i * patch_size + patch_size // 2
+            center_x = j * patch_size + patch_size // 2
+            if center_y < img_size and center_x < img_size:
+                patch_idx = i * n_patches + j + 1
+                ax3.text(center_x, center_y, f'{patch_idx}', fontsize=8, color='white',
+                        ha='center', va='center', fontweight='bold',
+                        bbox=dict(boxstyle='round,pad=0.2', facecolor='black', alpha=0.5))
+    
+    # 绘制节点位置
+    for i in range(N):
+        h, w = coords[i, 0], coords[i, 1]
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        ax3.plot(w_pix, h_pix, 'ro', markersize=6)
+    
+    ax3.set_xlabel('W (Width)', fontsize=11)
+    ax3.set_ylabel('H (Height)', fontsize=11)
+    
+    # 添加说明文本
+    grid_info = f'ViT Patches: {n_patches}×{n_patches}={n_patches**2}'
+    if remainder > 0:
+        grid_info += f'\nRemainder: {remainder} pixels (truncated)'
+    ax3.text(0.02, 0.98, grid_info, transform=ax3.transAxes, fontsize=10,
+             verticalalignment='top', fontweight='bold',
+             bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+    plt.colorbar(im3, ax=ax3, shrink=0.8)
+    
+    # === 子图4: 统计信息 ===
+    ax4 = axes[1, 1]
+    ax4.axis('off')
+    
+    # 计算覆盖统计
+    total_pixels = H * W
+    covered_pixels = np.sum(coverage_map > 0)
+    coverage_ratio = covered_pixels / total_pixels * 100
+    uncovered_pixels = total_pixels - covered_pixels
+    
+    # 每个节点的理论patch面积
+    theoretical_patch_area = roi_k ** 2
+    theoretical_total_area = N * theoretical_patch_area
+    overlap_ratio = (theoretical_total_area - covered_pixels) / theoretical_total_area * 100 if theoretical_total_area > 0 else 0
+    
+    # 覆盖深度统计
+    max_depth = int(coverage_map.max())
+    depth_counts = [np.sum(coverage_map == d) for d in range(1, max_depth + 1)]
+    
+    # 创建统计文本
+    stats_text = f"""
+=== Coverage Statistics ===
+
+Image Configuration:
+  • Image Size: {img_size}×{img_size} = {total_pixels:,} pixels
+  • Patch Size: {patch_size}×{patch_size} = {theoretical_patch_area:,} pixels/patch
+  • Number of Nodes: {N}
+
+ViT Patch Grid:
+  • Grid Size: {n_patches}×{n_patches} = {n_patches**2} patches
+  • Each ViT patch: {patch_size}×{patch_size} pixels
+  • Remainder: {remainder} pixels ({"truncated" if remainder > 0 else "none"})
+  • Used area: {n_patches*patch_size}×{n_patches*patch_size} = {(n_patches*patch_size)**2:,} pixels
+
+Node ROI Coverage:
+  • Theoretical total area: {N} × {theoretical_patch_area:,} = {theoretical_total_area:,} pixels
+  • Actual covered pixels: {covered_pixels:,} pixels
+  • Coverage Ratio: {coverage_ratio:.2f}%
+  • Uncovered pixels: {uncovered_pixels:,} ({100-coverage_ratio:.2f}%)
+  • Overlap Ratio: {overlap_ratio:.2f}%
+
+Coverage Depth Distribution:
+"""
+    
+    for d in range(1, min(max_depth + 1, 6)):  # 最多显示5层
+        count = depth_counts[d-1] if d <= len(depth_counts) else 0
+        pct = count / covered_pixels * 100 if covered_pixels > 0 else 0
+        stats_text += f"  • Depth {d}: {count:,} pixels ({pct:.1f}%)\n"
+    
+    if max_depth > 5:
+        remaining = sum(depth_counts[4:])
+        pct = remaining / covered_pixels * 100 if covered_pixels > 0 else 0
+        stats_text += f"  • Depth 6+: {remaining:,} pixels ({pct:.1f}%)\n"
+    
+    stats_text += f"""
+Key Insight:
+  With {N} nodes and {patch_size}×{patch_size} ROI patches on a 
+  {img_size}×{img_size} image, the coverage is {coverage_ratio:.1f}%.
+"""
+    
+    ax4.text(0.05, 0.95, stats_text, transform=ax4.transAxes, fontsize=10,
+             verticalalignment='top', family='monospace',
+             bbox=dict(boxstyle='round', facecolor='lightgray', alpha=0.8))
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"\n可视化结果已保存到: {save_path}")
+    
+    # 打印详细统计
+    print("\n" + "="*80)
+    print("详细统计信息")
+    print("="*80)
+    print(f"图像大小: {img_size}×{img_size} = {total_pixels:,} 像素")
+    print(f"Patch大小: {patch_size}×{patch_size} = {theoretical_patch_area:,} 像素/patch")
+    print(f"节点数量: {N}")
+    print(f"\nViT Patch网格:")
+    print(f"  - 网格: {n_patches}×{n_patches} = {n_patches**2} patches")
+    print(f"  - 剩余像素: {remainder} ({'被截断' if remainder > 0 else '无'})")
+    print(f"\n节点ROI覆盖:")
+    print(f"  - 理论总面积: {N} × {theoretical_patch_area:,} = {theoretical_total_area:,} 像素")
+    print(f"  - 实际覆盖像素: {covered_pixels:,} 像素")
+    print(f"  - 覆盖率: {coverage_ratio:.2f}%")
+    print(f"  - 重叠率: {overlap_ratio:.2f}%")
+    
+    return fig
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description='测试basemap采样功能')
@@ -864,7 +1114,24 @@ if __name__ == '__main__':
                         help='指定basemap分辨率（默认256，可设为144/96/48等）')
     parser.add_argument('--compare', action='store_true',
                         help='生成多分辨率对比图')
+    parser.add_argument('--coverage', action='store_true',
+                        help='可视化patch覆盖度（48×48 patch, 256×256图像, 20节点）')
+    parser.add_argument('--patch_size', type=int, default=48,
+                        help='Patch大小（默认48）')
+    parser.add_argument('--img_size', type=int, default=256,
+                        help='图像大小（默认256）')
+    parser.add_argument('--num_nodes', type=int, default=20,
+                        help='节点数量（默认20）')
     args = parser.parse_args()
     
-    main(use_real_data=not args.synthetic, region=args.region, 
-         resolution=args.resolution, compare_resolutions=args.compare)
+    if args.coverage:
+        visualize_patch_coverage(
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            num_nodes=args.num_nodes,
+            region=args.region,
+            save_path=f'test_patch_coverage_{args.patch_size}x{args.patch_size}.png'
+        )
+    else:
+        main(use_real_data=not args.synthetic, region=args.region, 
+             resolution=args.resolution, compare_resolutions=args.compare)
