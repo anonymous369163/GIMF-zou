@@ -375,12 +375,11 @@ def load_real_basemap(resolution=256, dataset_root=None, region='hangzhou'):
         'hegang': '47.332394_130.278898',
     }
     
-    # 自动检测数据集路径
+    # 自动检测数据集路径（使用相对路径，相对于脚本所在目录）
     if dataset_root is None:
-        # 尝试常见路径
+        script_dir = os.path.dirname(os.path.abspath(__file__))
         possible_roots = [
-            '../../../MMDataset',  # 相对于POMO目录
-            '/home/yuepeng/code/MMDM/GIMF-S/MMDataset',  # 绝对路径
+            os.path.join(script_dir, '../../../MMDataset/Gen_dataset'),  # 相对于POMO目录
         ]
         for root in possible_roots:
             if os.path.exists(root):
@@ -475,9 +474,9 @@ def load_real_coords_from_npz(dataset_root=None, region='hangzhou', num_nodes=5,
     }
     
     if dataset_root is None:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
         possible_roots = [
-            '../../../MMDataset/Gen_dataset',
-            '/home/yuepeng/code/MMDM/GIMF-S/MMDataset/Gen_dataset',
+            os.path.join(script_dir, '../../../MMDataset/Gen_dataset'),
         ]
         for root in possible_roots:
             if os.path.exists(root):
@@ -534,20 +533,27 @@ def load_real_coords_from_npz(dataset_root=None, region='hangzhou', num_nodes=5,
     return coords01
 
 
-def visualize_multi_resolution(region='hangzhou', resolutions=None, save_path='test_basemap_multi_resolution.png'):
+def visualize_multi_resolution(region='hangzhou', resolutions=None, patch_size=16, save_path='test_basemap_multi_resolution.png'):
     """
     可视化不同分辨率下的basemap对比
     
     Args:
         region: 区域名称
-        resolutions: 分辨率列表，默认 [256, 144, 96, 48]
+        resolutions: 分辨率列表，默认 [512, 256, 128, 64]
+        patch_size: patch大小，用于绘制网格（默认16）
         save_path: 保存路径
     """
     import math
     
     if resolutions is None:
-        # 默认对比的分辨率（对应不同的 pixel_density 和 patch_size 组合）
-        resolutions = [256, 144, 96, 48]
+        # 根据 patch_size 自动选择合适的分辨率列表
+        if patch_size >= 96:
+            # 大 patch_size 需要更高分辨率才能有足够的 patches
+            resolutions = [576, 384, 288, 192]  # 对应 6×6, 4×4, 3×3, 2×2 patches
+        elif patch_size >= 48:
+            resolutions = [288, 192, 144, 96]  # 对应 6×6, 4×4, 3×3, 2×2 patches
+        else:
+            resolutions = [512, 256, 128, 64]  # 对应 32×32, 16×16, 8×8, 4×4 patches (patch_size=16)
     
     # 计算子图布局
     n_res = len(resolutions)
@@ -579,10 +585,10 @@ def visualize_multi_resolution(region='hangzhou', resolutions=None, save_path='t
         'hegang': '47.332394_130.278898',
     }
     
+    script_dir = os.path.dirname(os.path.abspath(__file__))
     dataset_root = None
     possible_roots = [
-        '../../../MMDataset',
-        '/home/yuepeng/code/MMDM/GIMF-S/MMDataset',
+        os.path.join(script_dir, '../../../MMDataset/Gen_dataset'),
     ]
     for root in possible_roots:
         if os.path.exists(root):
@@ -630,14 +636,14 @@ def visualize_multi_resolution(region='hangzhou', resolutions=None, save_path='t
             w_pix = coords[i, 1] * (res - 1)
             ax.plot(w_pix, h_pix, 'ro', markersize=max(3, 8 - res // 50))
         
-        # 计算对应的patch数量（假设patch_size=48）
-        patch_size = 48
+        # 计算对应的patch数量
         n_patches = res // patch_size
         
-        # 添加patch网格
+        # 添加patch网格（根据分辨率调整线宽）
+        line_width = 0.5 if res <= 256 else 0.3
         for i in range(1, n_patches):
-            ax.axhline(y=i * patch_size - 0.5, color='white', linestyle='--', alpha=0.5, linewidth=0.5)
-            ax.axvline(x=i * patch_size - 0.5, color='white', linestyle='--', alpha=0.5, linewidth=0.5)
+            ax.axhline(y=i * patch_size - 0.5, color='white', linestyle='--', alpha=0.5, linewidth=line_width)
+            ax.axvline(x=i * patch_size - 0.5, color='white', linestyle='--', alpha=0.5, linewidth=line_width)
         
         ax.set_title(f'Resolution: {res}×{res}\n'
                     f'Patches: {n_patches}×{n_patches}={n_patches**2} (patch_size={patch_size})\n'
@@ -658,36 +664,39 @@ def visualize_multi_resolution(region='hangzhou', resolutions=None, save_path='t
     
     # 打印分辨率对应的配置建议
     print("\n" + "="*80)
-    print("分辨率与参数对应关系（problem_size=20）：")
+    print(f"分辨率与参数对应关系（problem_size=20, patch_size={patch_size}）：")
     print("="*80)
-    print(f"{'Resolution':<12} {'pixel_density':<15} {'patch_size':<12} {'Patches':<10} {'Image Tokens':<15}")
+    print(f"{'Resolution':<12} {'pixel_density':<15} {'patch_size':<12} {'Patches':<12} {'Image Tokens':<15}")
     print("-"*80)
     
     for res in resolutions:
-        # 反推 pixel_density（假设 patch_size=48）
+        # 反推 pixel_density
         # img_size = ceil(sqrt(20) * pixel_density / patch_size) * patch_size
-        # res = ceil(4.47 * pd / 48) * 48
-        # 反推 pd ≈ res / 4.47 (近似)
         pd_approx = res / (20 ** 0.5)
-        n_patches = res // 48
+        n_patches = res // patch_size
         img_tokens = n_patches ** 2
-        print(f"{res:<12} ~{pd_approx:<14.0f} 48{'':<10} {n_patches}×{n_patches}={n_patches**2:<6} {img_tokens:<15}")
+        print(f"{res:<12} ~{pd_approx:<14.0f} {patch_size:<12} {n_patches}×{n_patches}={n_patches**2:<6} {img_tokens:<15}")
     
     return fig
 
 
-def main(use_real_data=True, region='hangzhou', resolution=None, compare_resolutions=False):
+def main(use_real_data=True, region='hangzhou', resolution=None, patch_size=16, compare_resolutions=False):
     """主测试函数
     
     Args:
         use_real_data: 是否使用真实数据（True）或合成数据（False）
         region: 使用真实数据时的区域（hangzhou, shanghai等）
         resolution: 指定分辨率（默认256，可设为144/96/48等）
+        patch_size: patch大小（默认16）
         compare_resolutions: 是否生成多分辨率对比图
     """
     # 如果要对比多分辨率
     if compare_resolutions:
-        visualize_multi_resolution(region=region)
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        output_dir = os.path.join(script_dir, 'output')
+        os.makedirs(output_dir, exist_ok=True)
+        save_path = os.path.join(output_dir, f'test_basemap_multi_resolution_patch{patch_size}.png')
+        visualize_multi_resolution(region=region, patch_size=patch_size, save_path=save_path)
         return
     
     # 设置参数（与训练脚本一致）
@@ -766,12 +775,16 @@ def main(use_real_data=True, region='hangzhou', resolution=None, compare_resolut
     else:
         basemap_smoothed = basemap
     
-    # 生成可视化图像
+    # 生成可视化图像（保存到脚本所在目录的 output 子目录）
     print("\n生成可视化图像...")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    output_dir = os.path.join(script_dir, 'output')
+    os.makedirs(output_dir, exist_ok=True)
+    
     if use_real_data:
-        save_path = f'test_basemap_sampling_real_{H}x{W}.png'
+        save_path = os.path.join(output_dir, f'test_basemap_sampling_real_{H}x{W}.png')
     else:
-        save_path = f'test_basemap_sampling_{H}x{W}.png'
+        save_path = os.path.join(output_dir, f'test_basemap_sampling_{H}x{W}.png')
     visualize_sampling(basemap, basemap_smoothed, coords01, smooth_kernel, roi_k=roi_k, save_path=save_path)
     
     # 计算ROI patch覆盖程度统计
@@ -1111,7 +1124,9 @@ if __name__ == '__main__':
                                  'lasa', 'xian', 'shenyang', 'hegang'],
                         help='使用真实数据时的区域（默认: hangzhou）')
     parser.add_argument('--resolution', type=int, default=None,
-                        help='指定basemap分辨率（默认256，可设为144/96/48等）')
+                        help='指定basemap分辨率（默认256，可设为512/256/128/64等）')
+    parser.add_argument('--patch_size', type=int, default=16,
+                        help='patch大小，用于绘制网格（默认16）')
     parser.add_argument('--compare', action='store_true',
                         help='生成多分辨率对比图')
     parser.add_argument('--coverage', action='store_true',

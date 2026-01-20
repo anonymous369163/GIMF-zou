@@ -40,8 +40,11 @@ parser.add_argument('--basemap_norm_clip', type=float, default=3.0, help='Clip v
 parser.add_argument('--use_distance_matrix', type=int, default=1, help='Use roadnet distance matrix (default: 1)')
 
 # Model settings
-parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 16, larger=coarser)')
-parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=coarser)')
+# parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 16, larger=coarser)')  # 每个patch的覆盖还是原来的大小
+# parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=coarser)')  # 图片清晰度下降了
+parser.add_argument('--patch_size', type=int, default=96, help='Patch size for image tokenization (default: 16, larger=coarser)')  # 每个patch的覆盖还是原来的大小
+parser.add_argument('--pixel_density', type=int, default=112, help='Pixel density for image tokenization (default: 56, larger=coarser)')  # 图片清晰度下降了
+
 parser.add_argument('--use_edge_head', type=int, default=1, help='Enable edge prediction head (default: 1)')
 parser.add_argument('--use_edge_bias', type=int, default=0, help='Enable edge bias in decoder (default: 0, 不影响路径选择)')
 
