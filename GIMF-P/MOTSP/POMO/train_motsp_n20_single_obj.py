@@ -40,6 +40,8 @@ parser.add_argument('--basemap_norm_clip', type=float, default=3.0, help='Clip v
 parser.add_argument('--use_distance_matrix', type=int, default=1, help='Use roadnet distance matrix (default: 1)')
 
 # Model settings
+parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 16, larger=coarser)')
+parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=coarser)')
 parser.add_argument('--use_edge_head', type=int, default=1, help='Enable edge prediction head (default: 1)')
 parser.add_argument('--use_edge_bias', type=int, default=0, help='Enable edge bias in decoder (default: 0, 不影响路径选择)')
 
@@ -230,8 +232,6 @@ if DATASETS:
     print(f"  Sample dataset entry: {DATASETS[0]['name']}")
 print(f"{'='*60}\n")
 
-if not DATASETS:
-    raise ValueError(f"No datasets found! Check dataset_root and regions settings.")
 
 env_params = {
     'problem_size': 20,
@@ -269,8 +269,8 @@ model_params = {
     'hyper_hidden_dim': 256,
     'num_objectives': 1,  # Single objective!
     'in_channels': 2 if args.use_basemap else 1,  # 2 channels with basemap, 1 without
-    'patch_size': 16,
-    'pixel_density': 56,  # 56 for 256x256, 10 for 48x48
+    'patch_size': args.patch_size,
+    'pixel_density': args.pixel_density,  # 56 for 256x256, 10 for 48x48  todo: import params  origin: 56
     'fusion_layer_num': 3,
     'bn_num': 10,
     'bn_img_num': 10,
@@ -299,6 +299,15 @@ model_params['img_size'] = math.ceil(
 env_params['img_size'] = model_params['img_size']
 env_params['patch_size'] = model_params['patch_size']
 env_params['in_channels'] = model_params['in_channels']
+
+model_params.update({
+    "use_node_basemap": False,       # 开启方案A
+    "basemap_channel_start": 1,      # 默认: C0=点图, C1+=basemap
+    "basemap_dropout_p": 0.1,        # 可先从 0.0 或 0.1 试起（增强鲁棒性）
+    "basemap_smooth_kernel": 3,      # 可选：3 表示先做一下平滑再采样（分割输出更稳）
+    "basemap_node_hidden_dim": 128,  # 小MLP隐藏层维度（可不写，默认=embedding_dim）
+})
+
 
 # Consistency checks
 assert env_params['num_objectives'] == model_params['num_objectives'], \

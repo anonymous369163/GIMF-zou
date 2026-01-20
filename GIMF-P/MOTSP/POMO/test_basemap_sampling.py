@@ -1,0 +1,870 @@
+"""
+测试 basemap 采样功能和 ROI patch 覆盖程度
+
+参数说明：
+- smooth_kernel: 对整个basemap图像的预处理参数（对每个像素周围做平均池化）
+- roi_k: 每个节点采样时选择的ROI区域大小（例如：roi_k=43 表示43×43像素区域）
+
+使用方法：
+    python test_basemap_sampling.py [--synthetic] [--region hangzhou]
+"""
+import torch
+import torch.nn.functional as F
+import numpy as np
+import os
+import glob
+
+# 设置matplotlib后端（避免GUI问题）
+import matplotlib
+try:
+    # 尝试使用非交互式后端（适合服务器环境）
+    matplotlib.use('Agg')
+except Exception:
+    # 如果失败，使用默认后端
+    pass
+
+import matplotlib.pyplot as plt
+from matplotlib import patches
+
+# 使用非交互式环境最常用的 DejaVu Sans
+plt.rcParams['font.sans-serif'] = ['DejaVu Sans'] 
+plt.rcParams['axes.unicode_minus'] = False  # 解决负号显示为方块的问题 
+
+# 导入BasemapManager用于加载真实basemap
+from BasemapManager import BasemapManager
+# 从MOTSPModel导入sample_basemap_roi函数，避免重复代码
+from MOTSPModel import sample_basemap_roi
+
+def get_bilinear_interpolation_pixels(h, w, H, W):
+    """计算双线性插值涉及的像素位置和权重"""
+    # 将归一化坐标转换为像素坐标
+    # align_corners=True: [0,1] -> [0, H-1] 和 [0, W-1]
+    h_pixel = h * (H - 1)
+    w_pixel = w * (W - 1)
+    
+    # 找到四个相邻像素
+    h0 = int(np.floor(h_pixel))
+    h1 = min(int(np.ceil(h_pixel)), H - 1)
+    w0 = int(np.floor(w_pixel))
+    w1 = min(int(np.ceil(w_pixel)), W - 1)
+    
+    # 计算插值权重
+    dh = h_pixel - h0
+    dw = w_pixel - w0
+    
+    pixels = [
+        (h0, w0, (1 - dh) * (1 - dw)),  # 左上
+        (h0, w1, (1 - dh) * dw),         # 右上
+        (h1, w0, dh * (1 - dw)),         # 左下
+        (h1, w1, dh * dw),               # 右下
+    ]
+    
+    return pixels, (h_pixel, w_pixel)
+
+
+def visualize_sampling(basemap_original, basemap_smoothed, coords01, 
+                       smooth_kernel, roi_k=None, save_path='test_basemap_sampling.png'):
+    """可视化采样过程
+    
+    Args:
+        basemap_original: 原始basemap
+        basemap_smoothed: 平滑后的basemap
+        coords01: 归一化坐标
+        smooth_kernel: 平滑kernel大小
+        roi_k: ROI patch大小（如果使用ROI采样，默认11）
+        save_path: 保存路径
+    """
+    B, C, H, W = basemap_original.shape
+    N = coords01.shape[1]
+    
+    fig, axes = plt.subplots(2, 2, figsize=(16, 16))
+    title = f'Basemap采样可视化 (H={H}, W={W}, smooth_kernel={smooth_kernel}'
+    if roi_k is not None:
+        title += f', ROI_k={roi_k}'
+    title += ')'
+    fig.suptitle(title, fontsize=16, fontweight='bold')
+    
+    # 使用第一个通道进行可视化
+    bm_orig = basemap_original[0, 0].cpu().numpy()
+    bm_smooth = basemap_smoothed[0, 0].cpu().numpy()
+    
+    # 1. 原始basemap + 采样位置 + ROI patch（如果提供roi_k）或感受野
+    ax1 = axes[0, 0]
+    im1 = ax1.imshow(bm_orig, cmap='viridis', origin='upper')
+    if roi_k is not None:
+        ax1.set_title(f'原始Basemap + 采样位置 + ROI Patch ({roi_k}×{roi_k})', fontsize=14, fontweight='bold')
+    else:
+        ax1.set_title('原始Basemap + 采样位置 + 感受野', fontsize=14, fontweight='bold')
+    
+    # 用于图例标记
+    legend_added_bilinear = False
+    legend_added_roi = False
+    legend_added_receptive = False
+    
+    # 为了清晰显示20个节点，减小标记大小
+    marker_size = 6 if N > 10 else 10
+    
+    for i in range(N):
+        h, w = coords01[0, i, 0].item(), coords01[0, i, 1].item()
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        
+        # 绘制采样点
+        ax1.plot(w_pix, h_pix, 'ro', markersize=marker_size, label='采样点' if i == 0 else '')
+        
+        # 如果提供了roi_k，绘制ROI patch区域
+        if roi_k is not None:
+            r = (roi_k - 1) // 2  # ROI半径
+            h_center = int(round(h_pix))
+            w_center = int(round(w_pix))
+            
+            # 计算ROI边界
+            roi_h_min = max(0, h_center - r)
+            roi_h_max = min(H - 1, h_center + r)
+            roi_w_min = max(0, w_center - r)
+            roi_w_max = min(W - 1, w_center + r)
+            
+            # 绘制ROI区域（绿色半透明填充）
+            roi_rect = patches.Rectangle(
+                (roi_w_min - 0.5, roi_h_min - 0.5),
+                roi_w_max - roi_w_min + 1,
+                roi_h_max - roi_h_min + 1,
+                linewidth=3, edgecolor='lime', facecolor='lime', 
+                alpha=0.3,
+                label=f'ROI Patch ({roi_k}×{roi_k})' if not legend_added_roi else ''
+            )
+            ax1.add_patch(roi_rect)
+            legend_added_roi = True
+            
+            # 在ROI中心标注大小信息（只在前几个节点显示，避免过于拥挤）
+            if i < 3:  # 只显示前3个节点的标注
+                center_h = (roi_h_min + roi_h_max) / 2
+                center_w = (roi_w_min + roi_w_max) / 2
+                roi_size_h = roi_h_max - roi_h_min + 1
+                roi_size_w = roi_w_max - roi_w_min + 1
+                roi_pct_h = roi_size_h / H * 100
+                roi_pct_w = roi_size_w / W * 100
+                ax1.text(center_w, center_h, f'ROI\n{roi_size_w}×{roi_size_h}\n({roi_pct_w:.1f}%)',
+                        ha='center', va='center', fontsize=7, 
+                        color='darkgreen', fontweight='bold',
+                        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8, edgecolor='lime'))
+        else:
+            # 如果没有roi_k，显示感受野（保留原有逻辑）
+            # 计算双线性插值涉及的像素
+            pixels, (h_float, w_float) = get_bilinear_interpolation_pixels(h, w, H, W)
+            bilinear_pixels = [(p[0], p[1]) for p in pixels if p[2] > 0.001]
+            
+            # 计算完整的感受野范围（包括平滑kernel的影响）
+            affected_pixels = set()
+            
+            if smooth_kernel > 1:
+                k_half = smooth_kernel // 2
+                # 计算所有受影响的像素（包括平滑kernel的影响）
+                for h_idx, w_idx, weight in pixels:
+                    if weight > 0.001:
+                        # 以每个双线性插值像素为中心，扩展kernel范围
+                        for dh in range(-k_half, k_half + 1):
+                            for dw in range(-k_half, k_half + 1):
+                                nh, nw = h_idx + dh, w_idx + dw
+                                if 0 <= nh < H and 0 <= nw < W:
+                                    affected_pixels.add((nh, nw))
+            else:
+                # 没有平滑kernel时，感受野就是双线性插值的2x2区域
+                for h_idx, w_idx, weight in pixels:
+                    if weight > 0.001:
+                        affected_pixels.add((h_idx, w_idx))
+            
+            # 绘制完整感受野范围（半透明青色背景）
+            if affected_pixels:
+                receptive_h_min = min(p[0] for p in affected_pixels)
+                receptive_h_max = max(p[0] for p in affected_pixels)
+                receptive_w_min = min(p[1] for p in affected_pixels)
+                receptive_w_max = max(p[1] for p in affected_pixels)
+                
+                # 绘制感受野矩形（半透明）
+                receptive_rect = patches.Rectangle(
+                    (receptive_w_min - 0.5, receptive_h_min - 0.5),
+                    receptive_w_max - receptive_w_min + 1,
+                    receptive_h_max - receptive_h_min + 1,
+                    linewidth=2, edgecolor='cyan', facecolor='cyan', 
+                    alpha=0.25, linestyle='--',
+                    label='感受野范围' if not legend_added_receptive else ''
+                )
+                ax1.add_patch(receptive_rect)
+                legend_added_receptive = True
+                
+                # 在感受野中心标注大小信息
+                center_h = (receptive_h_min + receptive_h_max) / 2
+                center_w = (receptive_w_min + receptive_w_max) / 2
+                rf_size_h = receptive_h_max - receptive_h_min + 1
+                rf_size_w = receptive_w_max - receptive_w_min + 1
+                rf_pct_h = rf_size_h / H * 100
+                rf_pct_w = rf_size_w / W * 100
+                ax1.text(center_w, center_h, f'RF\n{rf_size_w}×{rf_size_h}\n({rf_pct_w:.1f}%)',
+                        ha='center', va='center', fontsize=7, 
+                        color='cyan', fontweight='bold',
+                        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.7, edgecolor='cyan'))
+            
+            # 绘制双线性插值涉及的像素（黄色边框，更明显）
+            for h_idx, w_idx, weight in pixels:
+                if weight > 0.001:
+                    rect = patches.Rectangle(
+                        (w_idx - 0.5, h_idx - 0.5), 1, 1,
+                        linewidth=2, edgecolor='yellow', facecolor='yellow', alpha=0.4,
+                        label='双线性插值区域' if not legend_added_bilinear else ''
+                    )
+                    ax1.add_patch(rect)
+                    legend_added_bilinear = True
+                    # 只在第一个节点显示权重文字，避免过于拥挤
+                    if i == 0:
+                        ax1.text(w_idx, h_idx, f'{weight:.2f}', 
+                                ha='center', va='center', fontsize=7, 
+                                color='black', fontweight='bold')
+    
+    ax1.set_xlabel('W (宽度)', fontsize=12)
+    ax1.set_ylabel('H (高度)', fontsize=12)
+    ax1.legend(loc='upper right', fontsize=9)
+    plt.colorbar(im1, ax=ax1)
+    
+    # 2. 平滑后的basemap + 采样位置
+    ax2 = axes[0, 1]
+    im2 = ax2.imshow(bm_smooth, cmap='viridis', origin='upper')
+    ax2.set_title(f'平滑后Basemap (kernel={smooth_kernel}) + 采样位置', 
+                 fontsize=14, fontweight='bold')
+    
+    for i in range(N):
+        h, w = coords01[0, i, 0].item(), coords01[0, i, 1].item()
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        ax2.plot(w_pix, h_pix, 'ro', markersize=marker_size)
+    
+    ax2.set_xlabel('W (宽度)', fontsize=12)
+    ax2.set_ylabel('H (高度)', fontsize=12)
+    plt.colorbar(im2, ax=ax2)
+    
+    # 3. 放大显示第一个采样点周围的区域
+    if N > 0:
+        ax3 = axes[1, 0]
+        h, w = coords01[0, 0, 0].item(), coords01[0, 0, 1].item()
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        
+        # 显示周围区域（扩大显示范围，如果使用ROI则显示ROI范围）
+        if roi_k is not None:
+            margin = max((roi_k - 1) // 2 + 5, smooth_kernel + 2)
+        else:
+            margin = max(5, smooth_kernel + 2)
+        h_min = max(0, int(h_pix) - margin)
+        h_max = min(H, int(h_pix) + margin + 1)
+        w_min = max(0, int(w_pix) - margin)
+        w_max = min(W, int(w_pix) + margin + 1)
+        
+        crop_orig = bm_orig[h_min:h_max, w_min:w_max]
+        im3 = ax3.imshow(crop_orig, cmap='viridis', origin='upper', 
+                        extent=[w_min-0.5, w_max-0.5, h_max-0.5, h_min-0.5])
+        
+        if roi_k is not None:
+            ax3.set_title(f'采样点1周围区域 (放大视图) - ROI Patch ({roi_k}×{roi_k})', fontsize=14, fontweight='bold')
+        else:
+            ax3.set_title(f'采样点1周围区域 (放大视图)', fontsize=14, fontweight='bold')
+        
+        # 绘制采样点
+        ax3.plot(w_pix, h_pix, 'ro', markersize=12, label='采样位置')
+        
+        # 如果使用ROI，绘制ROI区域
+        if roi_k is not None:
+            r = (roi_k - 1) // 2
+            h_center = int(round(h_pix))
+            w_center = int(round(w_pix))
+            roi_h_min = max(0, h_center - r)
+            roi_h_max = min(H - 1, h_center + r)
+            roi_w_min = max(0, w_center - r)
+            roi_w_max = min(W - 1, w_center + r)
+            
+            # 绘制ROI边框（绿色粗边框）
+            roi_rect = patches.Rectangle(
+                (roi_w_min - 0.5, roi_h_min - 0.5),
+                roi_w_max - roi_w_min + 1,
+                roi_h_max - roi_h_min + 1,
+                linewidth=4, edgecolor='lime', facecolor='none',
+                label=f'ROI Patch ({roi_k}×{roi_k})'
+            )
+            ax3.add_patch(roi_rect)
+            
+            # 填充ROI区域（半透明）
+            for ph in range(roi_h_min, roi_h_max + 1):
+                for pw in range(roi_w_min, roi_w_max + 1):
+                    if h_min <= ph < h_max and w_min <= pw < w_max:
+                        rect = patches.Rectangle(
+                            (pw - 0.5, ph - 0.5), 1, 1,
+                            linewidth=0, facecolor='lime', alpha=0.2
+                        )
+                        ax3.add_patch(rect)
+        else:
+            # 如果没有ROI，绘制双线性插值涉及的像素
+            pixels, _ = get_bilinear_interpolation_pixels(h, w, H, W)
+            for h_idx, w_idx, weight in pixels:
+                if weight > 0.01:
+                    rect = patches.Rectangle(
+                        (w_idx - 0.5, h_idx - 0.5), 1, 1,
+                        linewidth=3, edgecolor='yellow', facecolor='none', alpha=0.8
+                    )
+                    ax3.add_patch(rect)
+                    ax3.text(w_idx, h_idx, f'{weight:.2f}', 
+                            ha='center', va='center', fontsize=10, color='yellow', fontweight='bold')
+            
+            # 绘制平滑kernel的影响范围（如果启用）
+            if smooth_kernel > 1:
+                for dh in range(-smooth_kernel//2, smooth_kernel//2 + 1):
+                    for dw in range(-smooth_kernel//2, smooth_kernel//2 + 1):
+                        h_smooth = int(h_pix) + dh
+                        w_smooth = int(w_pix) + dw
+                        if 0 <= h_smooth < H and 0 <= w_smooth < W:
+                            circle = patches.Circle(
+                                (w_smooth, h_smooth), 0.3,
+                                color='cyan', alpha=0.3, fill=True
+                            )
+                            ax3.add_patch(circle)
+        
+        ax3.set_xlabel('W (宽度)', fontsize=12)
+        ax3.set_ylabel('H (高度)', fontsize=12)
+        ax3.legend()
+        ax3.grid(True, alpha=0.3)
+        plt.colorbar(im3, ax=ax3)
+    
+    # 4. ROI采样值展示（使用roi_k=11作为示例）
+    ax4 = axes[1, 1]
+    # 使用ROI采样代替单点采样
+    roi_feat = sample_basemap_roi(basemap_original, coords01, k=11, pool='mean')
+    
+    x = np.arange(N)
+    ax4.bar(x, roi_feat[0, :, 0].cpu().numpy(), alpha=0.7, color='steelblue')
+    ax4.set_xlabel('节点索引', fontsize=12)
+    ax4.set_ylabel('采样值', fontsize=12)
+    ax4.set_title('ROI采样值 (11×11, mean pooling)', fontsize=14, fontweight='bold')
+    ax4.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"可视化结果已保存到: {save_path}")
+    return fig
+
+
+def load_real_basemap(resolution=256, dataset_root=None, region='hangzhou'):
+    """
+    加载真实的basemap数据（mask_prob_*.tif）
+    
+    Args:
+        resolution: 目标分辨率（与训练时一致，默认256）
+        dataset_root: 数据集根目录（默认自动检测）
+        region: 区域名称（hangzhou, shanghai等）
+    
+    Returns:
+        basemap: torch.Tensor (1, 1, H, W) 处理后的basemap
+        basemap_path: 原始文件路径
+    """
+    # 区域坐标映射
+    REGION_MAPPING = {
+        'hangzhou': '30.256330_120.159448',
+        'shanghai': '31.240186_121.496062',
+        'chongqing': '29.558731_106.522964',
+        'chengdu': '30.657398_104.065859',
+        'lasa': '29.657377_91.117333',
+        'xian': '34.269888_108.947180',
+        'shenyang': '41.796906_123.410659',
+        'hegang': '47.332394_130.278898',
+    }
+    
+    # 自动检测数据集路径
+    if dataset_root is None:
+        # 尝试常见路径
+        possible_roots = [
+            '../../../MMDataset',  # 相对于POMO目录
+            '/home/yuepeng/code/MMDM/GIMF-S/MMDataset',  # 绝对路径
+        ]
+        for root in possible_roots:
+            if os.path.exists(root):
+                dataset_root = root
+                break
+    
+    if dataset_root is None or not os.path.exists(dataset_root):
+        raise FileNotFoundError(f"无法找到数据集目录，请指定 dataset_root 参数")
+    
+    # 获取区域坐标
+    region_coord = REGION_MAPPING.get(region.lower(), region)
+    region_path = os.path.join(dataset_root, region_coord)
+    
+    if not os.path.exists(region_path):
+        raise FileNotFoundError(f"区域路径不存在: {region_path}")
+    
+    # 查找mask_prob文件
+    basemap_files = glob.glob(os.path.join(region_path, '*', 'mask_prob_*.tif'))
+    
+    if not basemap_files:
+        raise FileNotFoundError(f"在 {region_path} 中未找到 mask_prob_*.tif 文件")
+    
+    # 使用第一个找到的文件
+    basemap_path = basemap_files[0]
+    print(f"加载真实basemap: {basemap_path}")
+    
+    # 使用BasemapManager加载和缩放
+    manager = BasemapManager(cache_dir='data/basemap_cache')
+    basemap_tensor = manager.get_basemap(
+        basemap_path=basemap_path,
+        resolution=resolution,
+        downscale_method='AREA'
+    )
+    
+    # 转换为 (1, 1, H, W) 格式
+    basemap = basemap_tensor.unsqueeze(0).unsqueeze(0)
+    
+    print(f"  处理后尺寸: {basemap.shape}")
+    print(f"  值范围: [{basemap.min().item():.4f}, {basemap.max().item():.4f}]")
+    
+    return basemap, basemap_path
+
+
+def compute_roi_coverage(coords01, H, W, roi_k):
+    """计算ROI覆盖程度统计"""
+    N = coords01.shape[1]
+    covered_pixels = set()
+    roi_areas = []
+    pixel_coverage_count = {}
+    
+    for i in range(N):
+        h, w = coords01[0, i, 0].item(), coords01[0, i, 1].item()
+        h_pix = h * (H - 1)
+        w_pix = w * (W - 1)
+        r = (roi_k - 1) // 2
+        h_center = int(round(h_pix))
+        w_center = int(round(w_pix))
+        
+        roi_h_min = max(0, h_center - r)
+        roi_h_max = min(H - 1, h_center + r)
+        roi_w_min = max(0, w_center - r)
+        roi_w_max = min(W - 1, w_center + r)
+        
+        roi_pixels = set()
+        for ph in range(roi_h_min, roi_h_max + 1):
+            for pw in range(roi_w_min, roi_w_max + 1):
+                covered_pixels.add((ph, pw))
+                roi_pixels.add((ph, pw))
+                pixel_coverage_count[(ph, pw)] = pixel_coverage_count.get((ph, pw), 0) + 1
+        
+        roi_areas.append(len(roi_pixels))
+    
+    return covered_pixels, roi_areas, pixel_coverage_count
+
+
+def load_real_coords_from_npz(dataset_root=None, region='hangzhou', num_nodes=5, random_sample=True):
+    """
+    从真实的npz数据集中加载节点坐标
+    
+    Args:
+        dataset_root: 数据集根目录
+        region: 区域名称
+        num_nodes: 要加载的节点数量
+        random_sample: 是否随机采样节点（True）或取前N个（False）
+    
+    Returns:
+        coords01: torch.Tensor (1, N, 2) 归一化坐标
+    """
+    REGION_MAPPING = {
+        'hangzhou': '30.256330_120.159448',
+        'shanghai': '31.240186_121.496062',
+    }
+    
+    if dataset_root is None:
+        possible_roots = [
+            '../../../MMDataset/Gen_dataset',
+            '/home/yuepeng/code/MMDM/GIMF-S/MMDataset/Gen_dataset',
+        ]
+        for root in possible_roots:
+            if os.path.exists(root):
+                dataset_root = root
+                break
+    
+    if dataset_root is None:
+        return None
+    
+    region_coord = REGION_MAPPING.get(region.lower(), region)
+    region_path = os.path.join(dataset_root, region_coord)
+    
+    if not os.path.exists(region_path):
+        return None
+    
+    # 查找npz文件
+    npz_files = glob.glob(os.path.join(region_path, '*', 'distance_dataset_train_*.npz'))
+    
+    if not npz_files:
+        return None
+    
+    # 加载第一个npz文件
+    npz_path = npz_files[0]
+    print(f"从真实数据集加载坐标: {npz_path}")
+    
+    data = np.load(npz_path)
+    # 假设coordinates存储在 'problems' 或 'coords' 键中
+    if 'problems' in data:
+        all_coords = data['problems']  # (num_samples, num_nodes, 2)
+    elif 'coords' in data:
+        all_coords = data['coords']
+    else:
+        print(f"  NPZ文件中未找到坐标数据，使用随机坐标")
+        return None
+    
+    # 取第一个样本的所有节点
+    sample_coords = all_coords[0, :, :2]  # (total_nodes, 2)
+    total_available = sample_coords.shape[0]
+    
+    if random_sample and total_available >= num_nodes:
+        # 随机采样N个节点
+        indices = np.random.choice(total_available, size=num_nodes, replace=False)
+        coords = sample_coords[indices]  # (N, 2)
+        print(f"  从 {total_available} 个节点中随机采样了 {num_nodes} 个节点")
+    else:
+        # 取前N个节点
+        coords = sample_coords[:num_nodes, :2]  # (N, 2)
+        print(f"  加载了前 {num_nodes} 个节点（共 {total_available} 个可用）")
+    
+    coords01 = torch.from_numpy(coords).float().unsqueeze(0)  # (1, N, 2)
+    
+    print(f"  坐标范围: [{coords01.min().item():.4f}, {coords01.max().item():.4f}]")
+    
+    return coords01
+
+
+def visualize_multi_resolution(region='hangzhou', resolutions=None, save_path='test_basemap_multi_resolution.png'):
+    """
+    可视化不同分辨率下的basemap对比
+    
+    Args:
+        region: 区域名称
+        resolutions: 分辨率列表，默认 [256, 144, 96, 48]
+        save_path: 保存路径
+    """
+    import math
+    
+    if resolutions is None:
+        # 默认对比的分辨率（对应不同的 pixel_density 和 patch_size 组合）
+        resolutions = [256, 144, 96, 48]
+    
+    # 计算子图布局
+    n_res = len(resolutions)
+    n_cols = min(4, n_res)
+    n_rows = (n_res + n_cols - 1) // n_cols
+    
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5 * n_cols, 5 * n_rows))
+    if n_rows == 1 and n_cols == 1:
+        axes = np.array([[axes]])
+    elif n_rows == 1:
+        axes = axes.reshape(1, -1)
+    elif n_cols == 1:
+        axes = axes.reshape(-1, 1)
+    
+    fig.suptitle(f'Basemap Multi-Resolution Comparison ({region})', fontsize=16, fontweight='bold')
+    
+    # 加载不同分辨率的basemap
+    manager = BasemapManager(cache_dir='data/basemap_cache')
+    
+    # 找到basemap文件
+    REGION_MAPPING = {
+        'hangzhou': '30.256330_120.159448',
+        'shanghai': '31.240186_121.496062',
+        'chongqing': '29.558731_106.522964',
+        'chengdu': '30.657398_104.065859',
+        'lasa': '29.657377_91.117333',
+        'xian': '34.269888_108.947180',
+        'shenyang': '41.796906_123.410659',
+        'hegang': '47.332394_130.278898',
+    }
+    
+    dataset_root = None
+    possible_roots = [
+        '../../../MMDataset',
+        '/home/yuepeng/code/MMDM/GIMF-S/MMDataset',
+    ]
+    for root in possible_roots:
+        if os.path.exists(root):
+            dataset_root = root
+            break
+    
+    if dataset_root is None:
+        print("无法找到数据集目录")
+        return
+    
+    region_coord = REGION_MAPPING.get(region.lower(), region)
+    region_path = os.path.join(dataset_root, region_coord)
+    basemap_files = glob.glob(os.path.join(region_path, '*', 'mask_prob_*.tif'))
+    
+    if not basemap_files:
+        print(f"在 {region_path} 中未找到 mask_prob_*.tif 文件")
+        return
+    
+    basemap_path = basemap_files[0]
+    print(f"加载basemap: {basemap_path}")
+    
+    # 生成随机节点坐标（用于展示）
+    np.random.seed(42)
+    N = 20
+    coords = np.array([[np.random.uniform(0.1, 0.9), np.random.uniform(0.1, 0.9)] for _ in range(N)])
+    
+    for idx, res in enumerate(resolutions):
+        row, col = idx // n_cols, idx % n_cols
+        ax = axes[row, col]
+        
+        # 加载指定分辨率的basemap
+        basemap_tensor = manager.get_basemap(
+            basemap_path=basemap_path,
+            resolution=res,
+            downscale_method='AREA'
+        )
+        basemap_np = basemap_tensor.numpy()
+        
+        # 显示basemap
+        im = ax.imshow(basemap_np, cmap='viridis', origin='upper')
+        
+        # 绘制节点位置
+        for i in range(N):
+            h_pix = coords[i, 0] * (res - 1)
+            w_pix = coords[i, 1] * (res - 1)
+            ax.plot(w_pix, h_pix, 'ro', markersize=max(3, 8 - res // 50))
+        
+        # 计算对应的patch数量（假设patch_size=48）
+        patch_size = 48
+        n_patches = res // patch_size
+        
+        # 添加patch网格
+        for i in range(1, n_patches):
+            ax.axhline(y=i * patch_size - 0.5, color='white', linestyle='--', alpha=0.5, linewidth=0.5)
+            ax.axvline(x=i * patch_size - 0.5, color='white', linestyle='--', alpha=0.5, linewidth=0.5)
+        
+        ax.set_title(f'Resolution: {res}×{res}\n'
+                    f'Patches: {n_patches}×{n_patches}={n_patches**2} (patch_size={patch_size})\n'
+                    f'Value range: [{basemap_np.min():.3f}, {basemap_np.max():.3f}]',
+                    fontsize=10)
+        ax.set_xlabel(f'Width ({res} pixels)')
+        ax.set_ylabel(f'Height ({res} pixels)')
+        plt.colorbar(im, ax=ax, shrink=0.8)
+    
+    # 隐藏多余的子图
+    for idx in range(n_res, n_rows * n_cols):
+        row, col = idx // n_cols, idx % n_cols
+        axes[row, col].axis('off')
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"\n多分辨率对比图已保存到: {save_path}")
+    
+    # 打印分辨率对应的配置建议
+    print("\n" + "="*80)
+    print("分辨率与参数对应关系（problem_size=20）：")
+    print("="*80)
+    print(f"{'Resolution':<12} {'pixel_density':<15} {'patch_size':<12} {'Patches':<10} {'Image Tokens':<15}")
+    print("-"*80)
+    
+    for res in resolutions:
+        # 反推 pixel_density（假设 patch_size=48）
+        # img_size = ceil(sqrt(20) * pixel_density / patch_size) * patch_size
+        # res = ceil(4.47 * pd / 48) * 48
+        # 反推 pd ≈ res / 4.47 (近似)
+        pd_approx = res / (20 ** 0.5)
+        n_patches = res // 48
+        img_tokens = n_patches ** 2
+        print(f"{res:<12} ~{pd_approx:<14.0f} 48{'':<10} {n_patches}×{n_patches}={n_patches**2:<6} {img_tokens:<15}")
+    
+    return fig
+
+
+def main(use_real_data=True, region='hangzhou', resolution=None, compare_resolutions=False):
+    """主测试函数
+    
+    Args:
+        use_real_data: 是否使用真实数据（True）或合成数据（False）
+        region: 使用真实数据时的区域（hangzhou, shanghai等）
+        resolution: 指定分辨率（默认256，可设为144/96/48等）
+        compare_resolutions: 是否生成多分辨率对比图
+    """
+    # 如果要对比多分辨率
+    if compare_resolutions:
+        visualize_multi_resolution(region=region)
+        return
+    
+    # 设置参数（与训练脚本一致）
+    H = W = resolution if resolution else 256  # 可指定分辨率
+    N = 20  # 测试节点数量（随机采样20个节点）
+    smooth_kernel = 3  # 与训练脚本一致
+    
+    # ROI大小根据分辨率自适应调整（保持相对覆盖比例）
+    # 原始：256分辨率下 roi_k=43，约占 16.8%
+    roi_k = max(5, int(43 * H / 256))  # 按比例缩放，最小5
+    if roi_k % 2 == 0:
+        roi_k += 1  # 确保是奇数
+    
+    print("="*80)
+    print("Basemap采样测试程序")
+    print("="*80)
+    print(f"数据模式: {'真实数据' if use_real_data else '合成数据'}")
+    print(f"Basemap尺寸: {H} x {W}")
+    print(f"平滑kernel: {smooth_kernel} x {smooth_kernel}")
+    print(f"ROI patch大小: {roi_k} x {roi_k}")
+    print(f"测试节点数: {N}")
+    
+    basemap_path = None
+    
+    if use_real_data:
+        # 加载真实basemap（mask_prob_*.tif -> 指定分辨率）
+        try:
+            basemap, basemap_path = load_real_basemap(
+                resolution=H,  # 使用指定的分辨率
+                region=region
+            )
+            print(f"\n成功加载真实basemap!")
+            
+            # 尝试加载真实坐标（随机采样）
+            real_coords = load_real_coords_from_npz(region=region, num_nodes=N, random_sample=True)
+            if real_coords is not None:
+                coords01 = real_coords
+                print(f"使用真实节点坐标（随机采样）")
+            else:
+                # 使用随机生成的测试坐标
+                np.random.seed(42)  # 设置随机种子以便复现
+                coords01 = torch.tensor([[
+                    [np.random.uniform(0.05, 0.95), np.random.uniform(0.05, 0.95)]
+                    for _ in range(N)
+                ]], dtype=torch.float32)
+                print(f"使用随机生成的测试坐标")
+                
+        except Exception as e:
+            print(f"\n加载真实数据失败: {e}")
+            print("回退到合成数据模式...")
+            use_real_data = False
+    
+    if not use_real_data:
+        # 创建合成测试basemap
+        basemap = torch.zeros(1, 1, H, W)
+        
+        # 添加一些特征模式
+        y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
+        basemap[0, 0] = (torch.sin(x / 20) * torch.cos(y / 20) + 1) / 2
+        basemap[0, 0] += 0.3 * (torch.rand(H, W) - 0.5)  # 添加噪声
+        
+        # 创建随机测试节点坐标（归一化到[0,1]）
+        np.random.seed(42)  # 设置随机种子以便复现
+        coords01 = torch.tensor([[
+            [np.random.uniform(0.05, 0.95), np.random.uniform(0.05, 0.95)]
+            for _ in range(N)
+        ]], dtype=torch.float32)
+    
+    # 执行ROI采样（不再使用单点采样）
+    sampled = sample_basemap_roi(basemap, coords01, k=roi_k, pool='mean')
+    
+    # 如果需要平滑basemap用于可视化，可以单独处理
+    if smooth_kernel > 1:
+        k = int(smooth_kernel)
+        basemap_smoothed = F.avg_pool2d(basemap, kernel_size=k, stride=1, padding=k // 2, count_include_pad=False)
+    else:
+        basemap_smoothed = basemap
+    
+    # 生成可视化图像
+    print("\n生成可视化图像...")
+    if use_real_data:
+        save_path = f'test_basemap_sampling_real_{H}x{W}.png'
+    else:
+        save_path = f'test_basemap_sampling_{H}x{W}.png'
+    visualize_sampling(basemap, basemap_smoothed, coords01, smooth_kernel, roi_k=roi_k, save_path=save_path)
+    
+    # 计算ROI patch覆盖程度统计
+    print("\n" + "="*80)
+    print(f"ROI Patch覆盖程度分析（{N}个节点，ROI大小={roi_k}×{roi_k}）")
+    print("="*80)
+    
+    covered_pixels, roi_areas, pixel_coverage_count = compute_roi_coverage(coords01, H, W, roi_k)
+    
+    total_pixels = H * W
+    covered_count = len(covered_pixels)
+    coverage_ratio = covered_count / total_pixels * 100
+    
+    print(f"\n覆盖统计:")
+    print(f"  - 总像素数: {total_pixels} ({H}×{W})")
+    print(f"  - 被覆盖的像素数: {covered_count}")
+    print(f"  - 覆盖率: {coverage_ratio:.2f}%")
+    print(f"  - 未覆盖的像素数: {total_pixels - covered_count} ({(100-coverage_ratio):.2f}%)")
+    
+    print(f"\n每个节点的ROI面积:")
+    print(f"  - 理论ROI面积: {roi_k}×{roi_k} = {roi_k**2} 像素")
+    print(f"  - 实际ROI面积范围: [{min(roi_areas)}, {max(roi_areas)}] 像素")
+    if min(roi_areas) < roi_k**2:
+        print(f"  - 注意: 边界节点的ROI会被裁剪，导致面积小于理论值")
+    
+    # 计算重叠情况
+    overlap_count = 0
+    for i in range(N):
+        h, w = coords01[0, i, 0].item(), coords01[0, i, 1].item()
+        h_pix, w_pix = h * (H - 1), w * (W - 1)
+        r = (roi_k - 1) // 2
+        h_center, w_center = int(round(h_pix)), int(round(w_pix))
+        roi_h_min = max(0, h_center - r)
+        roi_h_max = min(H - 1, h_center + r)
+        roi_w_min = max(0, w_center - r)
+        roi_w_max = min(W - 1, w_center + r)
+        
+        for j in range(i + 1, N):
+            h2, w2 = coords01[0, j, 0].item(), coords01[0, j, 1].item()
+            h_pix2, w_pix2 = h2 * (H - 1), w2 * (W - 1)
+            h_center2, w_center2 = int(round(h_pix2)), int(round(w_pix2))
+            roi_h_min2 = max(0, h_center2 - r)
+            roi_h_max2 = min(H - 1, h_center2 + r)
+            roi_w_min2 = max(0, w_center2 - r)
+            roi_w_max2 = min(W - 1, w_center2 + r)
+            
+            if not (roi_h_max < roi_h_min2 or roi_h_min > roi_h_max2 or 
+                    roi_w_max < roi_w_min2 or roi_w_min > roi_w_max2):
+                overlap_count += 1
+    
+    print(f"\n节点ROI重叠情况:")
+    print(f"  - 有重叠的节点对数量: {overlap_count} / {N*(N-1)//2}")
+    if overlap_count > 0:
+        overlap_ratio = overlap_count / (N*(N-1)//2) * 100
+        print(f"  - 重叠率: {overlap_ratio:.2f}%")
+    
+    if pixel_coverage_count:
+        max_coverage = max(pixel_coverage_count.values())
+        avg_coverage = sum(pixel_coverage_count.values()) / len(pixel_coverage_count)
+        print(f"\n像素覆盖深度:")
+        print(f"  - 平均每个被覆盖像素被 {avg_coverage:.2f} 个ROI覆盖")
+        print(f"  - 最大覆盖深度: {max_coverage} 个ROI")
+        
+        coverage_dist = {}
+        for count in pixel_coverage_count.values():
+            coverage_dist[count] = coverage_dist.get(count, 0) + 1
+        
+        print(f"  - 覆盖深度分布:")
+        for depth in sorted(coverage_dist.keys()):
+            count = coverage_dist[depth]
+            pct = count / len(pixel_coverage_count) * 100
+            print(f"    * 被 {depth} 个ROI覆盖: {count} 像素 ({pct:.1f}%)")
+    
+    if basemap_path:
+        print(f"\n使用的basemap文件: {basemap_path}")
+    
+    print("\n测试完成！")
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='测试basemap采样功能')
+    parser.add_argument('--synthetic', action='store_true', 
+                        help='使用合成数据而非真实数据')
+    parser.add_argument('--region', type=str, default='hangzhou',
+                        choices=['hangzhou', 'shanghai', 'chongqing', 'chengdu', 
+                                 'lasa', 'xian', 'shenyang', 'hegang'],
+                        help='使用真实数据时的区域（默认: hangzhou）')
+    parser.add_argument('--resolution', type=int, default=None,
+                        help='指定basemap分辨率（默认256，可设为144/96/48等）')
+    parser.add_argument('--compare', action='store_true',
+                        help='生成多分辨率对比图')
+    args = parser.parse_args()
+    
+    main(use_real_data=not args.synthetic, region=args.region, 
+         resolution=args.resolution, compare_resolutions=args.compare)

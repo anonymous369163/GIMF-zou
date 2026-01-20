@@ -70,9 +70,10 @@ REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
 #
 # 旧划分 (有问题): test=00-03 (全在最北边), train=04-15
 # 新划分 (推荐):   test=00,05,10,15 (对角线), train=01-04,06-09,11-14
-TRAIN_FOLDERS="01,02,03,04,06,07,08,09,11,12,13,14"  # 12 locations (对角线之外)
-TEST_FOLDERS="00,05,10,15"                           # 4 locations (对角线)
-
+# TRAIN_FOLDERS="04,05,06,07,08,09,10,11,12,13,14,15"  # 12 locations (南部) 旧划分
+# TEST_FOLDERS="00,01,02,03"                           # 4 locations (北部)
+TRAIN_FOLDERS="01,02,03,04,06,07,08,09,11,12,13,14"  # 
+TEST_FOLDERS="00,05,10,15"                           #  新划分
 # Training settings
 EPOCHS=200                      # Number of training epochs
 BATCH_SIZE=64                   # Training batch size

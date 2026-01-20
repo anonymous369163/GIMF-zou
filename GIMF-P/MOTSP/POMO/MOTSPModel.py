@@ -321,6 +321,65 @@ def _get_encoding(encoded_nodes, node_index_to_pick):
 # ENCODER
 ########################################
 
+def sample_basemap_roi(basemap: torch.Tensor, coords01: torch.Tensor, k: int = 11,
+                       pool: str = "mean_max") -> torch.Tensor:
+    """
+    Sample a KxK ROI around each node and pool to node features.
+
+    Args:
+        basemap: (B, C, H, W)
+        coords01: (B, N, 2) in [0,1], where coords01[...,0] maps to H, coords01[...,1] maps to W
+        k: odd integer ROI size, e.g., 11/15
+        pool: "mean", "max", "mean_max"
+
+    Returns:
+        feat: (B, N, C) or (B, N, 2C) depending on pool
+    """
+    assert k % 2 == 1, "k should be odd"
+    B, C, H, W = basemap.shape
+    coords01 = torch.clamp(coords01, 0.0, 1.0)
+
+    # base grid (B,N,2) in [-1,1], grid_sample expects (x=W, y=H)
+    gx = coords01[..., 1] * 2.0 - 1.0  # W
+    gy = coords01[..., 0] * 2.0 - 1.0  # H
+    base = torch.stack([gx, gy], dim=-1)  # (B, N, 2)
+
+    # offsets in normalized coords
+    r = (k - 1) // 2
+    dy = torch.linspace(-r, r, steps=k, device=basemap.device, dtype=basemap.dtype) * (2.0 / (H - 1))
+    dx = torch.linspace(-r, r, steps=k, device=basemap.device, dtype=basemap.dtype) * (2.0 / (W - 1))
+    oy, ox = torch.meshgrid(dy, dx, indexing="ij")           # (k,k)
+    offset = torch.stack([ox, oy], dim=-1)                   # (k,k,2)  (x,y)
+
+    # build ROI grid: (B, N, k, k, 2) -> (B, N, k*k, 2)
+    grid = base[:, :, None, None, :] + offset[None, None, :, :, :]
+    grid = grid.view(B, -1, k * k, 2)  # (B, N, k*k, 2)
+
+    # sample: output (B, C, N, k*k)
+    sampled = F.grid_sample(
+        basemap, grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    )
+
+    # reshape to (B,N,C,k,k)
+    sampled = sampled.view(B, C, -1, k, k).permute(0, 2, 1, 3, 4).contiguous()
+
+    if pool == "mean":
+        feat = sampled.mean(dim=(3, 4))              # (B,N,C)
+    elif pool == "max":
+        feat = sampled.amax(dim=(3, 4))              # (B,N,C)
+    elif pool == "mean_max":
+        feat_mean = sampled.mean(dim=(3, 4))         # (B,N,C)
+        feat_max = sampled.amax(dim=(3, 4))          # (B,N,C)
+        feat = torch.cat([feat_mean, feat_max], dim=-1)  # (B,N,2C)
+    else:
+        raise ValueError(f"Unknown pool: {pool}")
+
+    return feat
+
+
 class TSP_Encoder(nn.Module):
     def __init__(self, **model_params):
         super().__init__()
@@ -334,25 +393,152 @@ class TSP_Encoder(nn.Module):
         self.embedding = nn.Linear(coord_dim, embedding_dim)
         self.pretrained_satdino = bool(model_params.get('pretrained_satdino', False))
         if self.pretrained_satdino:
-            self.embedding_patch = SatDINOPatchEmbedding(**model_params)
+            self.embedding_patch = SatDINOPatchEmbedding(**model_params)   # 这块是将预训练Dino用来处理卫星图，得到表征信息 目前不打算使用，备用
         else:
             self.embedding_patch = PatchEmbedding(**model_params)
+        
+        # ================================================================
+        # Scheme A: basemap -> node-level semantic feature injection
+        # (Skip PatchEmbedding / layers_img in forward; keep modules for ckpt compatibility.)
+        #
+        # Typical single-objective layout in env:
+        #   img[:,0]   : point canvas
+        #   img[:,1:]  : basemap / segmentation probabilities
+        # ================================================================
+        self.use_node_basemap = bool(self.model_params.get('use_node_basemap', False))
+        self.basemap_channel_start = int(self.model_params.get('basemap_channel_start', 1))
+        self.basemap_dropout_p = float(self.model_params.get('basemap_dropout_p', 0.0))
+        self.basemap_smooth_kernel = self.model_params.get('basemap_smooth_kernel', 1)
+
+        if self.use_node_basemap:
+            in_channels = int(self.model_params.get('in_channels', 1))
+            c_bm = max(1, in_channels - self.basemap_channel_start)
+            hidden = int(self.model_params.get('basemap_node_hidden_dim', embedding_dim))
+
+            # Project sampled basemap values -> embedding_dim
+            # 原来：nn.Linear(c_bm, hidden)
+            # 现在：如果 mean_max -> 2*c_bm
+            pool = str(self.model_params.get("basemap_roi_pool", "mean_max"))
+            mult = 2 if pool == "mean_max" else 1
+            in_dim = c_bm * mult
+
+            self.basemap_node_proj = nn.Sequential(
+                nn.Linear(in_dim, hidden),
+                nn.ReLU(inplace=True),
+                nn.Linear(hidden, embedding_dim),
+            )
+            self.basemap_token_proj = nn.Sequential(
+                nn.Linear(in_dim, hidden),
+                nn.ReLU(inplace=True),
+                nn.Linear(hidden, embedding_dim),
+            )
+
+            # Learned gate to control how much basemap feature is injected into each node
+            self.basemap_gate = nn.Sequential(
+                nn.Linear(embedding_dim * 2, embedding_dim),
+                nn.ReLU(inplace=True),
+                nn.Linear(embedding_dim, 1),
+            )
+
         self.layers = nn.ModuleList([EncoderLayer(**model_params) for _ in range(encoder_layer_num - fusion_layer_num)])
         self.layers_img = nn.ModuleList([EncoderLayer(**model_params) for _ in range(encoder_layer_num - fusion_layer_num)])
         self.fusion_layers = nn.ModuleList([EncoderFusionLayer(**model_params) for _ in range(fusion_layer_num)])
         self.fcp = nn.Parameter(torch.randn(1, self.model_params['bn_num'], embedding_dim))
         self.fcp_img = nn.Parameter(torch.randn(1, self.model_params['bn_img_num'], embedding_dim))
 
-    def forward(self, data, img):
-        embedded_input = self.embedding(data)
-        embedded_patch = self.embedding_patch(img)
+    def _sample_basemap_roi(self, basemap: torch.Tensor, coords01: torch.Tensor, k: int = 11,
+                            pool: str = "mean_max") -> torch.Tensor:
+        """Wrapper method that calls the module-level sample_basemap_roi function."""
+        return sample_basemap_roi(basemap, coords01, k=k, pool=pool)
 
+    def _build_multiscale_feat(self, basemap, coords01, k=11, pool="mean_max", scales=(4,8)):
+        feats = []
+        for s in scales:
+            if s == 1:
+                bm = basemap
+            else:
+                bm = F.avg_pool2d(basemap, kernel_size=s, stride=s)  # 下采样
+            f = sample_basemap_roi(bm, coords01, k=k, pool=pool)
+            feats.append(f)
+        return torch.cat(feats, dim=-1)  # (B,N, feat_dim * len(scales))
+
+    def forward(self, data, img):
+        """Encode nodes and (optionally) basemap context.
+
+        Args:
+            data: (B, N, 2*num_objectives) node coords in [0,1]
+            img:  (B, C, H, W) xy_img from env
+
+        Scheme A (use_node_basemap=True):
+            - Sample basemap/segmentation outputs at node coords (node-aligned semantic feature)
+            - Inject into node tokens with a learned gate
+            - Build a lightweight img-branch token stream from the same sampled features
+            - Skip PatchEmbedding and layers_img
+        """
+        embedded_input = self.embedding(data)
+
+        # ------------------------------------------------------------
+        # Build img-branch tokens
+        # ------------------------------------------------------------
+        if self.use_node_basemap:
+            # Single objective: use objective-0 coords for sampling
+            coords01 = data[..., 0:2]
+
+            basemap = img
+            if basemap.dim() == 3:
+                basemap = basemap.unsqueeze(1)
+
+            # Prefer basemap channels (skip point channel by default)
+            if basemap.size(1) > self.basemap_channel_start:
+                basemap = basemap[:, self.basemap_channel_start:, :, :]
+
+            # Optional smoothing to reduce aliasing/noise from segmentation outputs
+            if self.basemap_smooth_kernel is not None and int(self.basemap_smooth_kernel) > 1:
+                k = int(self.basemap_smooth_kernel)
+                basemap = F.avg_pool2d(basemap, kernel_size=k, stride=1, padding=k // 2, count_include_pad=False)
+
+            # (B, N, C_bm)
+            # bm_feat = self._sample_basemap_at_nodes(basemap, coords01)
+            # bm_feat = sample_basemap_roi(
+            #     basemap, coords01,
+            #     k=int(self.model_params.get("basemap_roi_k", 11)),
+            #     pool=str(self.model_params.get("basemap_roi_pool", "mean_max"))
+            # )
+            bm_feat = self._build_multiscale_feat(
+                basemap, coords01,
+                k=self.model_params.get("basemap_roi_k", 11),
+                pool=self.model_params.get("basemap_roi_pool", "mean_max"),
+                scales=self.model_params.get("basemap_scales", (1,2,4))
+            )
+
+            # Node injection (B, N, E)
+            bm_node = self.basemap_node_proj(bm_feat)
+            if self.training and self.basemap_dropout_p > 0.0:
+                bm_node = F.dropout(bm_node, p=self.basemap_dropout_p, training=True)
+
+            gate = torch.sigmoid(self.basemap_gate(torch.cat([embedded_input, bm_node], dim=-1)))  # (B,N,1)
+            embedded_input = embedded_input + gate * bm_node
+
+            # Img-branch token stream used by fusion layers (B, N, E)
+            out_img = self.basemap_token_proj(bm_feat)
+            if self.training and self.basemap_dropout_p > 0.0:
+                out_img = F.dropout(out_img, p=self.basemap_dropout_p, training=True)
+        else:
+            # Original path: full patch embedding + img transformer
+            out_img = self.embedding_patch(img)
+
+        # ------------------------------------------------------------
+        # Encode node tokens (and optionally img tokens)
+        # ------------------------------------------------------------
         out = embedded_input
-        out_img = embedded_patch
         for i in range(self.model_params['encoder_layer_num'] - self.model_params['fusion_layer_num']):
             out = self.layers[i](out)
-            out_img = self.layers_img[i](out_img)
+            if not self.use_node_basemap:
+                out_img = self.layers_img[i](out_img)
 
+        # ------------------------------------------------------------
+        # Fusion
+        # ------------------------------------------------------------
         fcp = self.fcp.repeat(data.shape[0], 1, 1)
         fcp_img = self.fcp_img.repeat(img.shape[0], 1, 1)
 
@@ -360,6 +546,7 @@ class TSP_Encoder(nn.Module):
             out, out_img, fcp, fcp_img = layer(out, out_img, fcp, fcp_img)
 
         return torch.cat((out, out_img), dim=1)
+
 
 
 class PatchEmbedding(nn.Module):
@@ -379,6 +566,7 @@ class PatchEmbedding(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(self.embed_dim, self.embed_dim)
         )
+        self.norm = nn.LayerNorm(self.embed_dim)
 
     def forward(self, x):
         batch_size = x.shape[0]
@@ -401,7 +589,7 @@ class PatchEmbedding(nn.Module):
         xy = torch.stack([grid_x, grid_y], dim=-1).reshape(1, -1, 2)
         xy = xy / (self.patches - 1)
         embedded_patches = embedded_patches + self.position_proj(xy)
-
+        embedded_patches = self.norm(embedded_patches)     # 目的是缓解“不同 basemap/图像分布导致 embedding 尺度飘”的问题
         return embedded_patches
 
 
@@ -514,6 +702,9 @@ class TSP_Decoder(nn.Module):
         qkv_dim = self.model_params['qkv_dim']
         num_objectives = self.model_params['num_objectives']
 
+        # Track whether we're using node-level basemap (affects image token count)
+        self.use_node_basemap = bool(self.model_params.get('use_node_basemap', False))
+
         hyper_input_dim = num_objectives
         hyper_hidden_embd_dim = self.model_params['hyper_hidden_dim']
         self.embd_dim = max(2, num_objectives)
@@ -558,10 +749,21 @@ class TSP_Decoder(nn.Module):
     def set_kv(self, encoded_nodes):
         head_num = self.model_params['head_num']
 
-        num_patches = (self.model_params['img_size'] // self.model_params['patch_size']) * (
-            self.model_params['img_size'] // self.model_params['patch_size']
-        )
-        node_size = encoded_nodes.shape[1] - num_patches
+        # Calculate actual image token count based on use_node_basemap
+        if self.use_node_basemap:
+            # When use_node_basemap=True: encoded_nodes = [node_tokens (N), img_tokens (N)]
+            # So total = 2*N, and node_size = N
+            # We can infer N from encoded_nodes.shape[1] // 2
+            total_tokens = encoded_nodes.shape[1]
+            node_size = total_tokens // 2
+            num_img_tokens = node_size  # Image tokens = node tokens when use_node_basemap=True
+        else:
+            # Original: encoded_nodes = [node_tokens (N), patch_tokens (num_patches)]
+            num_patches = (self.model_params['img_size'] // self.model_params['patch_size']) * (
+                self.model_params['img_size'] // self.model_params['patch_size']
+            )
+            node_size = encoded_nodes.shape[1] - num_patches
+            num_img_tokens = num_patches
 
         self.k = reshape_by_heads(F.linear(encoded_nodes, self.Wk_para), head_num=head_num)
         self.v = reshape_by_heads(F.linear(encoded_nodes, self.Wv_para), head_num=head_num)
@@ -584,12 +786,20 @@ class TSP_Decoder(nn.Module):
         q_last = reshape_by_heads(F.linear(encoded_last_node, self.Wq_last_para), head_num=head_num)
         q = self.q_first + q_last
 
-        # Allow attending to patch tokens as well.
-        num_patches = (self.model_params['img_size'] // self.model_params['patch_size']) * (
-            self.model_params['img_size'] // self.model_params['patch_size']
-        )
+        # Calculate actual image token count based on use_node_basemap
+        if self.use_node_basemap:
+            # When use_node_basemap=True: image tokens = node tokens (N)
+            # ninf_mask.shape[2] is N (number of nodes)
+            num_img_tokens = ninf_mask.shape[2]
+        else:
+            # Original: image tokens = patch tokens
+            num_img_tokens = (self.model_params['img_size'] // self.model_params['patch_size']) * (
+                self.model_params['img_size'] // self.model_params['patch_size']
+            )
+
+        # Allow attending to image tokens as well (patch tokens or node-aligned basemap tokens)
         zeros = torch.zeros(
-            ninf_mask.shape[0], ninf_mask.shape[1], num_patches,
+            ninf_mask.shape[0], ninf_mask.shape[1], num_img_tokens,
             device=ninf_mask.device, dtype=ninf_mask.dtype
         )
         out_concat = multi_head_attention(q, self.k, self.v, rank3_ninf_mask=torch.cat((ninf_mask, zeros), dim=-1))
