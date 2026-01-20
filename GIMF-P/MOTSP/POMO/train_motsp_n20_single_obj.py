@@ -40,11 +40,10 @@ parser.add_argument('--basemap_norm_clip', type=float, default=3.0, help='Clip v
 parser.add_argument('--use_distance_matrix', type=int, default=1, help='Use roadnet distance matrix (default: 1)')
 
 # Model settings
-# parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 16, larger=coarser)')  # 每个patch的覆盖还是原来的大小
-# parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=coarser)')  # 图片清晰度下降了
-parser.add_argument('--patch_size', type=int, default=96, help='Patch size for image tokenization (default: 16, larger=coarser)')  # 每个patch的覆盖还是原来的大小
-parser.add_argument('--pixel_density', type=int, default=112, help='Pixel density for image tokenization (default: 56, larger=coarser)')  # 图片清晰度下降了
-
+parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 48). Ignored if adaptive_patch_size=1')
+parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=finer image)')
+parser.add_argument('--adaptive_patch_size', type=int, default=1, help='Enable adaptive patch size to maintain fixed number of patches (default: 1)')
+parser.add_argument('--target_patches_per_dim', type=int, default=6, help='Target patches per dimension when adaptive (default: 6, means 6x6=36 patches)')
 parser.add_argument('--use_edge_head', type=int, default=1, help='Enable edge prediction head (default: 1)')
 parser.add_argument('--use_edge_bias', type=int, default=0, help='Enable edge bias in decoder (default: 0, 不影响路径选择)')
 
@@ -296,9 +295,46 @@ model_params = {
     'satdino_std': (0.18790578842163086, 0.15177381038665771, 0.15511956810951233),  # 数据集统计的标准差
 }
 
-model_params['img_size'] = math.ceil(
-    env_params['problem_size'] ** (1 / 2) * model_params['pixel_density'] / model_params['patch_size']) * model_params[
-                               'patch_size']
+# Calculate img_size and patch_size based on adaptive mode
+if args.adaptive_patch_size:
+    # Adaptive mode: maintain fixed number of patches (e.g., 6x6=36)
+    # 1. Calculate theoretical image size based on problem_size and pixel_density
+    theoretical_size = env_params['problem_size'] ** (1/2) * model_params['pixel_density']
+    # 2. Calculate patch_size to achieve target number of patches
+    target_patches = args.target_patches_per_dim
+    adaptive_patch_size = math.ceil(theoretical_size / target_patches)
+    # 3. Final img_size = patch_size * target_patches
+    final_img_size = adaptive_patch_size * target_patches
+    
+    model_params['patch_size'] = adaptive_patch_size
+    model_params['img_size'] = final_img_size
+    
+    print(f"\n{'='*60}")
+    print(f"Adaptive Patch Size Enabled:")
+    print(f"  problem_size: {env_params['problem_size']}")
+    print(f"  pixel_density: {model_params['pixel_density']}")
+    print(f"  theoretical_size: {theoretical_size:.1f}")
+    print(f"  target_patches: {target_patches}×{target_patches} = {target_patches**2}")
+    print(f"  => patch_size: {adaptive_patch_size} (auto-calculated)")
+    print(f"  => img_size: {final_img_size}×{final_img_size}")
+    print(f"  => total patches: {target_patches**2}")
+    print(f"{'='*60}\n")
+else:
+    # Fixed mode: use user-specified patch_size
+    model_params['img_size'] = math.ceil(
+        env_params['problem_size'] ** (1/2) * model_params['pixel_density'] / model_params['patch_size']
+    ) * model_params['patch_size']
+    
+    n_patches = model_params['img_size'] // model_params['patch_size']
+    print(f"\n{'='*60}")
+    print(f"Fixed Patch Size Mode:")
+    print(f"  problem_size: {env_params['problem_size']}")
+    print(f"  pixel_density: {model_params['pixel_density']}")
+    print(f"  patch_size: {model_params['patch_size']} (user-specified)")
+    print(f"  => img_size: {model_params['img_size']}×{model_params['img_size']}")
+    print(f"  => total patches: {n_patches}×{n_patches} = {n_patches**2}")
+    print(f"{'='*60}\n")
+
 env_params['img_size'] = model_params['img_size']
 env_params['patch_size'] = model_params['patch_size']
 env_params['in_channels'] = model_params['in_channels']

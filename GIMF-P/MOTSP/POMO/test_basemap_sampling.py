@@ -1125,27 +1125,29 @@ if __name__ == '__main__':
                         help='使用真实数据时的区域（默认: hangzhou）')
     parser.add_argument('--resolution', type=int, default=None,
                         help='指定basemap分辨率（默认256，可设为512/256/128/64等）')
-    parser.add_argument('--patch_size', type=int, default=16,
-                        help='patch大小，用于绘制网格（默认16）')
+    parser.add_argument('--patch_size', type=int, default=48,
+                        help='patch大小（默认48）')
     parser.add_argument('--compare', action='store_true',
                         help='生成多分辨率对比图')
     parser.add_argument('--coverage', action='store_true',
-                        help='可视化patch覆盖度（48×48 patch, 256×256图像, 20节点）')
-    parser.add_argument('--patch_size', type=int, default=48,
-                        help='Patch大小（默认48）')
-    parser.add_argument('--img_size', type=int, default=256,
-                        help='图像大小（默认256）')
+                        help='可视化patch覆盖度')
+    parser.add_argument('--img_size', type=int, default=288,
+                        help='图像大小（默认288，对应pixel_density=56, patch_size=48）')
     parser.add_argument('--num_nodes', type=int, default=20,
                         help='节点数量（默认20）')
     args = parser.parse_args()
     
     if args.coverage:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        output_dir = os.path.join(script_dir, 'output')
+        os.makedirs(output_dir, exist_ok=True)
+        save_path = os.path.join(output_dir, f'test_patch_coverage_{args.img_size}x{args.img_size}_patch{args.patch_size}.png')
         visualize_patch_coverage(
             img_size=args.img_size,
             patch_size=args.patch_size,
             num_nodes=args.num_nodes,
             region=args.region,
-            save_path=f'test_patch_coverage_{args.patch_size}x{args.patch_size}.png'
+            save_path=save_path
         )
     else:
         main(use_real_data=not args.synthetic, region=args.region, 
