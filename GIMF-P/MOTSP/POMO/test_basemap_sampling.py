@@ -1427,6 +1427,429 @@ For ViT with patch_size=16:
     return results
 
 
+def analyze_border_padding_issue(
+    original_size=252,
+    downscale_factor=4,
+    roi_k=43,
+    num_nodes=20,
+    region='hangzhou',
+    save_path='test_border_padding_issue.png'
+):
+    """
+    分析小尺寸basemap上使用大ROI时的边界填充问题
+    
+    问题场景：
+    - 原始basemap: 252×252
+    - scale=4 下采样后: 63×63
+    - ROI k=43: 每个节点需要采样43×43的区域
+    - 在63×63的图上采样43×43会导致大量边界填充
+    
+    Args:
+        original_size: 原始basemap大小
+        downscale_factor: 下采样因子
+        roi_k: ROI采样大小
+        num_nodes: 节点数量
+        region: 区域名称
+        save_path: 保存路径
+    """
+    
+    # 计算下采样后的尺寸
+    downscaled_size = original_size // downscale_factor
+    H = W = downscaled_size
+    N = num_nodes
+    r = (roi_k - 1) // 2  # ROI半径
+    
+    print("="*80)
+    print(f"Border Padding Issue Analysis")
+    print("="*80)
+    print(f"Original basemap: {original_size}×{original_size}")
+    print(f"Downscale factor: {downscale_factor}")
+    print(f"Downscaled basemap: {downscaled_size}×{downscaled_size}")
+    print(f"ROI size: {roi_k}×{roi_k} (radius={r})")
+    print(f"Number of nodes: {N}")
+    
+    # 加载真实basemap并下采样
+    try:
+        basemap_full, basemap_path = load_real_basemap(resolution=original_size, region=region)
+        print(f"Loaded basemap: {basemap_path}")
+        
+        # 下采样
+        basemap_downscaled = F.interpolate(
+            basemap_full, 
+            size=(downscaled_size, downscaled_size), 
+            mode='area'
+        )
+        bm_np = basemap_downscaled[0, 0].cpu().numpy()
+        bm_full_np = basemap_full[0, 0].cpu().numpy()
+    except Exception as e:
+        print(f"Loading real basemap failed: {e}, using synthetic data")
+        y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
+        bm_np = (np.sin(x / 5) * np.cos(y / 5) + 1) / 2
+        bm_np += 0.1 * (np.random.random((H, W)) - 0.5)
+        bm_full_np = None
+    
+    # 生成随机节点坐标（归一化到[0,1]）
+    np.random.seed(42)
+    coords = np.array([[np.random.uniform(0.1, 0.9), np.random.uniform(0.1, 0.9)] 
+                       for _ in range(N)])
+    
+    # 转换为下采样后的像素坐标
+    coords_pixel = coords * (downscaled_size - 1)
+    
+    # 分析每个节点的边界填充情况
+    padding_stats = []
+    
+    for i in range(N):
+        h_pix, w_pix = coords_pixel[i, 0], coords_pixel[i, 1]
+        h_center = int(round(h_pix))
+        w_center = int(round(w_pix))
+        
+        # 计算理想的ROI边界
+        ideal_h_min = h_center - r
+        ideal_h_max = h_center + r
+        ideal_w_min = w_center - r
+        ideal_w_max = w_center + r
+        
+        # 计算实际可用的边界
+        actual_h_min = max(0, ideal_h_min)
+        actual_h_max = min(H - 1, ideal_h_max)
+        actual_w_min = max(0, ideal_w_min)
+        actual_w_max = min(W - 1, ideal_w_max)
+        
+        # 计算填充量
+        pad_top = max(0, -ideal_h_min)
+        pad_bottom = max(0, ideal_h_max - (H - 1))
+        pad_left = max(0, -ideal_w_min)
+        pad_right = max(0, ideal_w_max - (W - 1))
+        
+        total_pad_pixels = (pad_top + pad_bottom) * roi_k + (pad_left + pad_right) * (roi_k - pad_top - pad_bottom)
+        pad_ratio = total_pad_pixels / (roi_k * roi_k) * 100
+        
+        # 更精确的计算：计算实际需要padding的像素数
+        actual_roi_h = actual_h_max - actual_h_min + 1
+        actual_roi_w = actual_w_max - actual_w_min + 1
+        actual_pixels = actual_roi_h * actual_roi_w
+        padded_pixels = roi_k * roi_k - actual_pixels
+        accurate_pad_ratio = padded_pixels / (roi_k * roi_k) * 100
+        
+        padding_stats.append({
+            'node_id': i,
+            'h_center': h_center,
+            'w_center': w_center,
+            'pad_top': pad_top,
+            'pad_bottom': pad_bottom,
+            'pad_left': pad_left,
+            'pad_right': pad_right,
+            'total_padding': padded_pixels,
+            'pad_ratio': accurate_pad_ratio,
+            'needs_padding': padded_pixels > 0
+        })
+    
+    # 统计需要填充的节点
+    nodes_needing_padding = [s for s in padding_stats if s['needs_padding']]
+    
+    print(f"\n--- Padding Statistics ---")
+    print(f"Nodes needing border padding: {len(nodes_needing_padding)}/{N} ({len(nodes_needing_padding)/N*100:.1f}%)")
+    
+    if nodes_needing_padding:
+        avg_pad = np.mean([s['pad_ratio'] for s in nodes_needing_padding])
+        max_pad = max([s['pad_ratio'] for s in nodes_needing_padding])
+        print(f"Average padding ratio (for padded nodes): {avg_pad:.1f}%")
+        print(f"Maximum padding ratio: {max_pad:.1f}%")
+    
+    # 计算安全区域（不需要padding的区域）
+    safe_margin = r  # 距离边界至少r像素才不需要padding
+    safe_area = max(0, (H - 2*safe_margin) * (W - 2*safe_margin))
+    total_area = H * W
+    safe_ratio = safe_area / total_area * 100
+    
+    print(f"\nSafe zone (no padding needed):")
+    print(f"  - Safe margin from border: {safe_margin} pixels")
+    print(f"  - Safe area: {safe_margin} to {H-safe_margin-1} in both dimensions")
+    print(f"  - Safe area size: {max(0, H-2*safe_margin)}×{max(0, W-2*safe_margin)} = {safe_area} pixels")
+    print(f"  - Safe area ratio: {safe_ratio:.1f}%")
+    
+    if H - 2*safe_margin <= 0:
+        print(f"  ⚠️ WARNING: ROI size ({roi_k}) is larger than basemap ({H})! No safe zone exists!")
+    
+    # 创建可视化
+    fig, axes = plt.subplots(2, 2, figsize=(16, 16))
+    fig.suptitle(f'Border Padding Issue Analysis\n'
+                 f'Basemap: {original_size}→{downscaled_size} (scale={downscale_factor}), '
+                 f'ROI: {roi_k}×{roi_k}, Nodes: {N}',
+                 fontsize=14, fontweight='bold')
+    
+    # === 子图1: 下采样后的basemap + ROI区域 ===
+    ax1 = axes[0, 0]
+    im1 = ax1.imshow(bm_np, cmap='viridis', origin='upper', extent=[-0.5, W-0.5, H-0.5, -0.5])
+    ax1.set_title(f'Downscaled Basemap ({downscaled_size}×{downscaled_size}) + ROI Regions\n'
+                  f'Red border = needs padding, Green = no padding',
+                  fontsize=11, fontweight='bold')
+    
+    # 绘制安全区域边界
+    if H - 2*safe_margin > 0:
+        safe_rect = patches.Rectangle(
+            (safe_margin - 0.5, safe_margin - 0.5),
+            W - 2*safe_margin, H - 2*safe_margin,
+            linewidth=3, edgecolor='cyan', facecolor='none',
+            linestyle='--', label='Safe zone (no padding)'
+        )
+        ax1.add_patch(safe_rect)
+    
+    # 绘制每个节点的ROI
+    for i, stat in enumerate(padding_stats):
+        h_center, w_center = stat['h_center'], stat['w_center']
+        
+        # 理想ROI边界
+        ideal_h_min = h_center - r
+        ideal_w_min = w_center - r
+        
+        # 根据是否需要填充选择颜色
+        if stat['needs_padding']:
+            edge_color = 'red'
+            face_alpha = 0.3
+            face_color = 'red'
+        else:
+            edge_color = 'lime'
+            face_alpha = 0.2
+            face_color = 'lime'
+        
+        # 绘制理想ROI边界（可能超出图像）
+        roi_rect = patches.Rectangle(
+            (ideal_w_min - 0.5, ideal_h_min - 0.5),
+            roi_k, roi_k,
+            linewidth=2, edgecolor=edge_color, facecolor=face_color,
+            alpha=face_alpha
+        )
+        ax1.add_patch(roi_rect)
+        
+        # 绘制节点中心
+        ax1.plot(w_center, h_center, 'ko', markersize=6)
+        ax1.text(w_center + 1, h_center - 1, f'{i+1}', fontsize=7, color='white',
+                fontweight='bold', ha='left', va='bottom')
+    
+    ax1.set_xlim(-roi_k//2, W + roi_k//2)
+    ax1.set_ylim(H + roi_k//2, -roi_k//2)
+    ax1.set_xlabel('Width (pixels)')
+    ax1.set_ylabel('Height (pixels)')
+    ax1.axhline(y=-0.5, color='white', linestyle='-', linewidth=2)
+    ax1.axhline(y=H-0.5, color='white', linestyle='-', linewidth=2)
+    ax1.axvline(x=-0.5, color='white', linestyle='-', linewidth=2)
+    ax1.axvline(x=W-0.5, color='white', linestyle='-', linewidth=2)
+    plt.colorbar(im1, ax=ax1, shrink=0.8)
+    
+    # === 子图2: 填充比例热力图 ===
+    ax2 = axes[0, 1]
+    
+    # 创建填充比例地图
+    pad_ratio_map = np.zeros((H, W))
+    for h in range(H):
+        for w in range(W):
+            # 计算如果节点在此位置，需要多少padding
+            ideal_h_min = h - r
+            ideal_h_max = h + r
+            ideal_w_min = w - r
+            ideal_w_max = w + r
+            
+            actual_h_min = max(0, ideal_h_min)
+            actual_h_max = min(H - 1, ideal_h_max)
+            actual_w_min = max(0, ideal_w_min)
+            actual_w_max = min(W - 1, ideal_w_max)
+            
+            actual_roi_h = actual_h_max - actual_h_min + 1
+            actual_roi_w = actual_w_max - actual_w_min + 1
+            actual_pixels = actual_roi_h * actual_roi_w
+            padded_pixels = roi_k * roi_k - actual_pixels
+            pad_ratio_map[h, w] = padded_pixels / (roi_k * roi_k) * 100
+    
+    im2 = ax2.imshow(pad_ratio_map, cmap='RdYlGn_r', origin='upper', vmin=0, vmax=100)
+    ax2.set_title(f'Padding Ratio Map\n'
+                  f'If a node is at position (h,w), how much padding needed?',
+                  fontsize=11, fontweight='bold')
+    
+    # 标注节点位置
+    for i, stat in enumerate(padding_stats):
+        color = 'red' if stat['needs_padding'] else 'cyan'
+        ax2.plot(stat['w_center'], stat['h_center'], 'o', color=color, 
+                markersize=6, markeredgecolor='white', markeredgewidth=0.5)
+    
+    ax2.set_xlabel('Width (pixels)')
+    ax2.set_ylabel('Height (pixels)')
+    cbar2 = plt.colorbar(im2, ax=ax2, shrink=0.8)
+    cbar2.set_label('Padding Ratio (%)')
+    
+    # === 子图3: 单个节点的详细padding可视化 ===
+    ax3 = axes[1, 0]
+    
+    # 选择一个需要大量padding的节点进行详细展示
+    worst_node = max(padding_stats, key=lambda x: x['pad_ratio'])
+    
+    # 创建扩展的画布以显示padding区域
+    canvas_size = roi_k + 10
+    canvas = np.zeros((canvas_size, canvas_size))
+    
+    h_center, w_center = worst_node['h_center'], worst_node['w_center']
+    
+    # 计算ROI边界
+    ideal_h_min = h_center - r
+    ideal_w_min = w_center - r
+    
+    # 在画布上绘制
+    offset_h = 5  # 画布偏移
+    offset_w = 5
+    
+    # 绘制basemap区域（在画布坐标系中）
+    for bh in range(H):
+        for bw in range(W):
+            # 将basemap坐标转换为ROI坐标
+            roi_h = bh - ideal_h_min + offset_h
+            roi_w = bw - ideal_w_min + offset_w
+            if 0 <= roi_h < canvas_size and 0 <= roi_w < canvas_size:
+                canvas[roi_h, roi_w] = bm_np[bh, bw]
+    
+    # 标记不同区域
+    # 1. 有效数据区域 (绿色边框)
+    # 2. padding区域 (红色边框)
+    
+    ax3.imshow(canvas, cmap='viridis', origin='upper')
+    ax3.set_title(f'Worst Case: Node {worst_node["node_id"]+1} at ({h_center}, {w_center})\n'
+                  f'Padding: {worst_node["total_padding"]}/{roi_k*roi_k} pixels '
+                  f'({worst_node["pad_ratio"]:.1f}%)',
+                  fontsize=11, fontweight='bold')
+    
+    # 绘制ROI边界
+    roi_rect = patches.Rectangle(
+        (offset_w - 0.5, offset_h - 0.5),
+        roi_k, roi_k,
+        linewidth=3, edgecolor='yellow', facecolor='none',
+        label=f'ROI ({roi_k}×{roi_k})'
+    )
+    ax3.add_patch(roi_rect)
+    
+    # 绘制有效数据区域
+    actual_h_min = max(0, ideal_h_min)
+    actual_h_max = min(H - 1, h_center + r)
+    actual_w_min = max(0, ideal_w_min)
+    actual_w_max = min(W - 1, w_center + r)
+    
+    valid_h_start = actual_h_min - ideal_h_min + offset_h
+    valid_w_start = actual_w_min - ideal_w_min + offset_w
+    valid_h_size = actual_h_max - actual_h_min + 1
+    valid_w_size = actual_w_max - actual_w_min + 1
+    
+    valid_rect = patches.Rectangle(
+        (valid_w_start - 0.5, valid_h_start - 0.5),
+        valid_w_size, valid_h_size,
+        linewidth=2, edgecolor='lime', facecolor='none',
+        linestyle='--', label='Valid data'
+    )
+    ax3.add_patch(valid_rect)
+    
+    # 标记节点中心在画布上的位置
+    node_canvas_h = h_center - ideal_h_min + offset_h
+    node_canvas_w = w_center - ideal_w_min + offset_w
+    ax3.plot(node_canvas_w, node_canvas_h, 'ro', markersize=10, label='Node center')
+    
+    ax3.legend(loc='upper right', fontsize=9)
+    ax3.set_xlabel('Canvas Width')
+    ax3.set_ylabel('Canvas Height')
+    
+    # 添加padding区域标注
+    if worst_node['pad_top'] > 0:
+        ax3.text(offset_w + roi_k//2, offset_h - 2, f'pad_top={worst_node["pad_top"]}',
+                ha='center', va='bottom', fontsize=9, color='red', fontweight='bold')
+    if worst_node['pad_bottom'] > 0:
+        ax3.text(offset_w + roi_k//2, offset_h + roi_k + 1, f'pad_bottom={worst_node["pad_bottom"]}',
+                ha='center', va='top', fontsize=9, color='red', fontweight='bold')
+    if worst_node['pad_left'] > 0:
+        ax3.text(offset_w - 2, offset_h + roi_k//2, f'pad_left={worst_node["pad_left"]}',
+                ha='right', va='center', fontsize=9, color='red', fontweight='bold', rotation=90)
+    if worst_node['pad_right'] > 0:
+        ax3.text(offset_w + roi_k + 1, offset_h + roi_k//2, f'pad_right={worst_node["pad_right"]}',
+                ha='left', va='center', fontsize=9, color='red', fontweight='bold', rotation=90)
+    
+    # === 子图4: 统计信息和建议 ===
+    ax4 = axes[1, 1]
+    ax4.axis('off')
+    
+    # 计算建议的ROI大小
+    # 要确保至少80%的节点不需要padding，safe_margin应该足够小
+    # 节点坐标范围是 [0.1, 0.9]，对应像素 [0.1*H, 0.9*H]
+    min_coord = 0.1 * (H - 1)
+    max_coord = 0.9 * (H - 1)
+    
+    # 建议的ROI大小：确保坐标范围内的节点不需要过多padding
+    suggested_roi_k = int(min(min_coord, H - 1 - max_coord) * 2) + 1
+    if suggested_roi_k % 2 == 0:
+        suggested_roi_k -= 1
+    suggested_roi_k = max(3, suggested_roi_k)  # 至少3
+    
+    stats_text = f"""
+=== Border Padding Issue Analysis ===
+
+Configuration:
+  • Original basemap: {original_size}×{original_size}
+  • Downscale factor: {downscale_factor}
+  • Downscaled basemap: {downscaled_size}×{downscaled_size}
+  • ROI size: {roi_k}×{roi_k} = {roi_k*roi_k} pixels
+  • ROI radius: {r} pixels
+  • Number of nodes: {N}
+
+Problem Analysis:
+  • ROI/Basemap ratio: {roi_k/downscaled_size*100:.1f}%
+  • Safe zone: {max(0, H-2*safe_margin)}×{max(0, W-2*safe_margin)} pixels
+  • Safe zone ratio: {safe_ratio:.1f}% of basemap
+
+Padding Statistics:
+  • Nodes needing padding: {len(nodes_needing_padding)}/{N} ({len(nodes_needing_padding)/N*100:.1f}%)
+"""
+    
+    if nodes_needing_padding:
+        avg_pad = np.mean([s['pad_ratio'] for s in nodes_needing_padding])
+        max_pad = max([s['pad_ratio'] for s in nodes_needing_padding])
+        stats_text += f"""  • Average padding (padded nodes): {avg_pad:.1f}%
+  • Maximum padding: {max_pad:.1f}%
+"""
+    
+    stats_text += f"""
+⚠️ Issue Severity: {'CRITICAL' if len(nodes_needing_padding)/N > 0.5 else 'MODERATE' if len(nodes_needing_padding)/N > 0.2 else 'LOW'}
+
+Recommendations:
+  1. Reduce ROI size:
+     - Current: {roi_k}×{roi_k}
+     - Suggested: {suggested_roi_k}×{suggested_roi_k} (for this basemap size)
+     - Or: {max(3, int(downscaled_size * 0.3))}×{max(3, int(downscaled_size * 0.3))} (~30% of basemap)
+
+  2. Reduce downscale factor:
+     - Current: scale={downscale_factor} → {downscaled_size}×{downscaled_size}
+     - Suggested: scale=2 → {original_size//2}×{original_size//2}
+     - Or: scale=1 → {original_size}×{original_size} (no downscaling)
+
+  3. Keep ROI proportional to basemap:
+     - Rule: roi_k <= basemap_size * 0.5
+     - For {downscaled_size}×{downscaled_size}: roi_k <= {downscaled_size//2}
+"""
+    
+    ax4.text(0.05, 0.95, stats_text, transform=ax4.transAxes, fontsize=10,
+             verticalalignment='top', family='monospace',
+             bbox=dict(boxstyle='round', facecolor='lightyellow', alpha=0.9))
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"\nVisualization saved to: {save_path}")
+    
+    # 打印每个节点的详细统计
+    print("\n--- Per-Node Padding Details ---")
+    print(f"{'Node':<6} {'Center':<12} {'Padding':<10} {'Ratio':<8} {'Status':<10}")
+    print("-" * 50)
+    for stat in padding_stats:
+        status = "⚠️ PADDED" if stat['needs_padding'] else "✓ OK"
+        print(f"{stat['node_id']+1:<6} ({stat['h_center']:3d},{stat['w_center']:3d})   "
+              f"{stat['total_padding']:<10} {stat['pad_ratio']:<8.1f} {status}")
+    
+    return padding_stats
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description='测试basemap采样功能')
@@ -1446,13 +1869,35 @@ if __name__ == '__main__':
                         help='可视化patch覆盖度')
     parser.add_argument('--connectivity', action='store_true',
                         help='分析连通性覆盖度（推荐patch大小）')
+    parser.add_argument('--border_padding', action='store_true',
+                        help='分析边界填充问题')
     parser.add_argument('--img_size', type=int, default=256,
                         help='图像大小（默认256）')
     parser.add_argument('--num_nodes', type=int, default=20,
                         help='节点数量（默认20）')
+    parser.add_argument('--original_size', type=int, default=252,
+                        help='原始basemap大小（用于边界填充分析，默认252）')
+    parser.add_argument('--downscale', type=int, default=4,
+                        help='下采样因子（用于边界填充分析，默认4）')
+    parser.add_argument('--roi_k', type=int, default=43,
+                        help='ROI大小（用于边界填充分析，默认43）')
     args = parser.parse_args()
     
-    if args.connectivity:
+    if args.border_padding:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        output_dir = os.path.join(script_dir, 'output')
+        os.makedirs(output_dir, exist_ok=True)
+        downscaled_size = args.original_size // args.downscale
+        save_path = os.path.join(output_dir, f'test_border_padding_{downscaled_size}x{downscaled_size}_roi{args.roi_k}.png')
+        analyze_border_padding_issue(
+            original_size=args.original_size,
+            downscale_factor=args.downscale,
+            roi_k=args.roi_k,
+            num_nodes=args.num_nodes,
+            region=args.region,
+            save_path=save_path
+        )
+    elif args.connectivity:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         output_dir = os.path.join(script_dir, 'output')
         os.makedirs(output_dir, exist_ok=True)

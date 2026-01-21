@@ -103,6 +103,33 @@ EDGE_SUP_WEIGHT=1.0             # Edge supervised loss weight
 EDGE_RANK_ENABLE=1              # Enable edge ranking loss
 EDGE_RANK_WEIGHT=0.1            # Edge ranking loss weight
 
+#-----------------------------------------------------------------------------
+# Node Basemap (方案A) - 为每个节点提取ROI特征
+#-----------------------------------------------------------------------------
+USE_NODE_BASEMAP=1              # Enable node basemap ROI features (1=True, 0=False)
+BASEMAP_ROI_EMBED="flat"     # ROI embedding: "flat" (flatten+MLP) or "cnn" (conv layers)
+BASEMAP_ROI_K=43                # ROI size in pixels (e.g., 43x43 pixels around each node)
+BASEMAP_ROI_DS=16               # Downsample factor for flat mode (reduces computation)
+BASEMAP_SCALES="1,2"            # Multi-scale factors, comma-separated (e.g., "1,2,4")
+BASEMAP_SCALES_FUSE="concat_linear"  # Fusion: "concat_linear", "sum", or "mean"
+
+#-----------------------------------------------------------------------------
+# Global Tokens (方案B) - 添加全局上下文token
+#-----------------------------------------------------------------------------
+USE_GLOBAL_TOKENS=1             # Enable global context tokens (1=True, 0=False)
+GLOBAL_POOL_HW="144,144"        # Pool basemap to this size (H,W) before grid split
+GLOBAL_GRID="3,3"               # Grid size for global tokens (e.g., "3,3" = 9 tokens)
+GLOBAL_PATCH_DS=16              # Downsample factor for global patches
+GLOBAL_POOL="mean_max"          # Pooling method: "mean", "max", or "mean_max"
+
+#-----------------------------------------------------------------------------
+# Common basemap parameters
+#-----------------------------------------------------------------------------
+BASEMAP_CHANNEL_START=1         # Channel index where basemap starts (C0=points)
+BASEMAP_DROPOUT_P=0.0           # Dropout probability for basemap features (0.0-1.0)
+BASEMAP_SMOOTH_KERNEL=3         # Smoothing kernel size (0 to disable, 3 or 5 recommended)
+BASEMAP_NODE_HIDDEN_DIM=128     # Hidden dimension for node basemap MLP
+
 #=============================================================================
 # Debug mode check
 #=============================================================================
@@ -158,6 +185,27 @@ echo "Edge-aware Auxiliary Losses:"
 echo "  - edge_pretrain: enable=$EDGE_PRETRAIN_ENABLE, epochs=$EDGE_PRETRAIN_EPOCHS"
 echo "  - edge_supervised: enable=$EDGE_SUP_ENABLE, weight=$EDGE_SUP_WEIGHT"
 echo "  - edge_ranking: enable=$EDGE_RANK_ENABLE, weight=$EDGE_RANK_WEIGHT"
+echo ""
+echo "Node Basemap (方案A):"
+echo "  - use_node_basemap: $USE_NODE_BASEMAP"
+echo "  - basemap_roi_embed: $BASEMAP_ROI_EMBED"
+echo "  - basemap_roi_k: $BASEMAP_ROI_K"
+echo "  - basemap_roi_ds: $BASEMAP_ROI_DS"
+echo "  - basemap_scales: $BASEMAP_SCALES"
+echo "  - basemap_scales_fuse: $BASEMAP_SCALES_FUSE"
+echo ""
+echo "Global Tokens (方案B):"
+echo "  - use_global_tokens: $USE_GLOBAL_TOKENS"
+echo "  - global_pool_hw: $GLOBAL_POOL_HW"
+echo "  - global_grid: $GLOBAL_GRID"
+echo "  - global_patch_ds: $GLOBAL_PATCH_DS"
+echo "  - global_pool: $GLOBAL_POOL"
+echo ""
+echo "Common Basemap Parameters:"
+echo "  - basemap_channel_start: $BASEMAP_CHANNEL_START"
+echo "  - basemap_dropout_p: $BASEMAP_DROPOUT_P"
+echo "  - basemap_smooth_kernel: $BASEMAP_SMOOTH_KERNEL"
+echo "  - basemap_node_hidden_dim: $BASEMAP_NODE_HIDDEN_DIM"
 echo "=============================================="
 echo ""
 
@@ -193,6 +241,21 @@ CMD="python train_motsp_n20_single_obj.py \
     --edge_sup_weight $EDGE_SUP_WEIGHT \
     --edge_rank_enable $EDGE_RANK_ENABLE \
     --edge_rank_weight $EDGE_RANK_WEIGHT \
+    --use_node_basemap $USE_NODE_BASEMAP \
+    --basemap_roi_embed $BASEMAP_ROI_EMBED \
+    --basemap_roi_k $BASEMAP_ROI_K \
+    --basemap_roi_ds $BASEMAP_ROI_DS \
+    --basemap_scales $BASEMAP_SCALES \
+    --basemap_scales_fuse $BASEMAP_SCALES_FUSE \
+    --use_global_tokens $USE_GLOBAL_TOKENS \
+    --global_pool_hw $GLOBAL_POOL_HW \
+    --global_grid $GLOBAL_GRID \
+    --global_patch_ds $GLOBAL_PATCH_DS \
+    --global_pool $GLOBAL_POOL \
+    --basemap_channel_start $BASEMAP_CHANNEL_START \
+    --basemap_dropout_p $BASEMAP_DROPOUT_P \
+    --basemap_smooth_kernel $BASEMAP_SMOOTH_KERNEL \
+    --basemap_node_hidden_dim $BASEMAP_NODE_HIDDEN_DIM \
     $DEBUG_FLAG"
 
 echo "Command: $CMD"

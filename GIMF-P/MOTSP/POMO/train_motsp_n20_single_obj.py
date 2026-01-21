@@ -55,7 +55,48 @@ parser.add_argument('--edge_sup_weight', type=float, default=1.0, help='Edge sup
 parser.add_argument('--edge_rank_enable', type=int, default=1, help='Enable edge ranking loss (default: 1)')
 parser.add_argument('--edge_rank_weight', type=float, default=0.1, help='Edge ranking loss weight (default: 0.1)')
 
+# Node Basemap (方案A) - 为每个节点提取ROI特征
+parser.add_argument('--use_node_basemap', type=int, default=1, help='Enable node basemap ROI features (方案A, default: 1)')
+parser.add_argument('--basemap_roi_embed', type=str, default='flat', choices=['flat', 'cnn'],
+                    help='ROI embedding method: flat (flatten+MLP) or cnn (conv layers, default: flat)')
+parser.add_argument('--basemap_roi_k', type=int, default=43, help='ROI size in pixels (default: 43)')
+parser.add_argument('--basemap_roi_ds', type=int, default=16, help='Downsample factor for flat mode (default: 16)')
+parser.add_argument('--basemap_scales', type=str, default='1,2', 
+                    help='Multi-scale factors, comma-separated (e.g., "1,2,4" for 3 scales, default: "1,2")')
+parser.add_argument('--basemap_scales_fuse', type=str, default='concat_linear', 
+                    choices=['concat_linear', 'sum', 'mean'],
+                    help='Multi-scale fusion method (default: concat_linear)')
+
+# Global Tokens (方案B) - 添加全局上下文token
+parser.add_argument('--use_global_tokens', type=int, default=1, help='Enable global context tokens (方案B, default: 1)')
+parser.add_argument('--global_pool_hw', type=str, default='144,144',
+                    help='Pool basemap to this size before grid split, format: "H,W" (default: "144,144")')
+parser.add_argument('--global_grid', type=str, default='3,3',
+                    help='Grid size for global tokens, format: "H,W" (e.g., "3,3" = 9 tokens, default: "3,3")')
+parser.add_argument('--global_patch_ds', type=int, default=16, help='Downsample factor for global patches (default: 16)')
+parser.add_argument('--global_pool', type=str, default='mean_max', choices=['mean', 'max', 'mean_max'],
+                    help='Pooling method for global patches (default: mean_max)')
+
+# Common basemap parameters
+parser.add_argument('--basemap_channel_start', type=int, default=1, 
+                    help='Channel index where basemap starts (C0=points, default: 1)')
+parser.add_argument('--basemap_dropout_p', type=float, default=0.0, 
+                    help='Dropout probability for basemap features (default: 0.0)')
+parser.add_argument('--basemap_smooth_kernel', type=int, default=3, 
+                    help='Smoothing kernel size before sampling (0 to disable, default: 3)')
+parser.add_argument('--basemap_node_hidden_dim', type=int, default=128, 
+                    help='Hidden dimension for node basemap MLP (default: 128)')
+
 args = parser.parse_args()
+
+# Parse tuple-like string arguments
+def parse_int_tuple(s):
+    """Parse comma-separated string to tuple of ints, e.g., '1,2,4' -> (1,2,4)"""
+    return tuple(int(x.strip()) for x in s.split(','))
+
+args.basemap_scales_parsed = parse_int_tuple(args.basemap_scales)
+args.global_pool_hw_parsed = parse_int_tuple(args.global_pool_hw)
+args.global_grid_parsed = parse_int_tuple(args.global_grid)
 
 ##########################################################################################
 # Region name to coordinate mapping
@@ -339,12 +380,28 @@ env_params['img_size'] = model_params['img_size']
 env_params['patch_size'] = model_params['patch_size']
 env_params['in_channels'] = model_params['in_channels']
 
+# Node Basemap (方案A) and Global Tokens (方案B) configuration from args
 model_params.update({
-    "use_node_basemap": False,       # 开启方案A
-    "basemap_channel_start": 1,      # 默认: C0=点图, C1+=basemap
-    "basemap_dropout_p": 0.1,        # 可先从 0.0 或 0.1 试起（增强鲁棒性）
-    "basemap_smooth_kernel": 3,      # 可选：3 表示先做一下平滑再采样（分割输出更稳）
-    "basemap_node_hidden_dim": 128,  # 小MLP隐藏层维度（可不写，默认=embedding_dim）
+    # 方案A: Node Basemap ROI Features
+    "use_node_basemap": bool(args.use_node_basemap),
+    "basemap_roi_embed": args.basemap_roi_embed,     # "flat" 或 "cnn"
+    "basemap_roi_k": args.basemap_roi_k,
+    "basemap_roi_ds": args.basemap_roi_ds,           # flat 模式强烈建议给
+    "basemap_scales": args.basemap_scales_parsed,    # e.g., (1,2,4)
+    "basemap_scales_fuse": args.basemap_scales_fuse,
+
+    # 方案B: Global Context Tokens
+    "use_global_tokens": bool(args.use_global_tokens),
+    "global_pool_hw": args.global_pool_hw_parsed,    # e.g., (144, 144)
+    "global_grid": args.global_grid_parsed,          # e.g., (3, 3) = 9 tokens
+    "global_patch_ds": args.global_patch_ds,
+    "global_pool": args.global_pool,                 # "mean", "max", or "mean_max"
+
+    # Common basemap parameters
+    "basemap_channel_start": args.basemap_channel_start,
+    "basemap_dropout_p": args.basemap_dropout_p,
+    "basemap_smooth_kernel": args.basemap_smooth_kernel,
+    "basemap_node_hidden_dim": args.basemap_node_hidden_dim,
 })
 
 
