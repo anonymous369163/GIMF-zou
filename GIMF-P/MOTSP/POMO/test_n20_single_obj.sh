@@ -2,8 +2,15 @@
 ##########################################################################################
 # Test Script for MOTSP N20 Single Objective Models
 # 
-# This script tests trained models on the held-out test set (folders 00-03)
-# from the same regions used during training.
+# 20260120 版本: 使用对角线划分 (test=00,05,10,15)
+# 
+# This script tests trained models on the held-out test set.
+# - 20260120 models: diagonal split (test folders: 00,05,10,15)
+# - 20260118 models: old split (test folders: 00-03)
+#
+# Model configurations:
+# - Basemap model: patch_size=48, white_on_black, 3x3 dilation, zscore normalization
+# - Baseline model: patch_size=16, black_on_white, 1x1, no basemap
 #
 # Usage:
 #   ./test_n20_single_obj.sh                    # Test both models with default settings
@@ -11,6 +18,8 @@
 #   ./test_n20_single_obj.sh 0 basemap          # Test only basemap model
 #   ./test_n20_single_obj.sh 0 baseline         # Test only baseline model
 #   ./test_n20_single_obj.sh 0 compare          # Compare both models
+#   ./test_n20_single_obj.sh 0 compare test diagonal  # Test on diagonal split (default)
+#   ./test_n20_single_obj.sh 0 compare test old       # Test on old split (00-03)
 ##########################################################################################
 
 #=============================================================================
@@ -65,7 +74,8 @@ REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
 # =========================================================================
 
 # 选择划分策略: "old" 或 "diagonal"
-SPLIT_STRATEGY=${4:-old}  # 默认使用旧划分（兼容已训练模型）
+# 20260120 新模型使用 diagonal 划分
+SPLIT_STRATEGY=${4:-diagonal}  # 默认使用对角线划分（20260120模型）
 
 if [ "$SPLIT_STRATEGY" == "diagonal" ]; then
     # 新对角线划分
@@ -93,14 +103,19 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 OUTPUT_DIR="test_results"
 SAVE_RESULTS=1                  # 1 to save results, 0 to skip
 
-# Model paths - 20260118 trained models
+# Model paths - 20260120 trained models (对角线划分)
 # Model 1: With basemap, white_on_black, 3x3, zscore, edge head, aux supervision
-MODEL_BASEMAP_DIR="result/20260118_170150_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off"
+# 实际训练参数(从日志): patch_size=48, pixel_density=56, img_size=288
+MODEL_BASEMAP_DIR="result/20260120_173031_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off"
 MODEL_BASEMAP_EPOCH=200
+MODEL_BASEMAP_CONFIG="basemap_whiteB3x3_aux_p48"
 
 # Model 2: No basemap, black_on_white, 1x1, baseline
-MODEL_BASELINE_DIR="result/20260118_170101_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off"
+# 实际训练参数(从日志): patch_size=48, pixel_density=28, img_size=144
+# 注意：与脚本中的设置(patch_size=16, pixel_density=56)不同！
+MODEL_BASELINE_DIR="result/20260120_165712_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off"
 MODEL_BASELINE_EPOCH=200
+MODEL_BASELINE_CONFIG="no_basemap_baseline_p48_pd28"
 
 # Construct checkpoint paths
 CKPT_BASEMAP="${MODEL_BASEMAP_DIR}/checkpoint_motsp-${MODEL_BASEMAP_EPOCH}.pt"
@@ -166,12 +181,12 @@ fi
 
 case $MODE in
     basemap)
-        echo "Testing Basemap Model (with edge head + aux supervision)..."
+        echo "Testing Basemap Model (with edge head + aux supervision, patch_size=48)..."
         echo "On: $DATASET_DESC"
         echo ""
         python test_model.py \
             --checkpoint "$CKPT_BASEMAP" \
-            --config basemap_whiteB3x3_aux \
+            --config $MODEL_BASEMAP_CONFIG \
             --regions $REGIONS \
             --test_folders $EVAL_FOLDERS \
             --gpu $GPU \
@@ -180,12 +195,12 @@ case $MODE in
         ;;
     
     baseline)
-        echo "Testing Baseline Model (no basemap)..."
+        echo "Testing Baseline Model (no basemap, patch_size=16)..."
         echo "On: $DATASET_DESC"
         echo ""
         python test_model.py \
             --checkpoint "$CKPT_BASELINE" \
-            --config no_basemap_baseline \
+            --config $MODEL_BASELINE_CONFIG \
             --regions $REGIONS \
             --test_folders $EVAL_FOLDERS \
             --gpu $GPU \
@@ -197,10 +212,21 @@ case $MODE in
         echo "Comparing Both Models..."
         echo "On: $DATASET_DESC"
         echo ""
+        echo "  Basemap model config: $MODEL_BASEMAP_CONFIG"
+        echo "  Baseline model config: $MODEL_BASELINE_CONFIG"
+        echo ""
+        # Test basemap model first
         python test_model.py \
-            --test_all \
-            --ckpt_basemap_white_3x3 "$CKPT_BASEMAP" \
-            --ckpt_no_basemap "$CKPT_BASELINE" \
+            --checkpoint "$CKPT_BASEMAP" \
+            --config $MODEL_BASEMAP_CONFIG \
+            --regions $REGIONS \
+            --test_folders $EVAL_FOLDERS \
+            --gpu $GPU \
+            --batch_size $BATCH_SIZE
+        # Then test baseline model
+        python test_model.py \
+            --checkpoint "$CKPT_BASELINE" \
+            --config $MODEL_BASELINE_CONFIG \
             --regions $REGIONS \
             --test_folders $EVAL_FOLDERS \
             --gpu $GPU \

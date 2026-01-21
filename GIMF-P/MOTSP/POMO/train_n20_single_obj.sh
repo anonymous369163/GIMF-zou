@@ -90,6 +90,8 @@ BASEMAP_NORM_CLIP=3.0           # Clip value after zscore (0 to disable)
 USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
 
 # Model settings
+PATCH_SIZE=48                   # Patch size for image tokenization (larger=coarser)
+PIXEL_DENSITY=56                # Pixel density for image tokenization (larger=coarser)
 USE_EDGE_HEAD=1                 # Enable edge prediction head (1=True, 0=False)
 USE_EDGE_BIAS=0                 # Enable edge bias in decoder (0=不影响路径选择)
 
@@ -140,7 +142,8 @@ echo "Model Configuration:"
 echo "  - embedding_dim: 128"
 echo "  - encoder_layer_num: 6"
 echo "  - in_channels: $([ $USE_BASEMAP -eq 1 ] && echo '2' || echo '1')"
-echo "  - pixel_density: 56 (img_size=256)"
+echo "  - patch_size: $PATCH_SIZE"
+echo "  - pixel_density: $PIXEL_DENSITY"
 echo "  - use_edge_head: $USE_EDGE_HEAD"
 echo "  - use_edge_bias: $USE_EDGE_BIAS"
 echo ""
@@ -180,6 +183,8 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_normalize $BASEMAP_NORMALIZE \
     --basemap_norm_clip $BASEMAP_NORM_CLIP \
     --use_distance_matrix $USE_DISTANCE_MATRIX \
+    --patch_size $PATCH_SIZE \
+    --pixel_density $PIXEL_DENSITY \
     --use_edge_head $USE_EDGE_HEAD \
     --use_edge_bias $USE_EDGE_BIAS \
     --edge_pretrain_enable $EDGE_PRETRAIN_ENABLE \

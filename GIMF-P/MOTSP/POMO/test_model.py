@@ -257,7 +257,8 @@ DATASETS = [
 ##########################################################################################
 
 def get_env_params(use_basemap=True, point_style=None, point_dilation=None, 
-                   basemap_normalize='none', basemap_norm_clip=None, problem_size=20):
+                   basemap_normalize='none', basemap_norm_clip=None, problem_size=20,
+                   patch_size=16, pixel_density=56):
     """
     Get environment parameters based on configuration.
     
@@ -268,10 +269,10 @@ def get_env_params(use_basemap=True, point_style=None, point_dilation=None,
         basemap_normalize: 'none' or 'zscore' (must match training config!)
         basemap_norm_clip: clip value after zscore (None to disable)
         problem_size: Number of nodes in TSP
+        patch_size: Patch size for image tokenization (MUST match training config!)
+        pixel_density: Pixel density for image tokenization
     """
     in_channels = 2 if use_basemap else 1
-    pixel_density = 56
-    patch_size = 16
     img_size = math.ceil(problem_size ** (1/2) * pixel_density / patch_size) * patch_size
     
     # Set defaults based on use_basemap if not specified
@@ -303,11 +304,18 @@ def get_env_params(use_basemap=True, point_style=None, point_dilation=None,
     }
 
 
-def get_model_params(use_basemap=True, problem_size=20, use_edge_head=False):
-    """Get model parameters based on basemap usage and edge head configuration."""
+def get_model_params(use_basemap=True, problem_size=20, use_edge_head=False,
+                     patch_size=16, pixel_density=56):
+    """Get model parameters based on basemap usage and edge head configuration.
+    
+    Args:
+        use_basemap: Whether to use basemap (in_channels=2 if True, 1 if False)
+        problem_size: Number of nodes in TSP
+        use_edge_head: Whether to use edge prediction head
+        patch_size: Patch size for image tokenization (MUST match training config!)
+        pixel_density: Pixel density for image tokenization
+    """
     in_channels = 2 if use_basemap else 1
-    pixel_density = 56
-    patch_size = 16
     img_size = math.ceil(problem_size ** (1/2) * pixel_density / patch_size) * patch_size
     
     return {
@@ -349,6 +357,8 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'none',  # No basemap, no normalization needed
         'basemap_norm_clip': None,
         'use_edge_head': False,
+        'patch_size': 16,
+        'pixel_density': 56,
     },
     
     # ======== Basemap Configurations ========
@@ -360,6 +370,8 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'none',  # Old models trained without zscore
         'basemap_norm_clip': None,
         'use_edge_head': False,
+        'patch_size': 16,
+        'pixel_density': 56,
     },
     'basemap_whiteB3x3': {
         'name': 'Basemap + 白点黑底 3x3 (ch2_blackW3x3_zscore)',
@@ -369,11 +381,13 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'zscore',  # New model trained with zscore normalization
         'basemap_norm_clip': 3.0,
         'use_edge_head': True,  # Edge-aware model with aux supervision
+        'patch_size': 16,
+        'pixel_density': 56,
     },
     
-    # ======== 20260118 Trained Models ========
+    # ======== 20260118 Trained Models (旧划分: test=00-03) ========
     # Model 1: With basemap, white_on_black, 3x3 dilation, zscore normalization, edge head
-    # Trained with: train_n20_single_obj.sh
+    # Trained with: train_n20_single_obj.sh (old split)
     # Path: result/20260118_170150_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off
     'basemap_whiteB3x3_aux': {
         'name': 'Basemap + 白点黑底 3x3 + Aux (ch2_blackW3x3_zscore_aux)',
@@ -383,10 +397,12 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'zscore',
         'basemap_norm_clip': 3.0,
         'use_edge_head': True,  # Model has edge head for aux supervision
+        'patch_size': 16,  # 旧模型使用 patch_size=16
+        'pixel_density': 56,
     },
     
     # Model 2: No basemap, black_on_white, 1x1, baseline
-    # Trained with: train_n20_single_obj_baseline.sh  
+    # Trained with: train_n20_single_obj_baseline.sh (old split)
     # Path: result/20260118_170101_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off
     'no_basemap_baseline': {
         'name': 'No Basemap Baseline (黑点白底 1x1, 无Aux)',
@@ -396,6 +412,41 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'none',
         'basemap_norm_clip': None,
         'use_edge_head': False,  # No edge head in baseline
+        'patch_size': 16,
+        'pixel_density': 56,
+    },
+    
+    # ======== 20260120 Trained Models (对角线划分: test=00,05,10,15) ========
+    # Model 1: With basemap, white_on_black, 3x3 dilation, zscore normalization, edge head
+    # Trained with: train_n20_single_obj.sh (diagonal split)
+    # Path: result/20260120_173031_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off
+    # 从训练日志获取的实际参数: patch_size=48, pixel_density=56, img_size=288
+    'basemap_whiteB3x3_aux_p48': {
+        'name': 'Basemap + 白点黑底 3x3 + Aux (patch48, pd56)',
+        'use_basemap': True,
+        'point_style': 'white_on_black',
+        'point_dilation': '3x3',
+        'basemap_normalize': 'zscore',
+        'basemap_norm_clip': 3.0,
+        'use_edge_head': True,  # Model has edge head for aux supervision
+        'patch_size': 48,
+        'pixel_density': 56,
+    },
+    
+    # Model 2: No basemap, black_on_white, 1x1, baseline
+    # Trained with: train_n20_single_obj_baseline.sh (diagonal split)
+    # Path: result/20260120_165712_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off
+    # 从训练日志获取的实际参数: patch_size=48, pixel_density=28, img_size=144 (注意与脚本不同！)
+    'no_basemap_baseline_p48_pd28': {
+        'name': 'No Basemap Baseline (patch48, pd28)',
+        'use_basemap': False,
+        'point_style': 'black_on_white',
+        'point_dilation': '1x1',
+        'basemap_normalize': 'none',
+        'basemap_norm_clip': None,
+        'use_edge_head': False,  # No edge head in baseline
+        'patch_size': 48,  # 实际训练使用48，不是脚本中的16
+        'pixel_density': 28,  # 实际训练使用28，不是脚本中的56
     },
 }
 
@@ -693,6 +744,8 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size,
     basemap_normalize = config.get('basemap_normalize', 'none')
     basemap_norm_clip = config.get('basemap_norm_clip', None)
     use_edge_head = config.get('use_edge_head', False)
+    patch_size = config.get('patch_size', 16)
+    pixel_density = config.get('pixel_density', 56)
     model_name = config.get('name', f"Model ({config_name})")
     
     # Setup device
@@ -714,15 +767,20 @@ def test_single_model(checkpoint_path, config_name, gpu, batch_size,
     print(f"  point_dilation: {point_dilation}")
     print(f"  basemap_normalize: {basemap_normalize}")
     print(f"  use_edge_head: {use_edge_head}")
+    print(f"  patch_size: {patch_size}")
+    print(f"  pixel_density: {pixel_density}")
     
     env_params = get_env_params(
         use_basemap=use_basemap,
         point_style=point_style,
         point_dilation=point_dilation,
         basemap_normalize=basemap_normalize,
-        basemap_norm_clip=basemap_norm_clip
+        basemap_norm_clip=basemap_norm_clip,
+        patch_size=patch_size,
+        pixel_density=pixel_density
     )
-    model_params = get_model_params(use_basemap=use_basemap, use_edge_head=use_edge_head)
+    model_params = get_model_params(use_basemap=use_basemap, use_edge_head=use_edge_head,
+                                    patch_size=patch_size, pixel_density=pixel_density)
     
     model = Model(**model_params)
     checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -830,22 +888,29 @@ def test_multiple_models(checkpoints, gpu, batch_size, datasets_list=None, datas
         basemap_normalize = config.get('basemap_normalize', 'none')
         basemap_norm_clip = config.get('basemap_norm_clip', None)
         use_edge_head = config.get('use_edge_head', False)
+        patch_size = config.get('patch_size', 16)
+        pixel_density = config.get('pixel_density', 56)
         model_name = config['name']
         
         print(f"\n{'='*70}")
         print(f"Testing: {model_name}")
         print(f"{'='*70}")
         print(f"Checkpoint: {checkpoint_path}")
-        print(f"Config: use_basemap={use_basemap}, point_style={point_style}, point_dilation={point_dilation}, basemap_normalize={basemap_normalize}, use_edge_head={use_edge_head}")
+        print(f"Config: use_basemap={use_basemap}, point_style={point_style}, point_dilation={point_dilation}")
+        print(f"        basemap_normalize={basemap_normalize}, use_edge_head={use_edge_head}")
+        print(f"        patch_size={patch_size}, pixel_density={pixel_density}")
         
         env_params = get_env_params(
             use_basemap=use_basemap,
             point_style=point_style,
             point_dilation=point_dilation,
             basemap_normalize=basemap_normalize,
-            basemap_norm_clip=basemap_norm_clip
+            basemap_norm_clip=basemap_norm_clip,
+            patch_size=patch_size,
+            pixel_density=pixel_density
         )
-        model_params = get_model_params(use_basemap=use_basemap, use_edge_head=use_edge_head)
+        model_params = get_model_params(use_basemap=use_basemap, use_edge_head=use_edge_head,
+                                        patch_size=patch_size, pixel_density=pixel_density)
         
         model = Model(**model_params)
         checkpoint = torch.load(checkpoint_path, map_location=device)
@@ -981,6 +1046,8 @@ def save_results(all_results, output_path, metadata=None):
                 'use_basemap': MODEL_CONFIGS[config_name]['use_basemap'],
                 'point_style': MODEL_CONFIGS[config_name]['point_style'],
                 'point_dilation': MODEL_CONFIGS[config_name]['point_dilation'],
+                'patch_size': MODEL_CONFIGS[config_name].get('patch_size', 16),
+                'pixel_density': MODEL_CONFIGS[config_name].get('pixel_density', 56),
             } for config_name in all_results.keys()
         }
     }
@@ -1026,11 +1093,15 @@ Examples:
       --regions hangzhou,shanghai,chongqing,chengdu,xian,shenyang --test_folders 00-03
         
 Available configurations:
-  - no_basemap:           No basemap, black points on white bg, 1x1
+  - no_basemap:           No basemap, black points on white bg, 1x1, patch_size=16
   - no_basemap_baseline:  No basemap baseline (same as no_basemap, for 20260118 models)
   - basemap_blackW1x1:    Basemap + black points on white bg, 1x1  (ch2_roadnet)
   - basemap_whiteB3x3:    Basemap + white points on black bg, 3x3  (ch2_blackW3x3)
-  - basemap_whiteB3x3_aux: Basemap + white points + 3x3 + aux (for 20260118 models with edge head)
+  - basemap_whiteB3x3_aux: Basemap + white points + 3x3 + aux (for 20260118 models, patch_size=16)
+  
+  # 20260120 models (对角线划分, 参数从训练日志获取)
+  - basemap_whiteB3x3_aux_p48:    Basemap + white + 3x3 + aux (patch=48, pd=56)
+  - no_basemap_baseline_p48_pd28: No basemap baseline (patch=48, pd=28)
 
 Available regions:
   hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all

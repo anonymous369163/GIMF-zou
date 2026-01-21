@@ -88,6 +88,8 @@ BASEMAP_NORM_CLIP=0             # 无clip
 USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
 
 # Model settings - BASELINE (无Edge模块)
+PATCH_SIZE=16                   # Patch size for image tokenization (larger=coarser)
+PIXEL_DENSITY=56                # Pixel density for image tokenization (larger=coarser)
 USE_EDGE_HEAD=0                 # NO edge prediction head
 USE_EDGE_BIAS=0                 # NO edge bias
 
@@ -137,7 +139,8 @@ echo "Model Configuration (BASELINE):"
 echo "  - embedding_dim: 128"
 echo "  - encoder_layer_num: 6"
 echo "  - in_channels: 1 (仅坐标点)"
-echo "  - pixel_density: 56 (img_size=256)"
+echo "  - patch_size: $PATCH_SIZE"
+echo "  - pixel_density: $PIXEL_DENSITY"
 echo "  - use_edge_head: $USE_EDGE_HEAD (无Edge预测头)"
 echo "  - use_edge_bias: $USE_EDGE_BIAS"
 echo ""
@@ -177,6 +180,8 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_normalize $BASEMAP_NORMALIZE \
     --basemap_norm_clip $BASEMAP_NORM_CLIP \
     --use_distance_matrix $USE_DISTANCE_MATRIX \
+    --patch_size $PATCH_SIZE \
+    --pixel_density $PIXEL_DENSITY \
     --use_edge_head $USE_EDGE_HEAD \
     --use_edge_bias $USE_EDGE_BIAS \
     --edge_pretrain_enable $EDGE_PRETRAIN_ENABLE \
