@@ -100,22 +100,19 @@ BATCH_SIZE=64                   # Evaluation batch size
 
 # Output settings
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-OUTPUT_DIR="test_results"
-SAVE_RESULTS=1                  # 1 to save results, 0 to skip
 
 # Model paths - 20260120 trained models (对角线划分)
 # Model 1: With basemap, white_on_black, 3x3, zscore, edge head, aux supervision
-# 实际训练参数(从日志): patch_size=48, pixel_density=56, img_size=288
+# 参数: patch_size=48, pixel_density=56, img_size=288
 MODEL_BASEMAP_DIR="result/20260120_173031_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off"
 MODEL_BASEMAP_EPOCH=200
-MODEL_BASEMAP_CONFIG="basemap_whiteB3x3_aux_p48"
+MODEL_BASEMAP_CONFIG="basemap"  # 简化后的配置名
 
 # Model 2: No basemap, black_on_white, 1x1, baseline
-# 实际训练参数(从日志): patch_size=48, pixel_density=28, img_size=144
-# 注意：与脚本中的设置(patch_size=16, pixel_density=56)不同！
+# 参数: patch_size=48, pixel_density=28, img_size=144
 MODEL_BASELINE_DIR="result/20260120_165712_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off"
 MODEL_BASELINE_EPOCH=200
-MODEL_BASELINE_CONFIG="no_basemap_baseline_p48_pd28"
+MODEL_BASELINE_CONFIG="no_basemap"  # 简化后的配置名
 
 # Construct checkpoint paths
 CKPT_BASEMAP="${MODEL_BASEMAP_DIR}/checkpoint_motsp-${MODEL_BASEMAP_EPOCH}.pt"
@@ -168,54 +165,11 @@ echo ""
 # Run tests based on mode
 #=============================================================================
 
-# Prepare output file path
-if [ "$SAVE_RESULTS" == "1" ]; then
-    mkdir -p "$OUTPUT_DIR"
-    OUTPUT_FILE="${OUTPUT_DIR}/results_${DATASET_TYPE}_${TIMESTAMP}.json"
-    SAVE_ARG="--save_results $OUTPUT_FILE"
-    echo "Results will be saved to: $OUTPUT_FILE"
-    echo ""
-else
-    SAVE_ARG=""
-fi
-
 case $MODE in
     basemap)
-        echo "Testing Basemap Model (with edge head + aux supervision, patch_size=48)..."
+        echo "Testing Basemap Model..."
         echo "On: $DATASET_DESC"
         echo ""
-        python test_model.py \
-            --checkpoint "$CKPT_BASEMAP" \
-            --config $MODEL_BASEMAP_CONFIG \
-            --regions $REGIONS \
-            --test_folders $EVAL_FOLDERS \
-            --gpu $GPU \
-            --batch_size $BATCH_SIZE \
-            $SAVE_ARG
-        ;;
-    
-    baseline)
-        echo "Testing Baseline Model (no basemap, patch_size=16)..."
-        echo "On: $DATASET_DESC"
-        echo ""
-        python test_model.py \
-            --checkpoint "$CKPT_BASELINE" \
-            --config $MODEL_BASELINE_CONFIG \
-            --regions $REGIONS \
-            --test_folders $EVAL_FOLDERS \
-            --gpu $GPU \
-            --batch_size $BATCH_SIZE \
-            $SAVE_ARG
-        ;;
-    
-    compare)
-        echo "Comparing Both Models..."
-        echo "On: $DATASET_DESC"
-        echo ""
-        echo "  Basemap model config: $MODEL_BASEMAP_CONFIG"
-        echo "  Baseline model config: $MODEL_BASELINE_CONFIG"
-        echo ""
-        # Test basemap model first
         python test_model.py \
             --checkpoint "$CKPT_BASEMAP" \
             --config $MODEL_BASEMAP_CONFIG \
@@ -223,6 +177,37 @@ case $MODE in
             --test_folders $EVAL_FOLDERS \
             --gpu $GPU \
             --batch_size $BATCH_SIZE
+        ;;
+    
+    baseline)
+        echo "Testing Baseline Model (no basemap)..."
+        echo "On: $DATASET_DESC"
+        echo ""
+        python test_model.py \
+            --checkpoint "$CKPT_BASELINE" \
+            --config $MODEL_BASELINE_CONFIG \
+            --regions $REGIONS \
+            --test_folders $EVAL_FOLDERS \
+            --gpu $GPU \
+            --batch_size $BATCH_SIZE
+        ;;
+    
+    compare)
+        echo "Comparing Both Models..."
+        echo "On: $DATASET_DESC"
+        echo ""
+        # Test basemap model first
+        echo "=== Testing Basemap Model ==="
+        python test_model.py \
+            --checkpoint "$CKPT_BASEMAP" \
+            --config $MODEL_BASEMAP_CONFIG \
+            --regions $REGIONS \
+            --test_folders $EVAL_FOLDERS \
+            --gpu $GPU \
+            --batch_size $BATCH_SIZE
+        
+        echo ""
+        echo "=== Testing Baseline Model ==="
         # Then test baseline model
         python test_model.py \
             --checkpoint "$CKPT_BASELINE" \
@@ -230,8 +215,7 @@ case $MODE in
             --regions $REGIONS \
             --test_folders $EVAL_FOLDERS \
             --gpu $GPU \
-            --batch_size $BATCH_SIZE \
-            $SAVE_ARG
+            --batch_size $BATCH_SIZE      
         ;;
     
     *)
