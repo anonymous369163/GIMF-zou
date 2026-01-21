@@ -1114,6 +1114,319 @@ Key Insight:
     return fig
 
 
+def analyze_connectivity_coverage(
+    img_size=256,
+    num_nodes=20,
+    patch_sizes=None,
+    region='hangzhou',
+    save_path='test_connectivity_coverage_256x256.png'
+):
+    """
+    分析不同patch大小下节点间连通性覆盖情况
+    
+    核心问题：patch需要多大才能有效覆盖节点之间的区域，让模型看到解之间的连通性？
+    
+    Args:
+        img_size: 图像大小（默认256）
+        num_nodes: 节点数量（默认20）
+        patch_sizes: 要测试的patch大小列表
+        region: 区域名称
+        save_path: 保存路径
+    """
+    import math
+    from scipy.spatial import distance_matrix
+    
+    if patch_sizes is None:
+        # 测试不同的patch大小
+        patch_sizes = [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128]
+    
+    H = W = img_size
+    N = num_nodes
+    
+    print("="*80)
+    print(f"Connectivity Coverage Analysis for {img_size}×{img_size} Basemap")
+    print(f"Testing patch sizes: {patch_sizes}")
+    print("="*80)
+    
+    # 加载真实basemap
+    try:
+        basemap, basemap_path = load_real_basemap(resolution=img_size, region=region)
+        print(f"Loaded basemap: {basemap_path}")
+        bm_np = basemap[0, 0].cpu().numpy()
+    except Exception as e:
+        print(f"Loading real basemap failed: {e}, using synthetic data")
+        y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
+        bm_np = (np.sin(x / 20) * np.cos(y / 20) + 1) / 2
+        bm_np += 0.1 * (np.random.random((H, W)) - 0.5)
+    
+    # 生成随机节点坐标
+    np.random.seed(42)
+    coords = np.array([[np.random.uniform(0.1, 0.9), np.random.uniform(0.1, 0.9)] 
+                       for _ in range(N)])
+    
+    # 转换为像素坐标
+    coords_pixel = coords * (img_size - 1)
+    
+    # 计算节点间距离
+    dist_matrix = distance_matrix(coords_pixel, coords_pixel)
+    
+    # 获取最近邻距离（排除自己）
+    np.fill_diagonal(dist_matrix, np.inf)
+    nearest_neighbor_dists = np.min(dist_matrix, axis=1)
+    avg_nn_dist = np.mean(nearest_neighbor_dists)
+    min_nn_dist = np.min(nearest_neighbor_dists)
+    max_nn_dist = np.max(nearest_neighbor_dists)
+    
+    # 获取所有边的距离（用于分析连通性）
+    all_dists = dist_matrix[np.triu_indices(N, k=1)]
+    median_dist = np.median(all_dists)
+    
+    print(f"\nNode Distribution Statistics (pixels):")
+    print(f"  - Nearest neighbor distance: min={min_nn_dist:.1f}, avg={avg_nn_dist:.1f}, max={max_nn_dist:.1f}")
+    print(f"  - Median pairwise distance: {median_dist:.1f}")
+    print(f"  - Average node spacing: ~{np.sqrt(img_size**2 / N):.1f} (if uniform grid)")
+    
+    # 分析每个patch大小的覆盖情况
+    results = []
+    
+    for patch_size in patch_sizes:
+        roi_k = patch_size if patch_size % 2 == 1 else patch_size - 1
+        r = (roi_k - 1) // 2
+        
+        # 计算覆盖情况
+        coverage_map = np.zeros((H, W))
+        
+        for i in range(N):
+            h_pix, w_pix = coords_pixel[i, 0], coords_pixel[i, 1]
+            h_center = int(round(h_pix))
+            w_center = int(round(w_pix))
+            
+            roi_h_min = max(0, h_center - r)
+            roi_h_max = min(H - 1, h_center + r)
+            roi_w_min = max(0, w_center - r)
+            roi_w_max = min(W - 1, w_center + r)
+            
+            coverage_map[roi_h_min:roi_h_max+1, roi_w_min:roi_w_max+1] += 1
+        
+        # 统计
+        total_pixels = H * W
+        covered_pixels = np.sum(coverage_map > 0)
+        coverage_ratio = covered_pixels / total_pixels * 100
+        
+        # 分析节点对之间的连通性
+        # 连通性定义：两个节点的patch是否重叠或相邻
+        connected_pairs = 0
+        total_pairs = N * (N - 1) // 2
+        
+        for i in range(N):
+            for j in range(i + 1, N):
+                h1, w1 = coords_pixel[i, 0], coords_pixel[i, 1]
+                h2, w2 = coords_pixel[j, 0], coords_pixel[j, 1]
+                
+                # 计算两个patch中心的距离
+                center_dist = np.sqrt((h1 - h2)**2 + (w1 - w2)**2)
+                
+                # 如果两个patch会重叠或相邻（距离小于2*r），则认为连通
+                if center_dist <= 2 * r:
+                    connected_pairs += 1
+        
+        connectivity_ratio = connected_pairs / total_pairs * 100 if total_pairs > 0 else 0
+        
+        # 分析最近邻连通性（更重要的指标）
+        nn_connected = 0
+        for i in range(N):
+            nn_idx = np.argmin(dist_matrix[i])
+            h1, w1 = coords_pixel[i, 0], coords_pixel[i, 1]
+            h2, w2 = coords_pixel[nn_idx, 0], coords_pixel[nn_idx, 1]
+            center_dist = np.sqrt((h1 - h2)**2 + (w1 - w2)**2)
+            if center_dist <= 2 * r:
+                nn_connected += 1
+        nn_connectivity = nn_connected / N * 100
+        
+        # 计算patch覆盖节点路径的能力（模拟TSP路径）
+        # 简化：检查按顺序连接的节点对之间是否有patch重叠
+        
+        results.append({
+            'patch_size': patch_size,
+            'roi_k': roi_k,
+            'coverage_ratio': coverage_ratio,
+            'connectivity_ratio': connectivity_ratio,
+            'nn_connectivity': nn_connectivity,
+            'connected_pairs': connected_pairs,
+            'total_pairs': total_pairs,
+            'coverage_map': coverage_map,
+        })
+    
+    # 打印分析结果
+    print("\n" + "="*100)
+    print(f"Coverage & Connectivity Analysis (img_size={img_size}, nodes={N})")
+    print("="*100)
+    print(f"{'Patch Size':<12} {'ROI Size':<12} {'Coverage%':<12} {'All Pairs%':<12} {'NN Connect%':<15} {'Connected/Total':<18}")
+    print("-"*100)
+    
+    for r in results:
+        print(f"{r['patch_size']:<12} {r['roi_k']:<12} {r['coverage_ratio']:<12.1f} "
+              f"{r['connectivity_ratio']:<12.1f} {r['nn_connectivity']:<15.1f} "
+              f"{r['connected_pairs']}/{r['total_pairs']}")
+    
+    # 找到推荐的patch大小
+    print("\n" + "="*80)
+    print("Recommendations:")
+    print("="*80)
+    
+    # 推荐1：保证所有最近邻连通（NN Connectivity >= 100%）
+    nn_full_connect = [r for r in results if r['nn_connectivity'] >= 100]
+    if nn_full_connect:
+        min_patch = min(nn_full_connect, key=lambda x: x['patch_size'])
+        print(f"\n1. Min patch for 100% nearest-neighbor connectivity: {min_patch['patch_size']}×{min_patch['patch_size']}")
+        print(f"   Coverage: {min_patch['coverage_ratio']:.1f}%, All pairs connectivity: {min_patch['connectivity_ratio']:.1f}%")
+    else:
+        print(f"\n1. No patch size achieves 100% nearest-neighbor connectivity in tested range")
+        max_nn = max(results, key=lambda x: x['nn_connectivity'])
+        print(f"   Best: {max_nn['patch_size']}×{max_nn['patch_size']} with {max_nn['nn_connectivity']:.1f}% NN connectivity")
+    
+    # 推荐2：至少50%的节点对连通
+    half_connect = [r for r in results if r['connectivity_ratio'] >= 50]
+    if half_connect:
+        min_patch = min(half_connect, key=lambda x: x['patch_size'])
+        print(f"\n2. Min patch for >=50% all-pairs connectivity: {min_patch['patch_size']}×{min_patch['patch_size']}")
+        print(f"   Coverage: {min_patch['coverage_ratio']:.1f}%, Connectivity: {min_patch['connectivity_ratio']:.1f}%")
+    
+    # 推荐3：基于平均节点间距的理论分析
+    theoretical_patch = int(avg_nn_dist)
+    if theoretical_patch % 2 == 0:
+        theoretical_patch += 1
+    print(f"\n3. Theoretical min patch based on avg NN distance ({avg_nn_dist:.1f}px): ~{theoretical_patch}×{theoretical_patch}")
+    print(f"   To ensure overlap: patch_size >= 2 * center_distance, so ~{int(avg_nn_dist * 2)}×{int(avg_nn_dist * 2)}")
+    
+    # 创建可视化
+    n_patches_to_show = min(6, len(patch_sizes))
+    selected_indices = np.linspace(0, len(patch_sizes) - 1, n_patches_to_show, dtype=int)
+    
+    fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+    fig.suptitle(f'Connectivity Coverage Analysis\n'
+                 f'{img_size}×{img_size} basemap, {N} nodes, avg NN dist={avg_nn_dist:.1f}px',
+                 fontsize=14, fontweight='bold')
+    
+    for idx, ax_idx in enumerate(selected_indices):
+        row, col = idx // 3, idx % 3
+        ax = axes[row, col]
+        
+        r = results[ax_idx]
+        patch_size = r['patch_size']
+        coverage_map = r['coverage_map']
+        
+        # 显示覆盖热力图
+        im = ax.imshow(coverage_map, cmap='hot', origin='upper', vmin=0, vmax=max(3, coverage_map.max()))
+        
+        # 绘制节点位置
+        for i in range(N):
+            h_pix, w_pix = coords_pixel[i, 0], coords_pixel[i, 1]
+            ax.plot(w_pix, h_pix, 'o', color='cyan', markersize=5, markeredgecolor='white', markeredgewidth=0.5)
+        
+        # 绘制最近邻连接线
+        for i in range(N):
+            nn_idx = np.argmin(dist_matrix[i])
+            h1, w1 = coords_pixel[i, 0], coords_pixel[i, 1]
+            h2, w2 = coords_pixel[nn_idx, 0], coords_pixel[nn_idx, 1]
+            ax.plot([w1, w2], [h1, h2], 'c-', alpha=0.3, linewidth=0.5)
+        
+        ax.set_title(f'Patch: {patch_size}×{patch_size}\n'
+                     f'Coverage: {r["coverage_ratio"]:.1f}%, NN Connect: {r["nn_connectivity"]:.0f}%',
+                     fontsize=10, fontweight='bold')
+        ax.set_xlabel('Width (pixels)')
+        ax.set_ylabel('Height (pixels)')
+        plt.colorbar(im, ax=ax, shrink=0.8, label='Overlap count')
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    print(f"\nVisualization saved to: {save_path}")
+    
+    # 生成汇总图
+    fig2, axes2 = plt.subplots(1, 2, figsize=(14, 5))
+    fig2.suptitle(f'Patch Size vs Coverage/Connectivity ({img_size}×{img_size}, {N} nodes)',
+                  fontsize=14, fontweight='bold')
+    
+    # 图1：覆盖率和连通性曲线
+    ax1 = axes2[0]
+    patch_sizes_arr = [r['patch_size'] for r in results]
+    coverage_arr = [r['coverage_ratio'] for r in results]
+    connectivity_arr = [r['connectivity_ratio'] for r in results]
+    nn_connectivity_arr = [r['nn_connectivity'] for r in results]
+    
+    ax1.plot(patch_sizes_arr, coverage_arr, 'b-o', label='Coverage %', linewidth=2)
+    ax1.plot(patch_sizes_arr, connectivity_arr, 'r-s', label='All-pairs Connectivity %', linewidth=2)
+    ax1.plot(patch_sizes_arr, nn_connectivity_arr, 'g-^', label='NN Connectivity %', linewidth=2)
+    
+    ax1.axhline(y=100, color='gray', linestyle='--', alpha=0.5)
+    ax1.axhline(y=50, color='gray', linestyle=':', alpha=0.5)
+    ax1.axvline(x=avg_nn_dist, color='orange', linestyle='--', alpha=0.7, label=f'Avg NN dist ({avg_nn_dist:.0f}px)')
+    ax1.axvline(x=avg_nn_dist * 2, color='orange', linestyle=':', alpha=0.7, label=f'2× Avg NN dist ({avg_nn_dist*2:.0f}px)')
+    
+    ax1.set_xlabel('Patch Size (pixels)', fontsize=12)
+    ax1.set_ylabel('Percentage (%)', fontsize=12)
+    ax1.set_title('Coverage and Connectivity vs Patch Size', fontsize=12)
+    ax1.legend(loc='lower right', fontsize=9)
+    ax1.grid(True, alpha=0.3)
+    ax1.set_xlim(min(patch_sizes_arr) - 5, max(patch_sizes_arr) + 5)
+    ax1.set_ylim(0, 105)
+    
+    # 图2：推荐区域
+    ax2 = axes2[1]
+    ax2.axis('off')
+    
+    summary_text = f"""
+=== Patch Size Recommendations for {img_size}×{img_size} Basemap ===
+
+Node Statistics:
+  • Number of nodes: {N}
+  • Average nearest neighbor distance: {avg_nn_dist:.1f} pixels
+  • Minimum NN distance: {min_nn_dist:.1f} pixels  
+  • Maximum NN distance: {max_nn_dist:.1f} pixels
+  • Median pairwise distance: {median_dist:.1f} pixels
+
+Key Insight:
+  For patches to "overlap" and show connectivity between nodes,
+  patch_size should be >= distance between node centers.
+  
+  For 100% NN connectivity: patch_size >= {int(max_nn_dist)} pixels
+  For high all-pairs connectivity: patch_size >= ~{int(median_dist)} pixels
+
+Recommended Patch Sizes:
+"""
+    
+    # 添加推荐
+    if nn_full_connect:
+        min_p = min(nn_full_connect, key=lambda x: x['patch_size'])
+        summary_text += f"\n  ✓ Minimum for 100% NN connectivity: {min_p['patch_size']}×{min_p['patch_size']}"
+    
+    good_balance = [r for r in results if r['nn_connectivity'] >= 80 and r['coverage_ratio'] <= 80]
+    if good_balance:
+        best = min(good_balance, key=lambda x: x['patch_size'])
+        summary_text += f"\n  ✓ Good balance (80% NN, <80% coverage): {best['patch_size']}×{best['patch_size']}"
+    
+    summary_text += f"""
+
+For ViT with patch_size=14:
+  - 256 // 14 = 18 patches per side → 324 image tokens
+  - Effective ROI for each node: depends on pixel_density
+  
+For ViT with patch_size=16:
+  - 256 // 16 = 16 patches per side → 256 image tokens
+"""
+    
+    ax2.text(0.05, 0.95, summary_text, transform=ax2.transAxes, fontsize=10,
+             verticalalignment='top', family='monospace',
+             bbox=dict(boxstyle='round', facecolor='lightyellow', alpha=0.9))
+    
+    plt.tight_layout()
+    summary_path = save_path.replace('.png', '_summary.png')
+    plt.savefig(summary_path, dpi=150, bbox_inches='tight')
+    print(f"Summary saved to: {summary_path}")
+    
+    return results
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description='测试basemap采样功能')
@@ -1131,13 +1444,26 @@ if __name__ == '__main__':
                         help='生成多分辨率对比图')
     parser.add_argument('--coverage', action='store_true',
                         help='可视化patch覆盖度')
-    parser.add_argument('--img_size', type=int, default=288,
-                        help='图像大小（默认288，对应pixel_density=56, patch_size=48）')
+    parser.add_argument('--connectivity', action='store_true',
+                        help='分析连通性覆盖度（推荐patch大小）')
+    parser.add_argument('--img_size', type=int, default=256,
+                        help='图像大小（默认256）')
     parser.add_argument('--num_nodes', type=int, default=20,
                         help='节点数量（默认20）')
     args = parser.parse_args()
     
-    if args.coverage:
+    if args.connectivity:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        output_dir = os.path.join(script_dir, 'output')
+        os.makedirs(output_dir, exist_ok=True)
+        save_path = os.path.join(output_dir, f'test_connectivity_coverage_{args.img_size}x{args.img_size}_n{args.num_nodes}.png')
+        analyze_connectivity_coverage(
+            img_size=args.img_size,
+            num_nodes=args.num_nodes,
+            region=args.region,
+            save_path=save_path
+        )
+    elif args.coverage:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         output_dir = os.path.join(script_dir, 'output')
         os.makedirs(output_dir, exist_ok=True)
