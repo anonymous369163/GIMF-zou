@@ -182,9 +182,18 @@ class TSPTrainer:
         # TensorBoard logging settings
         self.tb_batch_log_interval = 100  # Log batch-level metrics every N batches
         self.global_step = 0  # Global step counter for batch-level logging
+        
+        # Log all configurations to TensorBoard
+        self._log_config_to_tensorboard()
 
         # Custom dataset management
         self.use_custom_dataset = env_params.get('use_custom_dataset', False)
+        
+        # Multimodal synchronized augmentation (transform coords + basemap together)
+        self.multimodal_augment = env_params.get('multimodal_augment', False)
+        if self.multimodal_augment:
+            self.logger.info('Multimodal augmentation ENABLED: will apply synchronized random transforms to coords and basemap')
+        
         if self.use_custom_dataset:
             datasets = env_params.get('datasets', [])
             if datasets:
@@ -223,6 +232,138 @@ class TSPTrainer:
             except Exception as e:
                 self.logger.warning(f'Failed to initialize OptimalSolutionValidator: {e}')
                 self.optimal_validator = None
+
+    def _log_config_to_tensorboard(self):
+        """Log all configuration parameters to TensorBoard for experiment tracking."""
+        import json
+        from datetime import datetime
+        
+        # 1. Log command-line arguments (if available)
+        cli_args = self.trainer_params.get('cli_args', {})
+        if cli_args:
+            # Format as readable text
+            cli_args_text = "## Command-Line Arguments\n\n"
+            cli_args_text += "| Parameter | Value |\n|---|---|\n"
+            for key, value in sorted(cli_args.items()):
+                cli_args_text += f"| {key} | {value} |\n"
+            self.tb_writer.add_text('Config/CLI_Args', cli_args_text, 0)
+            
+            # Also save as JSON for easy parsing
+            cli_args_json = json.dumps(cli_args, indent=2, default=str)
+            self.tb_writer.add_text('Config/CLI_Args_JSON', f"```json\n{cli_args_json}\n```", 0)
+        
+        # 2. Log env_params
+        env_params_text = "## Environment Parameters\n\n"
+        env_params_text += "| Parameter | Value |\n|---|---|\n"
+        for key, value in sorted(self.env_params.items()):
+            if key == 'datasets':
+                # Summarize datasets instead of full list
+                env_params_text += f"| {key} | {len(value)} datasets |\n"
+            else:
+                env_params_text += f"| {key} | {value} |\n"
+        self.tb_writer.add_text('Config/Env_Params', env_params_text, 0)
+        
+        # 3. Log model_params
+        model_params_text = "## Model Parameters\n\n"
+        model_params_text += "| Parameter | Value |\n|---|---|\n"
+        for key, value in sorted(self.model_params.items()):
+            model_params_text += f"| {key} | {value} |\n"
+        self.tb_writer.add_text('Config/Model_Params', model_params_text, 0)
+        
+        # 4. Log optimizer_params
+        optimizer_params_text = "## Optimizer Parameters\n\n"
+        optimizer_params_text += "| Parameter | Value |\n|---|---|\n"
+        for section, params in self.optimizer_params.items():
+            optimizer_params_text += f"| **{section}** | |\n"
+            if isinstance(params, dict):
+                for key, value in params.items():
+                    optimizer_params_text += f"| {key} | {value} |\n"
+            else:
+                optimizer_params_text += f"| value | {params} |\n"
+        self.tb_writer.add_text('Config/Optimizer_Params', optimizer_params_text, 0)
+        
+        # 5. Log trainer_params (excluding cli_args to avoid duplication)
+        trainer_params_text = "## Trainer Parameters\n\n"
+        trainer_params_text += "| Parameter | Value |\n|---|---|\n"
+        for key, value in sorted(self.trainer_params.items()):
+            if key == 'cli_args':
+                continue  # Already logged separately
+            if isinstance(value, dict):
+                trainer_params_text += f"| **{key}** | |\n"
+                for sub_key, sub_value in value.items():
+                    trainer_params_text += f"| {sub_key} | {sub_value} |\n"
+            else:
+                trainer_params_text += f"| {key} | {value} |\n"
+        self.tb_writer.add_text('Config/Trainer_Params', trainer_params_text, 0)
+        
+        # 6. Log complete config as JSON for easy export
+        complete_config = {
+            'timestamp': datetime.now().isoformat(),
+            'cli_args': cli_args,
+            'env_params': {k: v for k, v in self.env_params.items() if k != 'datasets'},
+            'env_params_datasets_count': len(self.env_params.get('datasets', [])),
+            'model_params': self.model_params,
+            'optimizer_params': self.optimizer_params,
+            'trainer_params': {k: v for k, v in self.trainer_params.items() if k != 'cli_args'},
+        }
+        config_json = json.dumps(complete_config, indent=2, default=str)
+        self.tb_writer.add_text('Config/Complete_Config_JSON', f"```json\n{config_json}\n```", 0)
+        
+        # 7. Log hyperparameters for TensorBoard HPARAMS tab (optional, requires final metrics)
+        # We'll use add_hparams at the end of training with final metrics
+        # For now, store the hparams dict for later use
+        self._hparams_dict = {}
+        if cli_args:
+            # Select important hyperparameters for HPARAMS tab
+            important_keys = [
+                'epochs', 'batch_size', 'lr', 'seed',
+                'use_basemap', 'use_distance_matrix',
+                'use_node_basemap', 'use_global_tokens', 'use_basemap_gate',
+                'basemap_roi_embed', 'basemap_roi_k', 'basemap_scales',
+                'global_grid', 'global_pool',
+                'edge_sup_enable', 'edge_rank_enable', 'edge_sup_weight', 'edge_rank_weight',
+                'patch_size', 'pixel_density',
+            ]
+            for key in important_keys:
+                if key in cli_args:
+                    value = cli_args[key]
+                    # Convert to TensorBoard-compatible types
+                    if isinstance(value, (list, tuple)):
+                        self._hparams_dict[key] = str(value)
+                    elif isinstance(value, bool):
+                        self._hparams_dict[key] = int(value)
+                    else:
+                        self._hparams_dict[key] = value
+        
+        self.logger.info('Configuration logged to TensorBoard')
+
+    def _log_final_hparams(self, final_epoch, final_score, final_loss):
+        """Log hyperparameters with final metrics to TensorBoard HPARAMS tab."""
+        if not hasattr(self, '_hparams_dict') or not self._hparams_dict:
+            return
+        
+        # Collect final metrics
+        metric_dict = {
+            'hparam/final_epoch': final_epoch,
+            'hparam/final_score': final_score,
+            'hparam/final_loss': final_loss,
+        }
+        
+        # Add validation gap if available
+        if hasattr(self, 'result_log'):
+            # Try to get the last validation gap
+            try:
+                val_gaps = self.result_log.get_raw_data().get('validation_avg_gap', [])
+                if val_gaps:
+                    metric_dict['hparam/final_val_gap'] = val_gaps[-1][1]  # (epoch, value) tuple
+            except Exception:
+                pass
+        
+        try:
+            self.tb_writer.add_hparams(self._hparams_dict, metric_dict)
+            self.logger.info('Final hyperparameters logged to TensorBoard HPARAMS tab')
+        except Exception as e:
+            self.logger.warning(f'Failed to log hparams: {e}')
 
     def run(self):
         self.time_estimator.reset(self.start_epoch)
@@ -334,6 +475,9 @@ class TSPTrainer:
                 self.logger.info("Now, printing log array...")
                 util_print_log_array(self.logger, self.result_log)
                 
+                # Log final hyperparameters with metrics to TensorBoard HPARAMS tab
+                self._log_final_hparams(epoch, train_score_obj1, train_loss)
+                
                 # Close TensorBoard writer
                 self.tb_writer.close()
                 self.logger.info("TensorBoard writer closed.")
@@ -443,14 +587,16 @@ class TSPTrainer:
                 # Returns: problems, dist_matrix, euclid_dist, basemap_path, dataset_name
                 problems, dist_matrix, euclid_dist, basemap_path, dataset_name = self.multi_dataset_loader.sample_batch(batch_size)
                 self.env.load_problems(batch_size, problems=problems, distance_matrix=dist_matrix, 
-                                       euclid_distance_matrix=euclid_dist, basemap_path=basemap_path)
+                                       euclid_distance_matrix=euclid_dist, basemap_path=basemap_path,
+                                       multimodal_augment=self.multimodal_augment)
             else:
                 # Legacy single dataset mode
                 from MOTSP.MOTSProblemDef import load_problems_from_npz
                 problems, dist_matrix, self.dataset_idx = load_problems_from_npz(
                     self.dataset_path, batch_size, self.dataset_idx
                 )
-                self.env.load_problems(batch_size, problems=problems, distance_matrix=dist_matrix)
+                self.env.load_problems(batch_size, problems=problems, distance_matrix=dist_matrix,
+                                       multimodal_augment=self.multimodal_augment)
         else:
             self.env.load_problems(batch_size)
 

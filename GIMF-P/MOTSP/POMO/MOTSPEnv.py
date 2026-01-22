@@ -2,7 +2,14 @@ from dataclasses import dataclass
 import torch
 import os
 
-from MOTSP.MOTSProblemDef import get_random_problems, augment_xy_data_by_64_fold_2obj, augment_xy_data_by_8_fold
+from MOTSP.MOTSProblemDef import (
+    get_random_problems, 
+    augment_xy_data_by_64_fold_2obj, 
+    augment_xy_data_by_8_fold,
+    apply_transform_to_coords,
+    apply_transform_to_basemap,
+    get_random_transform_id
+)
 from BasemapManager import get_basemap_manager
 
 @dataclass
@@ -107,7 +114,7 @@ class TSPEnv:
         self.basemap_norm_clip = env_params.get('basemap_norm_clip', None)
 
     def load_problems(self, batch_size, aug_factor=1, problems=None, distance_matrix=None, 
-                      euclid_distance_matrix=None, basemap_path=None):
+                      euclid_distance_matrix=None, basemap_path=None, multimodal_augment=False):
         """
         Load problems with basemap support
 
@@ -119,6 +126,8 @@ class TSPEnv:
             euclid_distance_matrix: Pre-computed Euclidean distance matrix (optional), shape (batch, problem, problem)
                                    Should use the same normalization as distance_matrix for correct detour calculation
             basemap_path: Path to the basemap file (optional, for multi-dataset support)
+            multimodal_augment: If True, apply synchronized random transformation to both 
+                               node coordinates and basemap (requires use_basemap=True)
         """
         self.batch_size = batch_size
 
@@ -213,6 +222,19 @@ class TSPEnv:
             if self.current_basemap_path is not None:
                 cache_key = (self.current_basemap_path, self.img_size, self.basemap_normalize, self.basemap_norm_clip)
                 self.basemap_cache[cache_key] = self.basemap_resized
+
+        # Multimodal synchronized augmentation
+        # Apply the same random geometric transformation to both coordinates and basemap
+        if multimodal_augment and self.use_basemap and self.basemap_resized is not None:
+            transform_id = get_random_transform_id()
+            
+            # Transform node coordinates
+            self.problems = apply_transform_to_coords(self.problems, transform_id)
+            
+            # Transform basemap (create a copy to avoid modifying cached version)
+            self.basemap_resized = apply_transform_to_basemap(
+                self.basemap_resized.clone(), transform_id
+            )
 
         # Image construction
         # Point representation is controlled by point_style parameter:

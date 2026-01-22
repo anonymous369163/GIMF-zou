@@ -79,7 +79,7 @@ DEFAULT_CONFIG = {
     'eval_type': 'argmax',
 }
 
-# 模型配置: 只保留最常用的两个
+# 模型配置
 MODEL_CONFIGS = {
     # Baseline: 无 basemap
     'no_basemap': {
@@ -94,7 +94,7 @@ MODEL_CONFIGS = {
         'patch_size': 48,
         'pixel_density': 28,  # 从训练日志获取
     },
-    # With basemap: 白点黑底 + 3x3膨胀 + zscore
+    # With basemap: 白点黑底 + 3x3膨胀 + zscore (旧版本，简单配置)
     'basemap': {
         'name': 'Basemap (白点黑底 3x3)',
         'use_basemap': True,
@@ -106,6 +106,80 @@ MODEL_CONFIGS = {
         'use_edge_head': True,
         'patch_size': 48,
         'pixel_density': 56,
+    },
+    # Gate消融实验 with_gate: 启用门控机制 (20260122训练的模型)
+    'with_gate': {
+        'name': 'With Gate (Node Basemap + Global Tokens)',
+        'use_basemap': True,
+        'in_channels': 2,
+        'point_style': 'white_on_black',
+        'point_dilation': '3x3',
+        'basemap_normalize': 'zscore',
+        'basemap_norm_clip': 3.0,
+        'use_edge_head': True,
+        'use_edge_bias': False,
+        'patch_size': 42,  # 从训练日志: img_size=252, 实际使用42
+        'pixel_density': 56,
+        # Node Basemap (方案A) 参数
+        'use_node_basemap': True,
+        'basemap_roi_embed': 'cnn',
+        'basemap_roi_k': 43,
+        'basemap_roi_ds': 16,
+        'basemap_scales': (1, 2),
+        'basemap_scales_fuse': 'concat_linear',
+        'basemap_roi_cnn_pool_size': 4,
+        'basemap_node_hidden_dim': 128,
+        'use_basemap_gate': True,  # 关键: 启用门控
+        # Global Tokens (方案B) 参数
+        'use_global_tokens': True,
+        'global_pool_hw': (144, 144),
+        'global_grid': (3, 3),
+        'global_patch_ds': 16,
+        'global_pool': 'mean_max',
+        'global_roi_embed': 'cnn',
+        'global_roi_cnn_pool_size': 4,
+        # 通用 basemap 参数
+        'basemap_channel_start': 1,
+        'basemap_dropout_p': 0.0,
+        'basemap_smooth_kernel': 3,
+        'global_smooth_kernel': 3,
+    },
+    # Gate消融实验 without_gate: 禁用门控机制
+    'without_gate': {
+        'name': 'Without Gate (Direct Addition)',
+        'use_basemap': True,
+        'in_channels': 2,
+        'point_style': 'white_on_black',
+        'point_dilation': '3x3',
+        'basemap_normalize': 'zscore',
+        'basemap_norm_clip': 3.0,
+        'use_edge_head': True,
+        'use_edge_bias': False,
+        'patch_size': 42,
+        'pixel_density': 56,
+        # Node Basemap (方案A) 参数
+        'use_node_basemap': True,
+        'basemap_roi_embed': 'cnn',
+        'basemap_roi_k': 43,
+        'basemap_roi_ds': 16,
+        'basemap_scales': (1, 2),
+        'basemap_scales_fuse': 'concat_linear',
+        'basemap_roi_cnn_pool_size': 4,
+        'basemap_node_hidden_dim': 128,
+        'use_basemap_gate': False,  # 关键: 禁用门控
+        # Global Tokens (方案B) 参数
+        'use_global_tokens': True,
+        'global_pool_hw': (144, 144),
+        'global_grid': (3, 3),
+        'global_patch_ds': 16,
+        'global_pool': 'mean_max',
+        'global_roi_embed': 'cnn',
+        'global_roi_cnn_pool_size': 4,
+        # 通用 basemap 参数
+        'basemap_channel_start': 1,
+        'basemap_dropout_p': 0.0,
+        'basemap_smooth_kernel': 3,
+        'global_smooth_kernel': 3,
     },
 }
 
@@ -273,13 +347,43 @@ def get_params(config):
         'bn_num': DEFAULT_CONFIG['bn_num'],
         'bn_img_num': DEFAULT_CONFIG['bn_img_num'],
         'img_size': img_size,
-        'use_edge_head': config['use_edge_head'],
-        'use_edge_bias': False,
+        'use_edge_head': config.get('use_edge_head', False),
+        'use_edge_bias': config.get('use_edge_bias', False),
         'edge_head_hidden_dim': 256,
         'edge_head_use_euclid': True,
         'edge_bias_alpha': 1.0,
         'edge_bias_clip': 5.0,
     }
+    
+    # ================================================================
+    # Node Basemap (方案A) 参数 - 用于 with_gate / without_gate 配置
+    # ================================================================
+    if config.get('use_node_basemap', False):
+        model_params['use_node_basemap'] = True
+        model_params['basemap_roi_embed'] = config.get('basemap_roi_embed', 'cnn')
+        model_params['basemap_roi_k'] = config.get('basemap_roi_k', 43)
+        model_params['basemap_roi_ds'] = config.get('basemap_roi_ds', 16)
+        model_params['basemap_scales'] = config.get('basemap_scales', (1, 2))
+        model_params['basemap_scales_fuse'] = config.get('basemap_scales_fuse', 'concat_linear')
+        model_params['basemap_roi_cnn_pool_size'] = config.get('basemap_roi_cnn_pool_size', 4)
+        model_params['basemap_node_hidden_dim'] = config.get('basemap_node_hidden_dim', 128)
+        model_params['use_basemap_gate'] = config.get('use_basemap_gate', True)
+        model_params['basemap_channel_start'] = config.get('basemap_channel_start', 1)
+        model_params['basemap_dropout_p'] = config.get('basemap_dropout_p', 0.0)
+        model_params['basemap_smooth_kernel'] = config.get('basemap_smooth_kernel', 3)
+    
+    # ================================================================
+    # Global Tokens (方案B) 参数
+    # ================================================================
+    if config.get('use_global_tokens', False):
+        model_params['use_global_tokens'] = True
+        model_params['global_pool_hw'] = config.get('global_pool_hw', (144, 144))
+        model_params['global_grid'] = config.get('global_grid', (3, 3))
+        model_params['global_patch_ds'] = config.get('global_patch_ds', 16)
+        model_params['global_pool'] = config.get('global_pool', 'mean_max')
+        model_params['global_roi_embed'] = config.get('global_roi_embed', 'cnn')
+        model_params['global_roi_cnn_pool_size'] = config.get('global_roi_cnn_pool_size', 4)
+        model_params['global_smooth_kernel'] = config.get('global_smooth_kernel', 3)
     
     return env_params, model_params
 
@@ -288,10 +392,130 @@ def get_params(config):
 # Evaluation
 ##########################################################################################
 
-def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basemap, device):
-    """评估模型性能"""
+def compute_euclidean_tour_distance(problems, selected_node_list):
+    """
+    计算路径的欧式距离
+    
+    Args:
+        problems: (batch, problem, 2) - 节点坐标
+        selected_node_list: (batch, pomo, problem) - 选择的节点序列
+    
+    Returns:
+        tour_distances: (batch, pomo) - 每条路径的欧式距离
+    """
+    batch_size = selected_node_list.size(0)
+    pomo_size = selected_node_list.size(1)
+    problem_size = selected_node_list.size(2)
+    
+    # Gather coordinates according to tour order
+    # problems: (batch, problem, 2) -> (batch, 1, problem, 2) -> expand to (batch, pomo, problem, 2)
+    problems_expanded = problems.unsqueeze(1).expand(batch_size, pomo_size, problem_size, 2)
+    
+    # selected_node_list: (batch, pomo, problem) -> (batch, pomo, problem, 1) -> expand to (batch, pomo, problem, 2)
+    gathering_index = selected_node_list.unsqueeze(3).expand(batch_size, pomo_size, problem_size, 2)
+    
+    # Gather coordinates in tour order: (batch, pomo, problem, 2)
+    ordered_coords = problems_expanded.gather(dim=2, index=gathering_index)
+    
+    # Roll to get next node coordinates
+    rolled_coords = ordered_coords.roll(shifts=-1, dims=2)
+    
+    # Calculate Euclidean distance: sqrt((x1-x2)^2 + (y1-y2)^2)
+    segment_lengths = ((ordered_coords - rolled_coords) ** 2).sum(dim=3).sqrt()
+    # shape: (batch, pomo, problem)
+    
+    # Sum over all segments
+    tour_distances = segment_lengths.sum(dim=2)
+    # shape: (batch, pomo)
+    
+    return tour_distances
+
+
+def compute_euclidean_distance_matrix(problems):
+    """
+    计算欧式距离矩阵
+    
+    Args:
+        problems: (batch, problem, 2) - 节点坐标
+    
+    Returns:
+        euclid_dist: (batch, problem, problem) - 欧式距离矩阵
+    """
+    # problems: (batch, N, 2)
+    coords = problems[:, :, :2]  # (B, N, 2)
+    diff = coords[:, :, None, :] - coords[:, None, :, :]  # (B, N, N, 2)
+    euclid_dist = torch.sqrt((diff ** 2).sum(dim=-1) + 1e-8)  # (B, N, N)
+    return euclid_dist
+
+
+def compute_estimated_tour_distance(selected_node_list, edge_pred, euclid_dist_matrix):
+    """
+    使用辅助预测头估计路径的真实路网距离
+    
+    原理: edge_pred 预测的是 log-detour = log(d_road / d_euclid)
+    因此: d_road_estimated = d_euclid * exp(edge_pred)
+    
+    Args:
+        selected_node_list: (batch, pomo, problem) - 选择的节点序列
+        edge_pred: (batch, problem, problem) - 预测的 log-detour 矩阵
+        euclid_dist_matrix: (batch, problem, problem) - 欧式距离矩阵
+    
+    Returns:
+        tour_distances: (batch, pomo) - 每条路径的估计真实距离
+    """
+    batch_size = selected_node_list.size(0)
+    pomo_size = selected_node_list.size(1)
+    problem_size = selected_node_list.size(2)
+    device = selected_node_list.device
+    
+    # 计算估计的路网距离矩阵: d_road_est = d_euclid * exp(log_detour)
+    # edge_pred 已经是 log-detour，clamp 后 >= 0，所以 exp >= 1
+    estimated_road_dist = euclid_dist_matrix * torch.exp(edge_pred)  # (B, N, N)
+    
+    # 获取路径序列和下一个节点序列
+    seq = selected_node_list  # (B, pomo, problem)
+    seq_next = torch.roll(seq, shifts=-1, dims=2)  # (B, pomo, problem)
+    
+    # 创建 batch 索引
+    batch_idx = torch.arange(batch_size, device=device)[:, None, None].expand(-1, pomo_size, problem_size)
+    
+    # 查找每条边的估计距离
+    edge_distances = estimated_road_dist[batch_idx, seq, seq_next]  # (B, pomo, problem)
+    
+    # 求和得到总路径距离
+    tour_distances = edge_distances.sum(dim=2)  # (B, pomo)
+    
+    return tour_distances
+
+
+def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basemap, device, 
+                   selection_method='real_distance'):
+    """
+    评估模型性能
+    
+    Args:
+        model: 模型
+        env: 环境
+        optimal_data: 最优解数据
+        source_data: 源数据
+        batch_size: 批次大小
+        use_basemap: 是否使用basemap
+        device: 设备
+        selection_method: POMO解的选择方法
+            - 'real_distance': 使用真实路网距离选择最佳解 (默认，需要知道真实距离)
+            - 'euclidean': 使用欧式距离选择最佳解 (实际应用场景，不需要知道真实距离)
+            - 'estimated': 使用辅助预测头估计的路网距离选择最佳解 (利用模型学习的知识)
+    """
     model.eval()
     results = {}
+    
+    # 检查是否需要 edge_pred
+    if selection_method == 'estimated':
+        if not hasattr(model, 'edge_head') or model.edge_head is None:
+            print("Warning: Model does not have edge_head. Falling back to 'euclidean' selection.")
+            selection_method = 'euclidean'
+    
+    print(f"\n[Selection Method: {selection_method}]")
     
     with torch.no_grad():
         for dataset_name in optimal_data.keys():
@@ -316,8 +540,13 @@ def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basema
                 opt_dist = opt['optimal_distances_norm'][batch_indices]
                 basemap_path = src['basemap_path'] if use_basemap else None
                 
+                # 计算欧式距离矩阵 (用于 estimated 选择方法)
+                euclid_dist_matrix = compute_euclidean_distance_matrix(problems) if selection_method == 'estimated' else None
+                
                 env.load_problems(actual_batch_size, problems=problems, 
-                                  distance_matrix=dist_matrix, basemap_path=basemap_path)
+                                  distance_matrix=dist_matrix, 
+                                  euclid_distance_matrix=euclid_dist_matrix,
+                                  basemap_path=basemap_path)
                 
                 pref = torch.tensor([1.0]).float().to(device)
                 reset_state, _, _ = env.reset()
@@ -331,8 +560,65 @@ def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basema
                     state, reward, done = env.step(selected)
                 inference_time = time.time() - start_time
                 
-                tour_distances = -reward[:, :, 0]
-                best_distances = tour_distances.min(dim=1).values
+                # reward shape: (batch, pomo, 1)
+                # tour_distances (real): (batch, pomo) - 真实路网距离
+                tour_distances_real = -reward[:, :, 0]
+                
+                if selection_method == 'euclidean':
+                    # 使用欧式距离选择最佳解
+                    # 计算每条路径的欧式距离
+                    tour_distances_euclid = compute_euclidean_tour_distance(
+                        problems[:, :, :2],  # 只取前2维坐标
+                        env.selected_node_list
+                    )
+                    # 使用欧式距离选择最佳路径的索引
+                    best_indices = tour_distances_euclid.argmin(dim=1)  # (batch,)
+                    # 用该索引从真实距离中提取对应的距离
+                    batch_idx = torch.arange(actual_batch_size, device=device)
+                    best_distances = tour_distances_real[batch_idx, best_indices]
+                    
+                elif selection_method == 'estimated':
+                    # 使用辅助预测头估计的路网距离选择最佳解
+                    edge_pred = model.get_edge_prediction()  # (B, N, N) or (B, N, k) in sparse mode
+                    
+                    if edge_pred is None:
+                        # Fallback to euclidean if edge_pred not available
+                        tour_distances_euclid = compute_euclidean_tour_distance(
+                            problems[:, :, :2], env.selected_node_list
+                        )
+                        best_indices = tour_distances_euclid.argmin(dim=1)
+                    else:
+                        # 处理稀疏模式：需要重建完整的 edge_pred 矩阵
+                        if getattr(model, 'edge_sparse_mode', False) and model.sparse_topk_idx is not None:
+                            # 稀疏模式：edge_pred 是 (B, N, k)，需要转换为 (B, N, N)
+                            # 对于不在 topk 中的边，使用一个较大的默认值
+                            B, N, k = edge_pred.shape
+                            # 创建完整矩阵，初始化为较大值（表示较大的 detour）
+                            full_edge_pred = torch.zeros(B, N, N, device=device)
+                            # 将稀疏预测值填入对应位置
+                            sparse_idx = model.sparse_topk_idx  # (B, N, k)
+                            batch_idx_sparse = torch.arange(B, device=device)[:, None, None].expand(B, N, k)
+                            node_idx_sparse = torch.arange(N, device=device)[None, :, None].expand(B, N, k)
+                            full_edge_pred[batch_idx_sparse, node_idx_sparse, sparse_idx] = edge_pred
+                            # 对称化
+                            full_edge_pred = 0.5 * (full_edge_pred + full_edge_pred.transpose(1, 2))
+                            edge_pred = full_edge_pred
+                        
+                        # 计算估计的路径距离
+                        tour_distances_estimated = compute_estimated_tour_distance(
+                            env.selected_node_list,
+                            edge_pred,
+                            euclid_dist_matrix
+                        )
+                        best_indices = tour_distances_estimated.argmin(dim=1)  # (batch,)
+                    
+                    # 用该索引从真实距离中提取对应的距离
+                    batch_idx = torch.arange(actual_batch_size, device=device)
+                    best_distances = tour_distances_real[batch_idx, best_indices]
+                    
+                else:
+                    # 使用真实路网距离选择最佳解 (原始方法)
+                    best_distances = tour_distances_real.min(dim=1).values
                 
                 batch_model_dist = best_distances.cpu().numpy()
                 batch_gaps = (batch_model_dist - opt_dist) / opt_dist * 100
@@ -394,8 +680,9 @@ def main():
     
     # 核心参数
     parser.add_argument('--checkpoint', type=str, required=True, help='Model checkpoint path')
-    parser.add_argument('--config', type=str, default=None, choices=list(MODEL_CONFIGS.keys()),
-                        help='Model config (auto-detect if not specified)')
+    parser.add_argument('--config', type=str, default=None, 
+                        choices=['no_basemap', 'basemap', 'with_gate', 'without_gate'],
+                        help='Model config (auto-detect if not specified): no_basemap, basemap, with_gate, without_gate')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device (-1 for CPU)')
     
     # 数据集参数 (使用默认值)
@@ -408,6 +695,14 @@ def main():
     parser.add_argument('--batch_size', type=int, default=DEFAULT_CONFIG['batch_size'],
                         help='Batch size')
     
+    # POMO解选择方法
+    parser.add_argument('--selection', type=str, default='real_distance',
+                        choices=['real_distance', 'euclidean', 'estimated'],
+                        help='Method for selecting best POMO solution: '
+                             'real_distance (use ground truth road distance, default), '
+                             'euclidean (use Euclidean distance), '
+                             'estimated (use edge_head predicted distance, best for real-world deployment)')
+    
     args = parser.parse_args()
     
     # 自动检测配置
@@ -416,6 +711,11 @@ def main():
         checkpoint_lower = args.checkpoint.lower()
         if 'no_basemap' in checkpoint_lower:
             config_name = 'no_basemap'
+        elif 'without_gate' in checkpoint_lower:
+            config_name = 'without_gate'
+        elif 'with_gate' in checkpoint_lower or 'aux_rank' in checkpoint_lower:
+            # aux_rank 是 20260122 with_gate 模型的标志
+            config_name = 'with_gate'
         else:
             config_name = 'basemap'
         print(f"Auto-detected config: {config_name}")
@@ -444,6 +744,7 @@ def main():
     print(f"  patch_size: {config['patch_size']}, pixel_density: {config['pixel_density']}")
     print(f"Regions: {args.regions}")
     print(f"Test folders: {args.test_folders}")
+    print(f"POMO Selection: {args.selection}")
     
     # 构建数据集
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -480,7 +781,8 @@ def main():
     # 评估
     print("\nEvaluating...")
     results = evaluate_model(model, env, optimal_data, source_data, 
-                             args.batch_size, config['use_basemap'], device)
+                             args.batch_size, config['use_basemap'], device,
+                             selection_method=args.selection)
     
     # 打印结果
     print_results(results, config['name'])

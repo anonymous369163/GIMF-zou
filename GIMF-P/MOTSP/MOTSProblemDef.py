@@ -315,3 +315,124 @@ def augment_xy_data_by_64_fold_2obj(xy_data):
     return aug_problems
 
 
+# ============================================================================
+# Multimodal Synchronized Augmentation Functions
+# ============================================================================
+
+def apply_transform_to_coords(xy_data, transform_id):
+    """
+    Apply a geometric transformation to node coordinates.
+    Must be used together with apply_transform_to_basemap for consistency.
+    
+    The 8 transformations are:
+        0: identity (x, y)
+        1: horizontal flip (1-x, y)
+        2: vertical flip (x, 1-y)
+        3: 180° rotation (1-x, 1-y)
+        4: transpose/diagonal flip (y, x)
+        5: transpose + horizontal flip (1-y, x) - equivalent to 90° CCW
+        6: transpose + vertical flip (y, 1-x) - equivalent to 90° CW
+        7: transpose + 180° rotation (1-y, 1-x)
+    
+    Args:
+        xy_data: torch.Tensor (batch, nodes, 2) - node coordinates in [0, 1]
+        transform_id: int 0-7 specifying which transformation to apply
+    
+    Returns:
+        Transformed coordinates: torch.Tensor (batch, nodes, 2)
+    """
+    if transform_id == 0:
+        return xy_data
+    
+    x = xy_data[:, :, 0:1]  # (batch, nodes, 1)
+    y = xy_data[:, :, 1:2]  # (batch, nodes, 1)
+    
+    if transform_id == 1:
+        # Horizontal flip: (1-x, y)
+        return torch.cat([1 - x, y], dim=2)
+    elif transform_id == 2:
+        # Vertical flip: (x, 1-y)
+        return torch.cat([x, 1 - y], dim=2)
+    elif transform_id == 3:
+        # 180° rotation: (1-x, 1-y)
+        return torch.cat([1 - x, 1 - y], dim=2)
+    elif transform_id == 4:
+        # Transpose (diagonal flip): (y, x)
+        return torch.cat([y, x], dim=2)
+    elif transform_id == 5:
+        # Transpose + horizontal flip: (1-y, x) - 90° CCW
+        return torch.cat([1 - y, x], dim=2)
+    elif transform_id == 6:
+        # Transpose + vertical flip: (y, 1-x) - 90° CW
+        return torch.cat([y, 1 - x], dim=2)
+    elif transform_id == 7:
+        # Transpose + 180° rotation: (1-y, 1-x)
+        return torch.cat([1 - y, 1 - x], dim=2)
+    else:
+        raise ValueError(f"Invalid transform_id: {transform_id}. Must be 0-7.")
+
+
+def apply_transform_to_basemap(basemap, transform_id):
+    """
+    Apply the same geometric transformation to basemap as applied to coordinates.
+    Must be used together with apply_transform_to_coords for consistency.
+    
+    Note: The basemap coordinate system maps (x, y) -> (row, col),
+    so we need to apply corresponding transformations.
+    
+    Args:
+        basemap: torch.Tensor (H, W) or (1, H, W) - basemap image
+        transform_id: int 0-7 specifying which transformation to apply
+    
+    Returns:
+        Transformed basemap: torch.Tensor with same shape as input
+    """
+    if transform_id == 0:
+        return basemap
+    
+    # Handle both (H, W) and (1, H, W) shapes
+    squeeze_back = False
+    if basemap.dim() == 2:
+        basemap = basemap.unsqueeze(0)
+        squeeze_back = True
+    
+    if transform_id == 1:
+        # Horizontal flip in coord space -> flip row (dim=-2) in image
+        result = torch.flip(basemap, dims=[-2])
+    elif transform_id == 2:
+        # Vertical flip in coord space -> flip col (dim=-1) in image
+        result = torch.flip(basemap, dims=[-1])
+    elif transform_id == 3:
+        # 180° rotation -> flip both dimensions
+        result = torch.flip(basemap, dims=[-2, -1])
+    elif transform_id == 4:
+        # Transpose (diagonal flip)
+        result = basemap.transpose(-2, -1)
+    elif transform_id == 5:
+        # Transpose + flip row (90° CCW equivalent)
+        result = torch.flip(basemap.transpose(-2, -1), dims=[-2])
+    elif transform_id == 6:
+        # Transpose + flip col (90° CW equivalent)
+        result = torch.flip(basemap.transpose(-2, -1), dims=[-1])
+    elif transform_id == 7:
+        # Transpose + 180° rotation
+        result = torch.flip(basemap.transpose(-2, -1), dims=[-2, -1])
+    else:
+        raise ValueError(f"Invalid transform_id: {transform_id}. Must be 0-7.")
+    
+    if squeeze_back:
+        result = result.squeeze(0)
+    
+    return result
+
+
+def get_random_transform_id():
+    """
+    Get a random transformation ID for data augmentation.
+    
+    Returns:
+        int: Random transform_id in range [0, 7]
+    """
+    return random.randint(0, 7)
+
+

@@ -9,6 +9,7 @@
 # - Point representation: black_on_white + 1x1 (黑点白底，无膨胀)
 # - NO edge-aware auxiliary losses (无辅助损失)
 # - NO edge head / edge bias (无Edge预测头)
+# - NO node basemap / global tokens (无方案A/B)
 #
 # Available regions:
 #   hangzhou (杭州), shanghai (上海), chongqing (重庆), chengdu (成都),
@@ -58,19 +59,63 @@ GPU=${1:-0}                     # GPU device number
 # Default: 6个城市 (排除拉萨和鹤岗，因为路网结构差异较大)
 REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
 
-# Train/Test Split Strategy: Diagonal (对角线划分)
-# 16个locations按4×4网格排列，对角线选为测试集，确保测试集覆盖所有纬度
-#
-#         Col0    Col1    Col2    Col3
-# Row0:  [00]✓    01      02      03
-# Row1:   04     [05]✓    06      07
-# Row2:   08      09     [10]✓    11
-# Row3:   12      13      14     [15]✓
-#
-# 旧划分 (有问题): test=00-03 (全在最北边), train=04-15
-# 新划分 (推荐):   test=00,05,10,15 (对角线), train=01-04,06-09,11-14
-TRAIN_FOLDERS="01,02,03,04,06,07,08,09,11,12,13,14"  # 12 locations (对角线之外)
-TEST_FOLDERS="00,05,10,15"                           # 4 locations (对角线)
+#=============================================================================
+# Train/Test Split Strategy (划分策略)
+#=============================================================================
+# 策略选择:
+#   "fixed"           - 使用固定的 TRAIN_FOLDERS 和 TEST_FOLDERS (对角线等)
+#   "random_per_city" - 每个城市独立随机选择1个位置作为测试集 (推荐)
+SPLIT_STRATEGY="random_per_city"
+
+# 随机种子 (用于 random_per_city 策略，确保可复现)
+# 设为空字符串表示使用系统随机
+SPLIT_SEED=""  # 可设为固定数字如 "42" 来复现
+
+if [ "$SPLIT_STRATEGY" == "random_per_city" ]; then
+    #-------------------------------------------------------------------------
+    # 每城市独立随机划分 (推荐)
+    # 优点: 减少固定位置带来的偏置，每个城市的测试位置不同
+    #-------------------------------------------------------------------------
+    # TRAIN_FOLDERS 和 TEST_FOLDERS 将在 Python 中动态生成
+    # 这里只设置占位值，实际划分由 Python 脚本根据 --split_strategy 参数处理
+    TRAIN_FOLDERS="00-15"  # 占位，Python 会根据策略重新划分
+    TEST_FOLDERS="auto"    # 占位
+    
+    echo "=============================================="
+    echo "Random Per City Split Strategy (每城市独立随机)"
+    echo "  Each city will independently select 1 random location for test"
+    if [ -n "$SPLIT_SEED" ]; then
+        echo "  Split seed: $SPLIT_SEED (reproducible)"
+    else
+        echo "  Split seed: random (different each run)"
+    fi
+    echo "=============================================="
+
+elif [ "$SPLIT_STRATEGY" == "fixed" ]; then
+    #-------------------------------------------------------------------------
+    # 固定划分策略 (对角线)
+    # 16个locations按4×4网格排列，对角线选为测试集
+    #
+    #         Col0    Col1    Col2    Col3
+    # Row0:  [00]✓    01      02      03
+    # Row1:   04     [05]✓    06      07
+    # Row2:   08      09     [10]✓    11
+    # Row3:   12      13      14     [15]✓
+    #-------------------------------------------------------------------------
+    TRAIN_FOLDERS="01,02,03,04,06,07,08,09,11,12,13,14"
+    TEST_FOLDERS="00,05,10,15"
+    
+    echo "=============================================="
+    echo "Fixed Split Strategy (固定对角线划分)"
+    echo "  Train folders: $TRAIN_FOLDERS"
+    echo "  Test folders: $TEST_FOLDERS"
+    echo "=============================================="
+
+else
+    echo "Error: Unknown SPLIT_STRATEGY: $SPLIT_STRATEGY"
+    echo "Available options: random_per_city, fixed"
+    exit 1
+fi
 
 # Training settings
 EPOCHS=200                      # Number of training epochs
@@ -88,7 +133,7 @@ BASEMAP_NORM_CLIP=0             # 无clip
 USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
 
 # Model settings - BASELINE (无Edge模块)
-PATCH_SIZE=16                   # Patch size for image tokenization (larger=coarser)
+PATCH_SIZE=48                   # Patch size for image tokenization (与主脚本一致)
 PIXEL_DENSITY=56                # Pixel density for image tokenization (larger=coarser)
 USE_EDGE_HEAD=0                 # NO edge prediction head
 USE_EDGE_BIAS=0                 # NO edge bias
@@ -100,6 +145,42 @@ EDGE_SUP_ENABLE=0               # NO edge supervised loss
 EDGE_SUP_WEIGHT=0.0             # N/A
 EDGE_RANK_ENABLE=0              # NO edge ranking loss
 EDGE_RANK_WEIGHT=0.0            # N/A
+
+#-----------------------------------------------------------------------------
+# Node Basemap (方案A) - BASELINE: 全部禁用
+#-----------------------------------------------------------------------------
+USE_NODE_BASEMAP=0              # Disable node basemap ROI features
+BASEMAP_ROI_EMBED="cnn"         # ROI embedding (not used when disabled)
+BASEMAP_ROI_K=43                # ROI size in pixels (not used when disabled)
+BASEMAP_ROI_DS=16               # Downsample factor (not used when disabled)
+BASEMAP_SCALES="1,2"            # Multi-scale factors (not used when disabled)
+BASEMAP_SCALES_FUSE="concat_linear"  # Fusion method (not used when disabled)
+BASEMAP_ROI_CNN_POOL_SIZE=4     # CNN pool size (not used when disabled)
+BASEMAP_NODE_HIDDEN_DIM=128     # Hidden dimension (not used when disabled)
+
+#-----------------------------------------------------------------------------
+# Global Tokens (方案B) - BASELINE: 全部禁用
+#-----------------------------------------------------------------------------
+USE_GLOBAL_TOKENS=0             # Disable global context tokens
+GLOBAL_POOL_HW="144,144"        # Pool size (not used when disabled)
+GLOBAL_GRID="3,3"               # Grid size (not used when disabled)
+GLOBAL_PATCH_DS=16              # Downsample factor (not used when disabled)
+GLOBAL_POOL="mean_max"          # Pooling method (not used when disabled)
+GLOBAL_ROI_EMBED="cnn"          # Global embedding (not used when disabled)
+GLOBAL_ROI_CNN_POOL_SIZE=4      # CNN pool size (not used when disabled)
+
+#-----------------------------------------------------------------------------
+# Basemap Gate (门控机制) - BASELINE: 禁用
+#-----------------------------------------------------------------------------
+USE_BASEMAP_GATE=0              # Disable gate mechanism
+
+#-----------------------------------------------------------------------------
+# Common basemap parameters - BASELINE: 默认值
+#-----------------------------------------------------------------------------
+BASEMAP_CHANNEL_START=1         # Channel index where basemap starts
+BASEMAP_DROPOUT_P=0.0           # Dropout probability
+BASEMAP_SMOOTH_KERNEL=3         # Smoothing kernel for local ROI
+GLOBAL_SMOOTH_KERNEL=3          # Smoothing kernel for global tokens
 
 #=============================================================================
 # Debug mode check
@@ -155,6 +236,15 @@ echo "Edge-aware Auxiliary Losses (BASELINE - 全部禁用):"
 echo "  - edge_pretrain: enable=$EDGE_PRETRAIN_ENABLE"
 echo "  - edge_supervised: enable=$EDGE_SUP_ENABLE"
 echo "  - edge_ranking: enable=$EDGE_RANK_ENABLE"
+echo ""
+echo "Node Basemap (方案A) - BASELINE: 禁用:"
+echo "  - use_node_basemap: $USE_NODE_BASEMAP"
+echo ""
+echo "Global Tokens (方案B) - BASELINE: 禁用:"
+echo "  - use_global_tokens: $USE_GLOBAL_TOKENS"
+echo ""
+echo "Basemap Gate - BASELINE: 禁用:"
+echo "  - use_basemap_gate: $USE_BASEMAP_GATE"
 echo "=============================================="
 echo ""
 
@@ -164,11 +254,18 @@ echo ""
 cd "$(dirname "$0")"
 
 echo "Starting BASELINE training..."
+# Build split arguments
+SPLIT_ARGS="--split_strategy $SPLIT_STRATEGY"
+if [ -n "$SPLIT_SEED" ]; then
+    SPLIT_ARGS="$SPLIT_ARGS --split_seed $SPLIT_SEED"
+fi
+
 CMD="python train_motsp_n20_single_obj.py \
     --gpu $GPU \
     --regions $REGIONS \
     --train_folders $TRAIN_FOLDERS \
     --test_folders $TEST_FOLDERS \
+    $SPLIT_ARGS \
     --epochs $EPOCHS \
     --batch_size $BATCH_SIZE \
     --lr $LEARNING_RATE \
@@ -190,6 +287,26 @@ CMD="python train_motsp_n20_single_obj.py \
     --edge_sup_weight $EDGE_SUP_WEIGHT \
     --edge_rank_enable $EDGE_RANK_ENABLE \
     --edge_rank_weight $EDGE_RANK_WEIGHT \
+    --use_node_basemap $USE_NODE_BASEMAP \
+    --basemap_roi_embed $BASEMAP_ROI_EMBED \
+    --basemap_roi_k $BASEMAP_ROI_K \
+    --basemap_roi_ds $BASEMAP_ROI_DS \
+    --basemap_scales $BASEMAP_SCALES \
+    --basemap_scales_fuse $BASEMAP_SCALES_FUSE \
+    --basemap_roi_cnn_pool_size $BASEMAP_ROI_CNN_POOL_SIZE \
+    --basemap_node_hidden_dim $BASEMAP_NODE_HIDDEN_DIM \
+    --use_basemap_gate $USE_BASEMAP_GATE \
+    --use_global_tokens $USE_GLOBAL_TOKENS \
+    --global_pool_hw $GLOBAL_POOL_HW \
+    --global_grid $GLOBAL_GRID \
+    --global_patch_ds $GLOBAL_PATCH_DS \
+    --global_pool $GLOBAL_POOL \
+    --global_roi_embed $GLOBAL_ROI_EMBED \
+    --global_roi_cnn_pool_size $GLOBAL_ROI_CNN_POOL_SIZE \
+    --basemap_channel_start $BASEMAP_CHANNEL_START \
+    --basemap_dropout_p $BASEMAP_DROPOUT_P \
+    --basemap_smooth_kernel $BASEMAP_SMOOTH_KERNEL \
+    --global_smooth_kernel $GLOBAL_SMOOTH_KERNEL \
     $DEBUG_FLAG"
 
 echo "Command: $CMD"

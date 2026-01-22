@@ -58,46 +58,99 @@ class EdgeDetourHead(nn.Module):
         return torch.sqrt((diff ** 2).sum(dim=-1) + eps)
 
     def forward(self, node_embed: torch.Tensor, problems: torch.Tensor, 
-                euclid_distance_matrix: Optional[torch.Tensor] = None) -> torch.Tensor:
+                euclid_distance_matrix: Optional[torch.Tensor] = None,
+                sparse_idx: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        Forward pass.
+        Forward pass with optional sparse mode for large-scale problems.
         
         Args:
             node_embed: (B, N, E) - node embeddings
             problems: (B, N, 2*num_objectives) - node coordinates
             euclid_distance_matrix: (B, N, N) - precomputed Euclidean distance matrix (recommended)
                                     If None, will compute from coordinates (may have scale mismatch!)
+            sparse_idx: (B, N, k) - if provided, only compute predictions for these k neighbors per node
+                        If None, compute full N×N predictions (backward compatible)
         
         Returns:
-            pred: (B, N, N) - predicted log-detour
+            If sparse_idx is None: (B, N, N) - full predicted log-detour matrix
+            If sparse_idx is provided: (B, N, k) - sparse predicted log-detour for k neighbors
         """
         B, N, E = node_embed.shape
 
-        hi = node_embed[:, :, None, :].expand(B, N, N, E)
-        hj = node_embed[:, None, :, :].expand(B, N, N, E)
-        habs = (hi - hj).abs()
+        if sparse_idx is None:
+            # ============ Original dense mode (backward compatible) ============
+            hi = node_embed[:, :, None, :].expand(B, N, N, E)
+            hj = node_embed[:, None, :, :].expand(B, N, N, E)
+            habs = (hi - hj).abs()
 
-        feats = [hi, hj, habs]
-        if self.use_euclid:
-            # Use precomputed Euclidean distance if available (correct normalization)
-            if euclid_distance_matrix is not None:
-                d_e = euclid_distance_matrix.unsqueeze(-1)  # (B, N, N, 1)
-            else:
-                # Fallback: compute from coordinates (may have scale mismatch!)
-                d_e = self.compute_euclid_from_coords(problems).unsqueeze(-1)  # (B, N, N, 1)
-            feats.append(d_e)
+            feats = [hi, hj, habs]
+            if self.use_euclid:
+                # Use precomputed Euclidean distance if available (correct normalization)
+                if euclid_distance_matrix is not None:
+                    d_e = euclid_distance_matrix.unsqueeze(-1)  # (B, N, N, 1)
+                else:
+                    # Fallback: compute from coordinates (may have scale mismatch!)
+                    d_e = self.compute_euclid_from_coords(problems).unsqueeze(-1)  # (B, N, N, 1)
+                feats.append(d_e)
 
-        x = torch.cat(feats, dim=-1)
-        pred = self.mlp(x).squeeze(-1)  # (B, N, N)
+            x = torch.cat(feats, dim=-1)
+            pred = self.mlp(x).squeeze(-1)  # (B, N, N)
 
-        # Encourage symmetry
-        pred = 0.5 * (pred + pred.transpose(1, 2))
+            # Encourage symmetry
+            pred = 0.5 * (pred + pred.transpose(1, 2))
 
-        # Diagonal to 0
-        diag = torch.arange(N, device=pred.device)
-        pred[:, diag, diag] = 0.0
+            # Diagonal to 0
+            diag = torch.arange(N, device=pred.device)
+            pred[:, diag, diag] = 0.0
 
-        return pred
+            return pred
+        
+        else:
+            # ============ Sparse mode: only compute k neighbors per node ============
+            # sparse_idx: (B, N, k) - indices of k neighbors for each node
+            k = sparse_idx.size(-1)
+            
+            # hi: each node's own embedding, repeated k times
+            # Shape: (B, N, k, E)
+            hi = node_embed.unsqueeze(2).expand(B, N, k, E)
+            
+            # hj: gather k neighbors' embeddings for each node
+            # sparse_idx: (B, N, k) -> expand to (B, N, k, E) for gathering
+            idx_expanded = sparse_idx.unsqueeze(-1).expand(B, N, k, E)
+            # Gather from node_embed: (B, N, E) -> need to broadcast properly
+            # Use advanced indexing: for each (b, i, j) in sparse_idx, get node_embed[b, sparse_idx[b,i,j], :]
+            hj = torch.gather(
+                node_embed.unsqueeze(1).expand(B, N, N, E),
+                dim=2,
+                index=idx_expanded
+            )  # (B, N, k, E)
+            
+            habs = (hi - hj).abs()  # (B, N, k, E)
+            
+            feats = [hi, hj, habs]
+            
+            if self.use_euclid:
+                if euclid_distance_matrix is not None:
+                    # Gather k neighbors' Euclidean distances
+                    d_e_sparse = torch.gather(
+                        euclid_distance_matrix, dim=2, index=sparse_idx
+                    ).unsqueeze(-1)  # (B, N, k, 1)
+                else:
+                    # Fallback: compute from coordinates and gather
+                    d_e_full = self.compute_euclid_from_coords(problems)  # (B, N, N)
+                    d_e_sparse = torch.gather(
+                        d_e_full, dim=2, index=sparse_idx
+                    ).unsqueeze(-1)  # (B, N, k, 1)
+                feats.append(d_e_sparse)
+            
+            x = torch.cat(feats, dim=-1)  # (B, N, k, 3E+1)
+            pred = self.mlp(x).squeeze(-1)  # (B, N, k)
+            
+            # Note: In sparse mode, we don't symmetrize or zero diagonal
+            # because we only have k neighbors, not the full matrix
+            # The ranking loss doesn't require symmetry
+            
+            return pred  # (B, N, k)
 
 
 # ================================================================
@@ -127,39 +180,85 @@ class TSPModel(nn.Module):
 
         # Cached tensors for a loaded batch
         self.encoded_nodes: Optional[torch.Tensor] = None   # (B, N+patches, E)
-        self.edge_pred: Optional[torch.Tensor] = None       # (B, N, N)
+        self.edge_pred: Optional[torch.Tensor] = None       # (B, N, N) or (B, N, k) in sparse mode
         self.edge_bias: Optional[torch.Tensor] = None       # (B, N, N)
+        
+        # Sparse mode for large-scale problems
+        self.sparse_topk_idx: Optional[torch.Tensor] = None  # (B, N, k) - cached sparse indices
+        self.edge_sparse_mode: bool = False                  # Whether current batch uses sparse mode
 
     def pre_forward(self, reset_state):
-        """Encode a new batch and (optionally) pre-compute edge bias."""
+        """Encode a new batch and (optionally) pre-compute edge bias.
+        
+        For large-scale problems (N > edge_sparse_threshold), uses sparse mode
+        to only compute edge predictions for top-k Euclidean neighbors.
+        """
         self.encoded_nodes = self.encoder(reset_state.problems, reset_state.xy_img)
         self.decoder.set_kv(self.encoded_nodes, node_size=reset_state.problems.size(1))
 
         self.edge_pred = None
         self.edge_bias = None
+        self.sparse_topk_idx = None
+        self.edge_sparse_mode = False
 
         if self.use_edge_head and self.edge_head is not None:
             node_size = reset_state.problems.size(1)
             node_tokens = self.encoded_nodes[:, :node_size, :]
             # Pass precomputed Euclidean distance matrix if available (for correct detour calculation)
             euclid_dist = getattr(reset_state, 'euclid_distance_matrix', None)
-            self.edge_pred = self.edge_head(node_tokens, reset_state.problems, euclid_dist)
+            
+            # ============ Sparse mode decision ============
+            # Use sparse mode for large-scale problems to reduce O(N²) to O(N*k)
+            sparse_threshold = int(self.model_params.get('edge_sparse_threshold', 50))
+            sparse_k = int(self.model_params.get('edge_sparse_k', 10))
+            use_sparse = node_size > sparse_threshold
+            
+            if use_sparse:
+                # Compute top-k Euclidean neighbors for sparse mode
+                if euclid_dist is not None:
+                    d_e = euclid_dist
+                else:
+                    d_e = EdgeDetourHead.compute_euclid_from_coords(reset_state.problems)
+                
+                # Exclude self by adding large value to diagonal
+                d_e_masked = d_e + torch.eye(node_size, device=d_e.device).unsqueeze(0) * 1e6
+                
+                # Get top-k nearest neighbors (smallest Euclidean distances)
+                # k should not exceed N-1
+                k = min(sparse_k, node_size - 1)
+                self.sparse_topk_idx = torch.topk(d_e_masked, k=k, largest=False, dim=-1).indices  # (B, N, k)
+                self.edge_sparse_mode = True
+                
+                # Compute sparse edge predictions
+                self.edge_pred = self.edge_head(
+                    node_tokens, reset_state.problems, euclid_dist,
+                    sparse_idx=self.sparse_topk_idx
+                )  # (B, N, k)
+            else:
+                # Original dense mode
+                self.edge_pred = self.edge_head(node_tokens, reset_state.problems, euclid_dist)  # (B, N, N)
 
             # Detour is theoretically >= 1, hence log-detour >= 0.
             # Clamping helps stabilize logit bias injection and removes rare numerical artifacts.
             if bool(self.model_params.get('edge_pred_nonnegative', True)):
                 self.edge_pred = torch.clamp(self.edge_pred, min=0.0)
 
+            # Edge bias (only supported in dense mode currently)
             if self.use_edge_bias:
-                alpha = float(self.model_params.get('edge_bias_alpha', 1.0))
-                bias = -alpha * self.edge_pred  # larger detour => lower probability
+                if self.edge_sparse_mode:
+                    # Sparse mode doesn't support edge_bias injection into decoder
+                    # This is acceptable since current config has use_edge_bias=False
+                    pass
+                else:
+                    alpha = float(self.model_params.get('edge_bias_alpha', 1.0))
+                    bias = -alpha * self.edge_pred  # larger detour => lower probability
 
-                clip = self.model_params.get('edge_bias_clip', None)
-                if clip is not None:
-                    clip = float(clip)
-                    bias = torch.clamp(bias, -clip, clip)
+                    clip = self.model_params.get('edge_bias_clip', None)
+                    if clip is not None:
+                        clip = float(clip)
+                        bias = torch.clamp(bias, -clip, clip)
 
-                self.edge_bias = bias
+                    self.edge_bias = bias
 
         self.decoder.set_edge_bias(self.edge_bias)
 
@@ -267,38 +366,78 @@ class TSPModel(nn.Module):
             pred(i,pos) + margin <= pred(i,neg)
 
         pred is log-detour proxy: larger => worse.
+        
+        Supports both dense mode (edge_pred: B,N,N) and sparse mode (edge_pred: B,N,k).
         """
         if self.edge_pred is None:
             return torch.zeros((), device=problems.device)
 
-        # Use precomputed Euclidean distance if available (correct normalization)
-        if euclid_distance_matrix is not None:
-            d_e = euclid_distance_matrix
-        else:
-            # Fallback: compute from coordinates (may have scale mismatch!)
-            d_e = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)  # (B,N,N)
-        B, N, _ = d_e.shape
+        B, N, _ = distance_matrix.shape
         k = int(min(max(1, euclid_topk), max(1, N - 1)))
+        
+        # Check if we're in sparse mode
+        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
+            # ============ Sparse mode ============
+            # edge_pred: (B, N, k_sparse)
+            # sparse_topk_idx: (B, N, k_sparse) - already sorted by Euclidean distance
+            
+            sparse_idx = self.sparse_topk_idx  # (B, N, k_sparse)
+            k_sparse = sparse_idx.size(-1)
+            
+            # Use at most k neighbors from the sparse k_sparse neighbors
+            # sparse_topk_idx is already sorted by Euclidean distance (ascending)
+            k_use = min(k, k_sparse)
+            
+            # Take the first k_use (closest Euclidean neighbors)
+            topk_idx = sparse_idx[:, :, :k_use]  # (B, N, k_use)
+            pred_sparse = self.edge_pred[:, :, :k_use]  # (B, N, k_use)
+            
+            # Gather road distances for these k neighbors
+            d_road_cand = torch.gather(distance_matrix, 2, topk_idx)  # (B, N, k_use)
+            
+            if unreachable_threshold is not None:
+                d_road_cand = d_road_cand.clone()
+                d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
+            
+            # Find pos (road-nearest) and neg (road-farthest) within k neighbors
+            pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)  # (B, N, 1)
+            neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)  # (B, N, 1)
+            
+            # Gather predictions for pos and neg
+            # In sparse mode, we directly index into pred_sparse using pos_in_k/neg_in_k
+            pred_pos = torch.gather(pred_sparse, 2, pos_in_k).squeeze(-1)  # (B, N)
+            pred_neg = torch.gather(pred_sparse, 2, neg_in_k).squeeze(-1)  # (B, N)
+            
+        else:
+            # ============ Dense mode (original logic) ============
+            # edge_pred: (B, N, N)
+            
+            # Use precomputed Euclidean distance if available (correct normalization)
+            if euclid_distance_matrix is not None:
+                d_e = euclid_distance_matrix
+            else:
+                # Fallback: compute from coordinates (may have scale mismatch!)
+                d_e = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)  # (B,N,N)
 
-        # Exclude self
-        d_e = d_e + torch.eye(N, device=d_e.device).unsqueeze(0) * 1e6
+            # Exclude self
+            d_e = d_e + torch.eye(N, device=d_e.device).unsqueeze(0) * 1e6
 
-        topk_idx = torch.topk(d_e, k=k, largest=False, dim=-1).indices  # (B,N,k)
-        d_road_cand = torch.gather(distance_matrix, 2, topk_idx)  # (B,N,k)
+            topk_idx = torch.topk(d_e, k=k, largest=False, dim=-1).indices  # (B,N,k)
+            d_road_cand = torch.gather(distance_matrix, 2, topk_idx)  # (B,N,k)
 
-        if unreachable_threshold is not None:
-            d_road_cand = d_road_cand.clone()
-            d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
+            if unreachable_threshold is not None:
+                d_road_cand = d_road_cand.clone()
+                d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
 
-        pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)  # (B,N,1)
-        neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
+            pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)  # (B,N,1)
+            neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
 
-        pos_j = torch.gather(topk_idx, 2, pos_in_k).squeeze(-1)  # (B,N)
-        neg_j = torch.gather(topk_idx, 2, neg_in_k).squeeze(-1)
+            pos_j = torch.gather(topk_idx, 2, pos_in_k).squeeze(-1)  # (B,N)
+            neg_j = torch.gather(topk_idx, 2, neg_in_k).squeeze(-1)
 
-        pred = self.edge_pred
-        pred_pos = torch.gather(pred, 2, pos_j.unsqueeze(-1)).squeeze(-1)  # (B,N)
-        pred_neg = torch.gather(pred, 2, neg_j.unsqueeze(-1)).squeeze(-1)
+            pred = self.edge_pred
+            pred_pos = torch.gather(pred, 2, pos_j.unsqueeze(-1)).squeeze(-1)  # (B,N)
+            pred_neg = torch.gather(pred, 2, neg_j.unsqueeze(-1)).squeeze(-1)
 
         loss = F.relu(float(margin) + pred_pos - pred_neg)
         return loss.mean()
@@ -419,6 +558,10 @@ class TSP_Encoder(nn.Module):
         self.basemap_channel_start = int(self.model_params.get('basemap_channel_start', 1))
         self.basemap_dropout_p = float(self.model_params.get('basemap_dropout_p', 0.0))
         self.basemap_smooth_kernel = self.model_params.get('basemap_smooth_kernel', 1)
+        # Separate smooth kernel for global tokens (default=1 means no smoothing for global)
+        # Rationale: node ROI benefits from smoothing (suppress alias/noise), 
+        # but global tokens need sharp road skeleton/connectivity
+        self.global_smooth_kernel = self.model_params.get('global_smooth_kernel', 1)
 
         if self.use_node_basemap:
             in_channels = int(self.model_params.get('in_channels', 1))
@@ -477,6 +620,8 @@ class TSP_Encoder(nn.Module):
             elif self.basemap_roi_embed == 'cnn':
                 # A small CNN encoder for ROI patch -> embedding token
                 hcnn = int(self.model_params.get('basemap_roi_cnn_hidden', max(32, embedding_dim // 4)))
+                self.roi_cnn_pool_size = int(self.model_params.get('basemap_roi_cnn_pool_size', 4))
+                pool_sz = self.roi_cnn_pool_size
                 self.roi_cnn = nn.Sequential(
                     nn.Conv2d(c_bm, hcnn, kernel_size=3, padding=1),
                     nn.ReLU(inplace=True),
@@ -484,11 +629,11 @@ class TSP_Encoder(nn.Module):
                     nn.ReLU(inplace=True),
                     nn.Conv2d(hcnn, hcnn, kernel_size=3, stride=2, padding=1),
                     nn.ReLU(inplace=True),
-                    nn.AdaptiveAvgPool2d((1, 1)),
+                    nn.AdaptiveAvgPool2d((pool_sz, pool_sz)),  # (4,4) retains more spatial info than (1,1)
                 )
                 self.roi_cnn_fc = nn.Sequential(
                     nn.Flatten(),
-                    nn.Linear(hcnn, embedding_dim),
+                    nn.Linear(hcnn * pool_sz * pool_sz, embedding_dim),  # hcnn*16 -> embedding_dim
                     nn.LayerNorm(embedding_dim),
                 )
 
@@ -507,18 +652,37 @@ class TSP_Encoder(nn.Module):
                 raise ValueError(f"Unknown basemap_roi_embed: {self.basemap_roi_embed}")
 
             # Learned gate to control how much basemap feature is injected into each node
-            self.basemap_gate = nn.Sequential(
-                nn.Linear(embedding_dim * 2, embedding_dim),
-                nn.ReLU(inplace=True),
-                nn.Linear(embedding_dim, 1),
-            )
+            self.use_basemap_gate = bool(self.model_params.get('use_basemap_gate', True))
+            if self.use_basemap_gate:
+                self.basemap_gate = nn.Sequential(
+                    nn.Linear(embedding_dim * 2, embedding_dim),
+                    nn.ReLU(inplace=True),
+                    nn.Linear(embedding_dim, 1),
+                )
+                self.basemap_fusion_proj = None
+            else:
+                # No gating: use concatenation + projection instead of direct addition
+                # This preserves information from both coord_emb and bm_node
+                self.basemap_gate = None
+                self.basemap_fusion_proj = nn.Sequential(
+                    nn.Linear(embedding_dim * 2, embedding_dim),
+                    nn.LayerNorm(embedding_dim),
+                    nn.ReLU(inplace=True),
+                    nn.Linear(embedding_dim, embedding_dim),
+                    nn.LayerNorm(embedding_dim),
+                )
 
             # --- Optional: shared global tokens (coarse map context) ---
             self.use_global_tokens = bool(self.model_params.get('use_global_tokens', False))
             self.global_pool_hw = self.model_params.get('global_pool_hw', (96, 96))
             self.global_grid = self.model_params.get('global_grid', (2, 2))
             self.global_pool = str(self.model_params.get('global_pool', self.basemap_roi_pool))
-            if self.basemap_roi_embed == 'flat':
+            
+            # Separate ROI embed mode for global tokens (default: same as local, or 'cnn')
+            # This allows local to use 'flat' while global uses 'cnn'
+            self.global_roi_embed = str(self.model_params.get('global_roi_embed', self.basemap_roi_embed)).lower()
+            
+            if self.global_roi_embed == 'flat':
                 self.global_patch_ds = int(self.model_params.get('global_patch_ds', getattr(self, 'basemap_roi_ds', 16)))
             else:
                 self.global_patch_ds = int(self.model_params.get('global_patch_ds', 0))  # unused for stats/cnn
@@ -530,13 +694,42 @@ class TSP_Encoder(nn.Module):
                     nn.Linear(embedding_dim, embedding_dim),
                 )
 
-                if self.basemap_roi_embed == 'stats':
+                if self.global_roi_embed == 'stats':
                     mult_g = 2 if self.global_pool == 'mean_max' else 1
                     in_dim_g = c_bm * mult_g
                     self.basemap_global_proj = nn.Sequential(
                         nn.Linear(in_dim_g, hidden),
                         nn.ReLU(inplace=True),
                         nn.Linear(hidden, embedding_dim),
+                    )
+                elif self.global_roi_embed == 'cnn':
+                    # Separate CNN for global tokens (may have different patch sizes than local ROI)
+                    hcnn_g = int(self.model_params.get('global_roi_cnn_hidden', max(32, embedding_dim // 4)))
+                    self.global_cnn_pool_size = int(self.model_params.get('global_roi_cnn_pool_size', 4))
+                    pool_sz_g = self.global_cnn_pool_size
+                    self.global_roi_cnn = nn.Sequential(
+                        nn.Conv2d(c_bm, hcnn_g, kernel_size=3, padding=1),
+                        nn.ReLU(inplace=True),
+                        nn.Conv2d(hcnn_g, hcnn_g, kernel_size=3, stride=2, padding=1),
+                        nn.ReLU(inplace=True),
+                        nn.Conv2d(hcnn_g, hcnn_g, kernel_size=3, stride=2, padding=1),
+                        nn.ReLU(inplace=True),
+                        nn.AdaptiveAvgPool2d((pool_sz_g, pool_sz_g)),
+                    )
+                    self.global_roi_cnn_fc = nn.Sequential(
+                        nn.Flatten(),
+                        nn.Linear(hcnn_g * pool_sz_g * pool_sz_g, embedding_dim),
+                        nn.LayerNorm(embedding_dim),
+                    )
+                elif self.global_roi_embed == 'flat':
+                    # Global uses flat mode: reuse or create separate flat projection
+                    # We'll create a separate one for global to allow different patch sizes
+                    in_dim_flat_g = c_bm * self.global_patch_ds * self.global_patch_ds
+                    self.global_roi_flat = nn.Sequential(
+                        nn.Linear(in_dim_flat_g, hidden),
+                        nn.ReLU(inplace=True),
+                        nn.Linear(hidden, embedding_dim),
+                        nn.LayerNorm(embedding_dim),
                     )
                 else:
                     self.basemap_global_proj = None
@@ -625,10 +818,15 @@ class TSP_Encoder(nn.Module):
             return proj(cat)
         return torch.stack(tokens, dim=0).mean(dim=0)
 
-    def _build_global_tokens(self, basemap: torch.Tensor) -> torch.Tensor:
+    def _build_global_tokens(self, basemap: torch.Tensor, basemap_for_global: torch.Tensor = None) -> torch.Tensor:
         """Build shared coarse-grid global tokens from basemap.
 
         This provides global structural context and reduces the "node-island" effect.
+
+        Args:
+            basemap: original basemap (used as fallback if basemap_for_global is None)
+            basemap_for_global: if provided, use this (typically unsmoothed or less smoothed) 
+                                basemap for global tokens to preserve road skeleton/connectivity
 
         Returns:
             global_tokens: (B, G, E), where G = gh*gw (or empty if disabled)
@@ -636,6 +834,10 @@ class TSP_Encoder(nn.Module):
         if not getattr(self, 'use_global_tokens', False):
             return torch.empty((basemap.size(0), 0, self.model_params['embedding_dim']),
                                device=basemap.device, dtype=basemap.dtype)
+        
+        # Use separate basemap for global tokens if provided (e.g., unsmoothed to preserve structure)
+        if basemap_for_global is not None:
+            basemap = basemap_for_global
 
         ph, pw = self.global_pool_hw
         pooled = F.adaptive_avg_pool2d(basemap, output_size=(int(ph), int(pw)))  # (B,C,ph,pw)
@@ -652,7 +854,10 @@ class TSP_Encoder(nn.Module):
         patches = pooled.unfold(2, patch_h, patch_h).unfold(3, patch_w, patch_w)  # (B,C,gh,gw,ph,pw)
         patches = patches.permute(0, 2, 3, 1, 4, 5).contiguous().view(B, gh * gw, C, patch_h, patch_w)
 
-        if self.basemap_roi_embed == 'stats':
+        # Use global_roi_embed (can differ from local basemap_roi_embed)
+        global_embed_mode = str(getattr(self, 'global_roi_embed', self.basemap_roi_embed)).lower()
+        
+        if global_embed_mode == 'stats':
             pool_ = str(getattr(self, 'global_pool', 'mean_max'))
             if pool_ == 'mean':
                 feat = patches.mean(dim=(3, 4))  # (B,G,C)
@@ -664,13 +869,26 @@ class TSP_Encoder(nn.Module):
                 raise ValueError(f"Unknown global_pool: {pool_}")
             tok = self.basemap_global_proj(feat)  # (B,G,E)
 
+        elif global_embed_mode == 'cnn':
+            # Use global-specific CNN (separate from local ROI CNN)
+            B_g, G, C_g, H_g, W_g = patches.shape
+            x = patches.view(B_g * G, C_g, H_g, W_g)
+            tok = self.global_roi_cnn_fc(self.global_roi_cnn(x))  # (B*G, E)
+            tok = tok.view(B_g, G, -1)  # (B, G, E)
+
+        elif global_embed_mode == 'flat':
+            # Use global-specific flat projection
+            B_g, G, C_g, H_g, W_g = patches.shape
+            ds = int(getattr(self, 'global_patch_ds', 16))
+            x = patches.view(B_g * G, C_g, H_g, W_g)
+            if (H_g != ds) or (W_g != ds):
+                x = F.adaptive_avg_pool2d(x, output_size=(ds, ds))
+            x = x.flatten(1)  # (B*G, C*ds*ds)
+            tok = self.global_roi_flat(x)  # (B*G, E)
+            tok = tok.view(B_g, G, -1)  # (B, G, E)
+
         else:
-            # Use the same rich ROI embedder to embed each global patch
-            if self.basemap_roi_embed == 'flat':
-                ds = int(getattr(self, 'global_patch_ds', getattr(self, 'basemap_roi_ds', 16)))
-            else:
-                ds = None
-            tok = self._embed_patches_to_token(patches, ds=ds)  # (B,G,E)
+            raise ValueError(f"Unknown global_roi_embed: {global_embed_mode}")
 
         # Add global grid positional embedding
         device = basemap.device
@@ -716,10 +934,24 @@ class TSP_Encoder(nn.Module):
             if basemap.size(1) > self.basemap_channel_start:
                 basemap = basemap[:, self.basemap_channel_start:, :, :]
 
+            # Keep raw basemap for global tokens (preserve road skeleton/connectivity)
+            basemap_raw = basemap
+
             # Optional smoothing to reduce aliasing/noise from segmentation outputs
+            # This smoothed version is used for node ROI features
             if self.basemap_smooth_kernel is not None and int(self.basemap_smooth_kernel) > 1:
                 k = int(self.basemap_smooth_kernel)
                 basemap = F.avg_pool2d(basemap, kernel_size=k, stride=1, padding=k // 2, count_include_pad=False)
+
+            # Prepare basemap for global tokens (separate smoothing, default=1 means no smooth)
+            # Rationale: node ROI benefits from smoothing (suppress alias/noise),
+            # but global tokens need sharp road skeleton/connectivity - smoothing may blur important structure
+            global_smooth_k = int(getattr(self, 'global_smooth_kernel', 1))
+            if global_smooth_k > 1:
+                basemap_for_global = F.avg_pool2d(basemap_raw, kernel_size=global_smooth_k, stride=1, 
+                                                   padding=global_smooth_k // 2, count_include_pad=False)
+            else:
+                basemap_for_global = basemap_raw
 
             # (B, N, C_bm)
             # bm_feat = self._sample_basemap_at_nodes(basemap, coords01)
@@ -747,15 +979,26 @@ class TSP_Encoder(nn.Module):
             if self.training and self.basemap_dropout_p > 0.0:
                 bm_node = F.dropout(bm_node, p=self.basemap_dropout_p, training=True)
 
-            gate = torch.sigmoid(self.basemap_gate(torch.cat([embedded_input, bm_node], dim=-1)))  # (B,N,1)
-            embedded_input = embedded_input + gate * bm_node
+            # Inject basemap features into node embeddings
+            if self.use_basemap_gate and self.basemap_gate is not None:
+                # Learned gate: adaptive injection amount per node
+                gate = torch.sigmoid(self.basemap_gate(torch.cat([embedded_input, bm_node], dim=-1)))  # (B,N,1)
+                embedded_input = embedded_input + gate * bm_node
+            else:
+                # Concatenation + projection: preserves full information from both sources
+                # coord_emb: (B, N, E) - positional/coordinate information
+                # bm_node: (B, N, E) - basemap/visual semantic features
+                # Output: (B, N, E) - fused representation
+                fused = torch.cat([embedded_input, bm_node], dim=-1)  # (B, N, 2E)
+                embedded_input = self.basemap_fusion_proj(fused)       # (B, N, E)
 
             if self.training and self.basemap_dropout_p > 0.0:
                 out_img = F.dropout(out_img, p=self.basemap_dropout_p, training=True)
 
             # Optional shared global tokens (append to img-branch stream)
+            # Use basemap_for_global (unsmoothed or less smoothed) to preserve road structure
             if getattr(self, 'use_global_tokens', False):
-                global_tok = self._build_global_tokens(basemap)  # (B,G,E)
+                global_tok = self._build_global_tokens(basemap, basemap_for_global=basemap_for_global)  # (B,G,E)
                 if global_tok.numel() > 0:
                     if self.training and self.basemap_dropout_p > 0.0:
                         global_tok = F.dropout(global_tok, p=self.basemap_dropout_p, training=True)
