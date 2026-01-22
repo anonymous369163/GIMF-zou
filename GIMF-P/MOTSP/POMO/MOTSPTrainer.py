@@ -425,6 +425,11 @@ class TSPTrainer:
             else:
                 self.tb_writer.add_scalar('Train/In_Pretrain', 0.0, epoch)
             
+            # Gate statistics (epoch-level) - monitors basemap injection behavior
+            if epoch_metrics.get('gate_mean_avg') is not None:
+                self.tb_writer.add_scalar('Train/Gate_Mean', epoch_metrics['gate_mean_avg'], epoch)
+                self.tb_writer.add_scalar('Train/Gate_Std', epoch_metrics['gate_std_avg'], epoch)
+            
             ############################
             # Logs & Checkpoint
             ############################
@@ -499,6 +504,10 @@ class TSPTrainer:
         edge_sup_loss_AM = AverageMeter()
         edge_rank_loss_AM = AverageMeter()
         in_pretrain_count = 0
+        
+        # Gate statistics for monitoring basemap injection
+        gate_mean_AM = AverageMeter()
+        gate_std_AM = AverageMeter()
 
         train_num_episode = self.trainer_params['train_episodes']
         episode = 0
@@ -530,6 +539,11 @@ class TSPTrainer:
                 edge_rank_loss_AM.update(batch_metrics['edge_rank_loss'], batch_size)
             if batch_metrics.get('in_pretrain', 0) > 0:
                 in_pretrain_count += 1
+            
+            # Update gate statistics
+            if 'gate_mean' in batch_metrics:
+                gate_mean_AM.update(batch_metrics['gate_mean'], batch_size)
+                gate_std_AM.update(batch_metrics['gate_std'], batch_size)
 
             episode += batch_size
             batch_cnt += 1
@@ -546,6 +560,12 @@ class TSPTrainer:
                     self.tb_writer.add_scalar('Batch/Edge_Supervised_Loss', batch_metrics['edge_sup_loss'], self.global_step)
                 if 'edge_rank_loss' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Edge_Ranking_Loss', batch_metrics['edge_rank_loss'], self.global_step)
+                # Gate statistics for monitoring basemap injection
+                if 'gate_mean' in batch_metrics:
+                    self.tb_writer.add_scalar('Batch/Gate_Mean', batch_metrics['gate_mean'], self.global_step)
+                    self.tb_writer.add_scalar('Batch/Gate_Std', batch_metrics['gate_std'], self.global_step)
+                    self.tb_writer.add_scalar('Batch/Gate_Min', batch_metrics['gate_min'], self.global_step)
+                    self.tb_writer.add_scalar('Batch/Gate_Max', batch_metrics['gate_max'], self.global_step)
 
             # Log First 10 Batch, only at the first epoch
             if epoch == self.start_epoch:
@@ -570,6 +590,9 @@ class TSPTrainer:
             'edge_sup_loss_avg': edge_sup_loss_AM.avg if edge_sup_loss_AM.count > 0 else 0.0,
             'edge_rank_loss_avg': edge_rank_loss_AM.avg if edge_rank_loss_AM.count > 0 else 0.0,
             'in_pretrain': in_pretrain_count > 0,
+            # Gate statistics for monitoring basemap injection
+            'gate_mean_avg': gate_mean_AM.avg if gate_mean_AM.count > 0 else None,
+            'gate_std_avg': gate_std_AM.avg if gate_std_AM.count > 0 else None,
         }
 
         return score_AM_obj1.avg, score_AM_obj2.avg, loss_AM.avg, epoch_metrics
@@ -781,6 +804,14 @@ class TSPTrainer:
             'edge_rank_loss': float(loss_edge_rank.item()),
             'in_pretrain': 0.0,
         }
+        
+        # Record gate statistics if available (for monitoring basemap gate behavior)
+        if hasattr(self.model.encoder, 'gate_stats'):
+            gate_stats = self.model.encoder.gate_stats
+            batch_metrics['gate_mean'] = gate_stats.get('mean', 0.0)
+            batch_metrics['gate_std'] = gate_stats.get('std', 0.0)
+            batch_metrics['gate_min'] = gate_stats.get('min', 0.0)
+            batch_metrics['gate_max'] = gate_stats.get('max', 0.0)
         
         return score_mean_obj1.item(), score_mean_obj2.item(), loss_mean.item(), batch_metrics
 

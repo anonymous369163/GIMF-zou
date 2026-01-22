@@ -450,27 +450,23 @@ def compute_euclidean_distance_matrix(problems):
 
 def compute_estimated_tour_distance(selected_node_list, edge_pred, euclid_dist_matrix):
     """
-    使用辅助预测头估计路径的真实路网距离
+    使用辅助预测头的分数来评估路径质量
     
-    原理: edge_pred 预测的是 log-detour = log(d_road / d_euclid)
-    因此: d_road_estimated = d_euclid * exp(edge_pred)
+    原理: edge_pred 通过 ranking loss 训练，较小的值表示边的真实距离相对较近
+    因此: 直接累加 edge_pred 分数，选择总分最小的路径
     
     Args:
         selected_node_list: (batch, pomo, problem) - 选择的节点序列
-        edge_pred: (batch, problem, problem) - 预测的 log-detour 矩阵
-        euclid_dist_matrix: (batch, problem, problem) - 欧式距离矩阵
+        edge_pred: (batch, problem, problem) - 预测的边分数矩阵 (较小=较近)
+        euclid_dist_matrix: (batch, problem, problem) - 欧式距离矩阵 (未使用，保留接口兼容)
     
     Returns:
-        tour_distances: (batch, pomo) - 每条路径的估计真实距离
+        tour_scores: (batch, pomo) - 每条路径的总分数 (选择最小的)
     """
     batch_size = selected_node_list.size(0)
     pomo_size = selected_node_list.size(1)
     problem_size = selected_node_list.size(2)
     device = selected_node_list.device
-    
-    # 计算估计的路网距离矩阵: d_road_est = d_euclid * exp(log_detour)
-    # edge_pred 已经是 log-detour，clamp 后 >= 0，所以 exp >= 1
-    estimated_road_dist = euclid_dist_matrix * torch.exp(edge_pred)  # (B, N, N)
     
     # 获取路径序列和下一个节点序列
     seq = selected_node_list  # (B, pomo, problem)
@@ -479,13 +475,14 @@ def compute_estimated_tour_distance(selected_node_list, edge_pred, euclid_dist_m
     # 创建 batch 索引
     batch_idx = torch.arange(batch_size, device=device)[:, None, None].expand(-1, pomo_size, problem_size)
     
-    # 查找每条边的估计距离
-    edge_distances = estimated_road_dist[batch_idx, seq, seq_next]  # (B, pomo, problem)
+    # 直接获取每条边的 edge_pred 分数
+    # ranking loss 训练目标: 真实距离小的边 -> 小的 edge_pred
+    edge_scores = edge_pred[batch_idx, seq, seq_next]  # (B, pomo, problem)
     
-    # 求和得到总路径距离
-    tour_distances = edge_distances.sum(dim=2)  # (B, pomo)
+    # 求和得到总分数 (选择最小的路径)
+    tour_scores = edge_scores.sum(dim=2)  # (B, pomo)
     
-    return tour_distances
+    return tour_scores
 
 
 def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basemap, device, 
@@ -696,12 +693,12 @@ def main():
                         help='Batch size')
     
     # POMO解选择方法
-    parser.add_argument('--selection', type=str, default='real_distance',
+    parser.add_argument('--selection', type=str, default='euclidean',
                         choices=['real_distance', 'euclidean', 'estimated'],
                         help='Method for selecting best POMO solution: '
-                             'real_distance (use ground truth road distance, default), '
-                             'euclidean (use Euclidean distance), '
-                             'estimated (use edge_head predicted distance, best for real-world deployment)')
+                             'euclidean (use Euclidean distance, default, for real-world deployment), '
+                             'real_distance (use ground truth road distance, oracle upper bound), '
+                             'estimated (use edge_head predicted score, experimental)')
     
     args = parser.parse_args()
     

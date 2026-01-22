@@ -225,15 +225,20 @@ class TSPEnv:
 
         # Multimodal synchronized augmentation
         # Apply the same random geometric transformation to both coordinates and basemap
-        if multimodal_augment and self.use_basemap and self.basemap_resized is not None:
+        # IMPORTANT: Use a local variable for the transformed basemap to avoid accumulating
+        # transformations across batches. self.basemap_resized should always remain the
+        # canonical (untransformed) basemap.
+        basemap_for_batch = self.basemap_resized  # Reference to canonical basemap
+        
+        if multimodal_augment and self.use_basemap and basemap_for_batch is not None:
             transform_id = get_random_transform_id()
             
             # Transform node coordinates
             self.problems = apply_transform_to_coords(self.problems, transform_id)
             
-            # Transform basemap (create a copy to avoid modifying cached version)
-            self.basemap_resized = apply_transform_to_basemap(
-                self.basemap_resized.clone(), transform_id
+            # Transform basemap for this batch only (do NOT overwrite self.basemap_resized)
+            basemap_for_batch = apply_transform_to_basemap(
+                basemap_for_batch.clone(), transform_id
             )
 
         # Image construction
@@ -269,9 +274,9 @@ class TSPEnv:
             self.xy_img[BATCH_IDX, 0, xy_img_idx[:, 0], xy_img_idx[:, 1]] = point_value
             
             # Channel 1+: Basemap (roadnet)
-            if self.use_basemap and self.basemap_resized is not None:
+            if self.use_basemap and basemap_for_batch is not None:
                 for i in range(1, self.channels):
-                    self.xy_img[:, i, :, :] = self.basemap_resized.unsqueeze(0).expand(self.batch_size, -1, -1)
+                    self.xy_img[:, i, :, :] = basemap_for_batch.unsqueeze(0).expand(self.batch_size, -1, -1)
             else:
                 raise ValueError(f"Single objective with in_channels={self.channels} requires basemap. "
                                  f"Set use_basemap=True or reduce in_channels to 1.")

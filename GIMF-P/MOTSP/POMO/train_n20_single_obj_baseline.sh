@@ -131,6 +131,7 @@ POINT_DILATION="1x1"            # 无膨胀，单像素
 BASEMAP_NORMALIZE="none"        # 无归一化
 BASEMAP_NORM_CLIP=0             # 无clip
 USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
+MULTIMODAL_AUGMENT=1            # Multimodal augmentation: synchronized random transforms on coords+basemap (0=off, 1=on) - BASELINE: 禁用
 
 # Model settings - BASELINE (无Edge模块)
 PATCH_SIZE=48                   # Patch size for image tokenization (与主脚本一致)
@@ -215,6 +216,7 @@ echo "  - point_style: $POINT_STYLE (黑点白底)"
 echo "  - point_dilation: $POINT_DILATION (无膨胀)"
 echo "  - basemap_normalize: $BASEMAP_NORMALIZE"
 echo "  - use_distance_matrix: $USE_DISTANCE_MATRIX"
+echo "  - multimodal_augment: $MULTIMODAL_AUGMENT (数据增强)"
 echo ""
 echo "Model Configuration (BASELINE):"
 echo "  - embedding_dim: 128"
@@ -277,6 +279,7 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_normalize $BASEMAP_NORMALIZE \
     --basemap_norm_clip $BASEMAP_NORM_CLIP \
     --use_distance_matrix $USE_DISTANCE_MATRIX \
+    --multimodal_augment $MULTIMODAL_AUGMENT \
     --patch_size $PATCH_SIZE \
     --pixel_density $PIXEL_DENSITY \
     --use_edge_head $USE_EDGE_HEAD \

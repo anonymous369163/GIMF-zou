@@ -130,7 +130,7 @@ POINT_DILATION="3x3"            # Point dilation: "3x3" or "1x1"
 BASEMAP_NORMALIZE="zscore"      # Basemap normalization: "none" or "zscore"
 BASEMAP_NORM_CLIP=3.0           # Clip value after zscore (0 to disable)
 USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
-MULTIMODAL_AUGMENT=0            # Multimodal augmentation: synchronized random transforms on coords+basemap (0=off, 1=on)
+MULTIMODAL_AUGMENT=1            # Multimodal augmentation: synchronized random transforms on coords+basemap (0=off, 1=on)
 
 # Model settings
 PATCH_SIZE=48                   # Patch size for image tokenization (larger=coarser)

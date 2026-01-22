@@ -660,6 +660,8 @@ class TSP_Encoder(nn.Module):
                     nn.Linear(embedding_dim, 1),
                 )
                 self.basemap_fusion_proj = None
+                # Statistics for monitoring gate behavior (debug)
+                self.gate_stats = {'mean': 0.0, 'std': 0.0, 'min': 0.0, 'max': 0.0}
             else:
                 # No gating: use concatenation + projection instead of direct addition
                 # This preserves information from both coord_emb and bm_node
@@ -984,6 +986,15 @@ class TSP_Encoder(nn.Module):
                 # Learned gate: adaptive injection amount per node
                 gate = torch.sigmoid(self.basemap_gate(torch.cat([embedded_input, bm_node], dim=-1)))  # (B,N,1)
                 embedded_input = embedded_input + gate * bm_node
+                
+                # Record gate statistics for monitoring (detach to avoid affecting gradients)
+                with torch.no_grad():
+                    self.gate_stats = {
+                        'mean': gate.mean().item(),
+                        'std': gate.std().item(),
+                        'min': gate.min().item(),
+                        'max': gate.max().item(),
+                    }
             else:
                 # Concatenation + projection: preserves full information from both sources
                 # coord_emb: (B, N, E) - positional/coordinate information
