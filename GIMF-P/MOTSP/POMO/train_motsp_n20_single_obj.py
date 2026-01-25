@@ -42,20 +42,20 @@ parser.add_argument('--basemap_normalize', type=str, default='zscore',
                     choices=['none', 'zscore'], help='Basemap normalization method')
 parser.add_argument('--basemap_norm_clip', type=float, default=3.0, help='Clip value after zscore (default: 3.0)')
 parser.add_argument('--use_distance_matrix', type=int, default=1, help='Use roadnet distance matrix (default: 1)')
-parser.add_argument('--multimodal_augment', type=int, default=0, 
-                    help='Enable multimodal augmentation: synchronized random transforms on coords and basemap (default: 0)')
+parser.add_argument('--multimodal_augment', type=int, default=1, 
+                    help='Enable multimodal augmentation: synchronized random transforms on coords and basemap (default: 1)')
 
 # Model settings
 parser.add_argument('--encoder_layer_num', type=int, default=6, help='Number of encoder layers (default: 6)')
 parser.add_argument('--fusion_layer_num', type=int, default=3, help='Number of fusion layers (default: 3). Set to 0 if not using global tokens')
-parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 48). Ignored if adaptive_patch_size=1')
+parser.add_argument('--patch_size', type=int, default=42, help='Patch size for image tokenization (default: 42). Ignored if adaptive_patch_size=1')
 parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=finer image)')
 parser.add_argument('--adaptive_patch_size', type=int, default=1, help='Enable adaptive patch size to maintain fixed number of patches (default: 1)')
 parser.add_argument('--target_patches_per_dim', type=int, default=6, help='Target patches per dimension when adaptive (default: 6, means 6x6=36 patches)')
 parser.add_argument('--use_edge_head', type=int, default=1, help='Enable edge prediction head (default: 1)')
 parser.add_argument('--use_edge_bias', type=int, default=0, help='Enable edge bias in decoder (default: 0, 不影响路径选择)')
-parser.add_argument('--edge_head_use_roi', type=int, default=1,
-                    help='Use node ROI embeddings in edge head (0=off, 1=on, default: 1)')
+parser.add_argument('--edge_head_use_roi', type=int, default=0,
+                    help='Use node ROI embeddings in edge head (0=off, 1=on, default: 0)')
 parser.add_argument('--edge_head_roi_dim', type=int, default=None,
                     help='ROI embedding dim for edge head (default: None=embedding_dim)')
 
@@ -66,8 +66,8 @@ parser.add_argument('--edge_sparse_k', type=int, default=10,
                     help='Number of neighbors to compute in sparse mode (default: 10, should >= euclid_topk)')
 
 # Auxiliary loss settings
-parser.add_argument('--edge_pretrain_enable', type=int, default=0, help='Enable pretrain stage (default: 0)')
-parser.add_argument('--edge_pretrain_epochs', type=int, default=5, help='Pretrain epochs (default: 5)')
+parser.add_argument('--edge_pretrain_enable', type=int, default=1, help='Enable pretrain stage (default: 1)')
+parser.add_argument('--edge_pretrain_epochs', type=int, default=20, help='Pretrain epochs (default: 20)')
 parser.add_argument('--edge_sup_enable', type=int, default=0, help='Enable edge supervised loss (default: 0, 消融实验显示禁用更好)')
 parser.add_argument('--edge_sup_weight', type=float, default=1.0, help='Edge supervised loss weight (default: 1.0)')
 parser.add_argument('--edge_rank_enable', type=int, default=1, help='Enable edge ranking loss (default: 1)')
@@ -77,7 +77,7 @@ parser.add_argument('--edge_rank_weight', type=float, default=1.0, help='Edge ra
 parser.add_argument('--use_node_basemap', type=int, default=1, help='Enable node basemap ROI features (方案A, default: 1)')
 parser.add_argument('--basemap_roi_embed', type=str, default='cnn', choices=['flat', 'cnn'],   # default: cnn
                     help='ROI embedding method: flat (flatten+MLP) or cnn (conv layers, default: flat)')
-parser.add_argument('--basemap_roi_k', type=int, default=43, help='ROI size in pixels (default: 43)')
+parser.add_argument('--basemap_roi_k', type=int, default=63, help='ROI size in pixels (default: 63)')
 parser.add_argument('--basemap_roi_ds', type=int, default=16, help='Downsample factor for flat mode (default: 16)')
 parser.add_argument('--basemap_scales', type=str, default='1,2', 
                     help='Multi-scale factors, comma-separated (e.g., "1,2,4" for 3 scales, default: "1,2")')
@@ -97,10 +97,10 @@ parser.add_argument('--use_initial_fusion', type=int, default=0,
 
 # Global Tokens (方案B) - 添加全局上下文token
 parser.add_argument('--use_global_tokens', type=int, default=1, help='Enable global context tokens (方案B, default: 1)')
-parser.add_argument('--global_pool_hw', type=str, default='144,144',
-                    help='Pool basemap to this size before grid split, format: "H,W" (default: "144,144")')
-parser.add_argument('--global_grid', type=str, default='3,3',
-                    help='Grid size for global tokens, format: "H,W" (e.g., "3,3" = 9 tokens, default: "3,3")')
+parser.add_argument('--global_pool_hw', type=str, default='252,252',
+                    help='Pool basemap to this size before grid split, format: "H,W" (default: "252,252")')
+parser.add_argument('--global_grid', type=str, default='4,4',
+                    help='Grid size for global tokens, format: "H,W" (e.g., "4,4" = 16 tokens, default: "4,4")')
 parser.add_argument('--global_patch_ds', type=int, default=16, help='Downsample factor for global patches (default: 16)')
 parser.add_argument('--global_pool', type=str, default='mean_max', choices=['mean', 'max', 'mean_max'],
                     help='Pooling method for global patches (default: mean_max)')
@@ -110,26 +110,26 @@ parser.add_argument('--global_roi_cnn_pool_size', type=int, default=4,
                     help='AdaptiveAvgPool size for global CNN encoder (default: 4)')
 parser.add_argument('--share_local_global_cnn', type=int, default=1,
                     help='Share CNN conv layers between local ROI and global tokens (0=separate, 1=share, default: 0)')
-parser.add_argument('--global_use_point_channel', type=int, default=0,
-                    help='Include point channel in global tokens to see node distribution (0=off, 1=on, default: 0)')
+parser.add_argument('--global_use_point_channel', type=int, default=1,
+                    help='Include point channel in global tokens to see node distribution (0=off, 1=on, default: 1)')
 
 # Common basemap parameters
 parser.add_argument('--basemap_channel_start', type=int, default=1, 
                     help='Channel index where basemap starts (C0=points, default: 1)')
 parser.add_argument('--basemap_dropout_p', type=float, default=0.0, 
                     help='Dropout probability for basemap features (default: 0.0)')
-parser.add_argument('--basemap_smooth_kernel', type=int, default=3, 
-                    help='Smoothing kernel size for node ROI sampling (0 to disable, default: 3)')
-parser.add_argument('--global_smooth_kernel', type=int, default=3,
-                    help='Smoothing kernel size for global tokens (default: 3, 与 local ROI 保持一致)')
+parser.add_argument('--basemap_smooth_kernel', type=int, default=1, 
+                    help='Smoothing kernel size for node ROI sampling (1 to disable, default: 1)')
+parser.add_argument('--global_smooth_kernel', type=int, default=1,
+                    help='Smoothing kernel size for global tokens (default: 1, 禁用平滑保留清晰度)')
 
 # New: Enhanced image-graph fusion parameters
 parser.add_argument('--local_use_point_channel', type=int, default=1,
                     help='Include point channel in local ROI to see nearby node distribution (0=off, 1=on, default: 1)')
 parser.add_argument('--use_img_layers_when_node_basemap', type=int, default=1,
                     help='Run img transformer layers in node-basemap mode so global tokens are feature-extracted before fusion (0=off, 1=on, default: 1)')
-parser.add_argument('--roi_inject_each_layer', type=int, default=1,
-                    help='Inject ROI token into node stream at each encoder layer (0=off, 1=on, default: 1)')
+parser.add_argument('--roi_inject_each_layer', type=int, default=0,
+                    help='Inject ROI token into node stream at each encoder layer (0=off, 1=on, default: 0)')
 parser.add_argument('--roi_inject_init', type=float, default=0.10,
                     help='Initial alpha value for per-layer ROI injection (default: 0.10, range: 0.05~0.15)')
 
@@ -161,8 +161,8 @@ parser.add_argument('--use_mean_pool_global_context', type=int, default=0,
 # Multi-token ROI mode: represent each node's ROI as multiple spatial tokens for richer information
 parser.add_argument('--basemap_roi_multi_tokens', type=int, default=0,
                     help='Enable multi-token ROI mode: each node ROI becomes multiple spatial tokens (0=off, 1=on, default: 0)')
-parser.add_argument('--use_roi_scale_embed', type=int, default=1,
-                    help='Add learnable scale embedding to distinguish tokens from different ROI scales (0=off, 1=on, default: 1)')
+parser.add_argument('--use_roi_scale_embed', type=int, default=0,
+                    help='Add learnable scale embedding to distinguish tokens from different ROI scales (0=off, 1=on, default: 0)')
 parser.add_argument('--roi_read_twice', type=int, default=0,
                     help='Read ROI tokens twice per layer for iterative refinement (0=off, 1=on, default: 0)')
 parser.add_argument('--basemap_roi_token_grid', type=int, default=3,
