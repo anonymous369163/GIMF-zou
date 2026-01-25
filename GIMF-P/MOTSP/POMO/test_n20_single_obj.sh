@@ -8,9 +8,11 @@
 # - 20260120 models: diagonal split (test folders: 00,05,10,15)
 # - 20260118 models: old split (test folders: 00-03)
 #
-# Model configurations:
+# Model configurations (与 train_n20_single_obj.sh 参数一致):
 # - Basemap model: patch_size=48, white_on_black, 3x3 dilation, zscore normalization
-# - Baseline model: patch_size=16, black_on_white, 1x1, no basemap
+#                  + Node ROI (cnn, k=43, scales=1,2) + Global Tokens (3x3 grid, 144x144)
+#                  + Basemap Gate + Edge Head (rank loss only)
+# - Baseline model: patch_size=48, black_on_white, 1x1, no basemap
 #
 # Usage:
 #   ./test_n20_single_obj.sh                    # Test both models with default settings
@@ -103,16 +105,24 @@ TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 
 # Model paths - 20260120 trained models (对角线划分)
 # Model 1: With basemap, white_on_black, 3x3, zscore, edge head, aux supervision
-# 参数: patch_size=48, pixel_density=56, img_size=288
+# 完整参数配置 (与 train_n20_single_obj.sh 一致):
+#   - patch_size=48, pixel_density=56, img_size=288
+#   - use_node_basemap=1, basemap_roi_embed=cnn, basemap_roi_k=43
+#   - use_global_tokens=1, global_pool_hw=144x144, global_grid=3x3
+#   - use_basemap_gate=1, use_edge_head=1, use_edge_bias=0
+#   - basemap_scales=1,2, basemap_scales_fuse=concat_linear
 MODEL_BASEMAP_DIR="result/20260120_173031_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_ch2_blackW3x3_roadnet_aux_sup1.0_rank0.1_bias_off"
 MODEL_BASEMAP_EPOCH=200
-MODEL_BASEMAP_CONFIG="basemap"  # 简化后的配置名
+MODEL_BASEMAP_CONFIG="basemap"  # 对应 test_model.py 中的完整配置
 
-# Model 2: No basemap, black_on_white, 1x1, baseline
-# 参数: patch_size=48, pixel_density=28, img_size=144
+# Model 2: No basemap (baseline), black_on_white, 1x1
+# 完整参数配置:
+#   - patch_size=48, pixel_density=28, img_size=144
+#   - use_basemap=0, point_style=black_on_white, point_dilation=1x1
+#   - use_edge_head=0 (无 edge 辅助头)
 MODEL_BASELINE_DIR="result/20260120_165712_train__tsp_n20_single_obj_72loc_chengdu+chongqing+hangzhou+3more_no_basemap_whiteB1px_roadnet_aux_bias_off"
 MODEL_BASELINE_EPOCH=200
-MODEL_BASELINE_CONFIG="no_basemap"  # 简化后的配置名
+MODEL_BASELINE_CONFIG="no_basemap"  # 对应 test_model.py 中的 baseline 配置
 
 # Construct checkpoint paths
 CKPT_BASEMAP="${MODEL_BASEMAP_DIR}/checkpoint_motsp-${MODEL_BASEMAP_EPOCH}.pt"

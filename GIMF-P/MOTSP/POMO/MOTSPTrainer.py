@@ -21,6 +21,10 @@ from torch.utils.tensorboard import SummaryWriter
 class OptimalSolutionValidator:
     """
     Validator for computing optimality gap using pre-computed optimal solutions.
+    
+    Supports two sources of optimal solutions:
+    1. Exact DP solutions from separate *_optimal_undirected_exact_dp.npz files (preferred)
+    2. OR-Tools solutions embedded in the dataset NPZ files (fallback)
     """
     def __init__(self, datasets_config, script_dir, logger):
         """
@@ -41,48 +45,53 @@ class OptimalSolutionValidator:
             # Resolve paths
             source_path = os.path.normpath(os.path.join(script_dir, npz_path))
             
-            # Construct optimal solution file path
-            base_name = os.path.basename(source_path).replace('.npz', '')
-            optimal_path = os.path.join(os.path.dirname(source_path), 
-                                        f'{base_name}_optimal_undirected_exact_dp.npz')
-            
-            if not os.path.exists(optimal_path):
-                logger.warning(f'Optimal solution file not found for {name}: {optimal_path}')
-                continue
-            
             if not os.path.exists(source_path):
                 logger.warning(f'Source dataset not found for {name}: {source_path}')
                 continue
             
-            # Load optimal solutions
-            opt_data = np.load(optimal_path, allow_pickle=True)
-            self.optimal_data[name] = {
-                'sample_indices': opt_data['sample_indices'],
-                'optimal_tours': opt_data['optimal_tours'],
-                'optimal_distances_m': opt_data['optimal_distances_m'],
-                'optimal_distances_norm': opt_data['optimal_distances_norm'],
-            }
-            
-            # Load source data for the sampled instances
+            # Load source data
             src_data = np.load(source_path, allow_pickle=True)
-            sample_indices = opt_data['sample_indices']
+            
+            # Check for separate exact DP optimal solution file first
+            base_name = os.path.basename(source_path).replace('.npz', '')
+            optimal_path = os.path.join(os.path.dirname(source_path), 
+                                        f'{base_name}_optimal_undirected_exact_dp.npz')
+            
+            if os.path.exists(optimal_path):
+                # Use exact DP solutions (preferred)
+                opt_data = np.load(optimal_path, allow_pickle=True)
+                sample_indices = opt_data['sample_indices']
+                self.optimal_data[name] = {
+                    'sample_indices': sample_indices,
+                    'optimal_tours': opt_data['optimal_tours'],
+                    'optimal_distances_norm': opt_data['optimal_distances_norm'],
+                }
+                logger.info(f'Loaded {len(sample_indices)} exact DP optimal solutions for {name}')
+            elif 'tsp_obj_norm' in src_data.files:
+                # Fallback to OR-Tools solutions embedded in dataset
+                num_samples = len(src_data['tsp_obj_norm'])
+                sample_indices = np.arange(num_samples)
+                self.optimal_data[name] = {
+                    'sample_indices': sample_indices,
+                    'optimal_tours': src_data['tsp_route_idx'][:, :-1] if 'tsp_route_idx' in src_data.files else None,
+                    'optimal_distances_norm': src_data['tsp_obj_norm'],
+                }
+                logger.info(f'Loaded {num_samples} OR-Tools optimal solutions for {name}')
+            else:
+                logger.warning(f'No optimal solution available for {name}, skipping')
+                continue
             
             # Load Euclidean distance matrix if available
             euclid_dist_norm = None
             if 'euclid_dist_norm' in src_data.files:
                 euclid_dist_norm = src_data['euclid_dist_norm'][sample_indices]
-                logger.info(f'  [OK] Loaded precomputed euclid_dist_norm for {name}')
-            else:
-                logger.warning(f'  [WARN] euclid_dist_norm not found for {name}. Run precompute_euclid_distance.py first!')
             
             self.source_data[name] = {
-                'matched_node_norm': src_data['matched_node_norm'][sample_indices],  # (num_samples, problem_size, 2) 使用匹配到路网的节点坐标
+                'matched_node_norm': src_data['matched_node_norm'][sample_indices],  # (num_samples, problem_size, 2)
                 'undirected_dist_norm': src_data['undirected_dist_norm'][sample_indices],  # (num_samples, problem_size, problem_size)
-                'euclid_dist_norm': euclid_dist_norm,  # (num_samples, problem_size, problem_size) 欧式距离矩阵
+                'euclid_dist_norm': euclid_dist_norm,  # (num_samples, problem_size, problem_size) or None
                 'basemap_path': os.path.normpath(os.path.join(script_dir, basemap_path)) if basemap_path else None,
             }
-            
-            logger.info(f'Loaded {len(sample_indices)} optimal solutions for {name}')
         
         self.dataset_names = list(self.optimal_data.keys())
         logger.info(f'OptimalSolutionValidator initialized with {len(self.dataset_names)} datasets')
@@ -216,11 +225,20 @@ class TSPTrainer:
         self.validation_interval = trainer_params.get('validation_interval', 10)  # Validate every N epochs
         self.validation_batch_size = trainer_params.get('validation_batch_size', 64)
         
-        if self.use_custom_dataset and env_params.get('datasets', []):
+        # Get validation datasets: prefer dedicated test set, fallback to training set
+        validation_datasets = trainer_params.get('validation_datasets', None)
+        if validation_datasets is None or len(validation_datasets) == 0:
+            # Fallback to training datasets if no dedicated test set
+            validation_datasets = env_params.get('datasets', [])
+            validation_source = 'training'
+        else:
+            validation_source = 'held-out test'
+        
+        if self.use_custom_dataset and validation_datasets:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             try:
                 self.optimal_validator = OptimalSolutionValidator(
-                    datasets_config=env_params['datasets'],
+                    datasets_config=validation_datasets,
                     script_dir=script_dir,
                     logger=self.logger
                 )
@@ -229,6 +247,9 @@ class TSPTrainer:
                     self.optimal_validator = None
                 else:
                     self.logger.info(f'Optimality gap validation enabled (every {self.validation_interval} epochs)')
+                    self.logger.info(f'  Using {len(validation_datasets)} {validation_source} datasets for validation:')
+                    for ds in validation_datasets:
+                        self.logger.info(f'    - {ds["name"]}')
             except Exception as e:
                 self.logger.warning(f'Failed to initialize OptimalSolutionValidator: {e}')
                 self.optimal_validator = None

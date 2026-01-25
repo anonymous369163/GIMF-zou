@@ -1,4 +1,6 @@
 #!/bin/bash
+# Get the absolute path of this script BEFORE any cd commands (for saving to result folder)
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 ##########################################################################################
 # Training Script for MOTSP N20 Single Objective - BASELINE
 # 
@@ -68,8 +70,8 @@ REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
 SPLIT_STRATEGY="random_per_city"
 
 # 随机种子 (用于 random_per_city 策略，确保可复现)
-# 设为空字符串表示使用系统随机
-SPLIT_SEED=""  # 可设为固定数字如 "42" 来复现
+# 设为固定数字确保 baseline 和主方法使用相同的数据集划分
+SPLIT_SEED="42"  # 固定种子，保证训练/测试集划分一致
 
 if [ "$SPLIT_STRATEGY" == "random_per_city" ]; then
     #-------------------------------------------------------------------------
@@ -118,7 +120,7 @@ else
 fi
 
 # Training settings
-EPOCHS=200                      # Number of training epochs
+EPOCHS=50                      # Number of training epochs
 BATCH_SIZE=64                   # Training batch size
 LEARNING_RATE=1e-4              # Learning rate
 RANDOM_SEED=1234                # Random seed for reproducibility
@@ -134,7 +136,9 @@ USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
 MULTIMODAL_AUGMENT=1            # Multimodal augmentation: synchronized random transforms on coords+basemap (0=off, 1=on) - BASELINE: 禁用
 
 # Model settings - BASELINE (无Edge模块)
-PATCH_SIZE=48                   # Patch size for image tokenization (与主脚本一致)
+ENCODER_LAYER_NUM=6             # Number of encoder layers (与主脚本一致)
+FUSION_LAYER_NUM=3              # Number of fusion layers (BASELINE: 0，因为不使用global tokens)
+PATCH_SIZE=42                   # Patch size for image tokenization (与主脚本一致)
 PIXEL_DENSITY=56                # Pixel density for image tokenization (larger=coarser)
 USE_EDGE_HEAD=0                 # NO edge prediction head
 USE_EDGE_BIAS=0                 # NO edge bias
@@ -169,6 +173,7 @@ GLOBAL_PATCH_DS=16              # Downsample factor (not used when disabled)
 GLOBAL_POOL="mean_max"          # Pooling method (not used when disabled)
 GLOBAL_ROI_EMBED="cnn"          # Global embedding (not used when disabled)
 GLOBAL_ROI_CNN_POOL_SIZE=4      # CNN pool size (not used when disabled)
+GLOBAL_USE_POINT_CHANNEL=0      # Include point channel in global tokens (0=off, 1=on)
 
 #-----------------------------------------------------------------------------
 # Basemap Gate (门控机制) - BASELINE: 禁用
@@ -220,7 +225,8 @@ echo "  - multimodal_augment: $MULTIMODAL_AUGMENT (数据增强)"
 echo ""
 echo "Model Configuration (BASELINE):"
 echo "  - embedding_dim: 128"
-echo "  - encoder_layer_num: 6"
+echo "  - encoder_layer_num: $ENCODER_LAYER_NUM"
+echo "  - fusion_layer_num: $FUSION_LAYER_NUM"
 echo "  - in_channels: 1 (仅坐标点)"
 echo "  - patch_size: $PATCH_SIZE"
 echo "  - pixel_density: $PIXEL_DENSITY"
@@ -244,6 +250,7 @@ echo "  - use_node_basemap: $USE_NODE_BASEMAP"
 echo ""
 echo "Global Tokens (方案B) - BASELINE: 禁用:"
 echo "  - use_global_tokens: $USE_GLOBAL_TOKENS"
+echo "  - global_use_point_channel: $GLOBAL_USE_POINT_CHANNEL"
 echo ""
 echo "Basemap Gate - BASELINE: 禁用:"
 echo "  - use_basemap_gate: $USE_BASEMAP_GATE"
@@ -280,6 +287,8 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_norm_clip $BASEMAP_NORM_CLIP \
     --use_distance_matrix $USE_DISTANCE_MATRIX \
     --multimodal_augment $MULTIMODAL_AUGMENT \
+    --encoder_layer_num $ENCODER_LAYER_NUM \
+    --fusion_layer_num $FUSION_LAYER_NUM \
     --patch_size $PATCH_SIZE \
     --pixel_density $PIXEL_DENSITY \
     --use_edge_head $USE_EDGE_HEAD \
@@ -306,10 +315,12 @@ CMD="python train_motsp_n20_single_obj.py \
     --global_pool $GLOBAL_POOL \
     --global_roi_embed $GLOBAL_ROI_EMBED \
     --global_roi_cnn_pool_size $GLOBAL_ROI_CNN_POOL_SIZE \
+    --global_use_point_channel $GLOBAL_USE_POINT_CHANNEL \
     --basemap_channel_start $BASEMAP_CHANNEL_START \
     --basemap_dropout_p $BASEMAP_DROPOUT_P \
     --basemap_smooth_kernel $BASEMAP_SMOOTH_KERNEL \
     --global_smooth_kernel $GLOBAL_SMOOTH_KERNEL \
+    --script_path \"$SCRIPT_PATH\" \
     $DEBUG_FLAG"
 
 echo "Command: $CMD"

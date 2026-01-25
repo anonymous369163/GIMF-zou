@@ -1,6 +1,10 @@
 #!/bin/bash
+# Get the absolute path of this script BEFORE any cd commands (for saving to result folder)
+SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 ##########################################################################################
 # Training Script for MOTSP N20 Single Objective
+# 
+# Model Version: Bottleneck Fusion 版本 (local_roi_as_img_tokens=1)
 # 
 # Configuration Summary:
 # - Problem size: 20 nodes
@@ -10,6 +14,14 @@
 # - Edge-aware auxiliary: only ranking loss enabled (消融实验最佳配置)
 # - Edge bias disabled (不影响路径选择过程)
 # - No pretrain stage (直接开始训练)
+#
+# 融合机制 (当前版本 - Bottleneck Fusion):
+# - Node stream: 纯坐标嵌入，不注入ROI (模态分离，图结构干净)
+# - Img stream: local ROI tokens (N个) + global tokens (G个)
+#   - local ROI: 每个节点位置采样的视觉特征 + 位置嵌入 + 类型嵌入
+#   - global tokens: 全局地图上下文 (3x3 grid = 9 tokens)
+# - Fusion: 通过 EncoderFusionLayer 的 cross-attention 双向交互
+# - 优点: 模态分离，模型通过attention选择性读取视觉信息
 #
 # Available regions:
 #   hangzhou (杭州), shanghai (上海), chongqing (重庆), chengdu (成都),
@@ -68,8 +80,8 @@ REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
 SPLIT_STRATEGY="random_per_city"
 
 # 随机种子 (用于 random_per_city 策略，确保可复现)
-# 设为空字符串表示使用系统随机
-SPLIT_SEED=""  # 可设为固定数字如 "42" 来复现
+# 设为固定数字确保 baseline 和主方法使用相同的数据集划分
+SPLIT_SEED="42"  # 固定种子，保证训练/测试集划分一致
 
 if [ "$SPLIT_STRATEGY" == "random_per_city" ]; then
     #-------------------------------------------------------------------------
@@ -117,7 +129,7 @@ else
     exit 1
 fi
 # Training settings
-EPOCHS=200                      # Number of training epochs
+EPOCHS=50                      # Number of training epochs
 BATCH_SIZE=64                   # Training batch size
 LEARNING_RATE=1e-4              # Learning rate
 RANDOM_SEED=1234                # Random seed for reproducibility
@@ -133,14 +145,18 @@ USE_DISTANCE_MATRIX=1           # Use roadnet distance matrix (1=True, 0=False)
 MULTIMODAL_AUGMENT=1            # Multimodal augmentation: synchronized random transforms on coords+basemap (0=off, 1=on)
 
 # Model settings
-PATCH_SIZE=48                   # Patch size for image tokenization (larger=coarser)
+ENCODER_LAYER_NUM=6             # Number of encoder layers (graph transformer layers)
+FUSION_LAYER_NUM=3             # Number of fusion layers (set to 0 if USE_GLOBAL_TOKENS=0)
+                                # 当USE_GLOBAL_TOKENS=0时设为0，所有6层用于node stream + ROI cross-attention
+PATCH_SIZE=42                   # Patch size for image tokenization (larger=coarser)
 PIXEL_DENSITY=56                # Pixel density for image tokenization (larger=coarser)
 USE_EDGE_HEAD=1                 # Enable edge prediction head (1=True, 0=False)
 USE_EDGE_BIAS=0                 # Enable edge bias in decoder (0=不影响路径选择)
+EDGE_HEAD_USE_ROI=0             # NEW: Use node ROI embedding in edge head (0=不使用local ROI辅助边预测)
 
 # Auxiliary loss settings
-EDGE_PRETRAIN_ENABLE=0          # Enable pretrain stage (0=无预训练)
-EDGE_PRETRAIN_EPOCHS=5          # Pretrain epochs (only used if EDGE_PRETRAIN_ENABLE=1)
+EDGE_PRETRAIN_ENABLE=1          # Enable pretrain stage (0=无预训练)
+EDGE_PRETRAIN_EPOCHS=20          # Pretrain epochs (only used if EDGE_PRETRAIN_ENABLE=1)
 EDGE_SUP_ENABLE=0               # Disable edge supervised loss (消融实验显示禁用更好)
 EDGE_SUP_WEIGHT=1.0             # Edge supervised loss weight
 EDGE_RANK_ENABLE=1              # Enable edge ranking loss
@@ -149,40 +165,107 @@ EDGE_RANK_WEIGHT=1.0            # Edge ranking loss weight (消融实验显示�
 #-----------------------------------------------------------------------------
 # Node Basemap (方案A) - 为每个节点提取ROI特征
 # 注：最佳模型使用 cnn (消融实验验证)
+# 更新: 2024-01 优化参数配置
+#   - ROI_K: 43 -> 63 (更高分辨率)
+#   - SCALES: "2,4" -> "1,2" (Scale 1=全分辨率如Global, Scale 2=更大覆盖)
+#   - 添加 boundary-aware ROI 采样 (边缘节点自动调整中心)
 #-----------------------------------------------------------------------------
 USE_NODE_BASEMAP=1              # Enable node basemap ROI features (1=True, 0=False)
 BASEMAP_ROI_EMBED="cnn"         # ROI embedding: "flat" (flatten+MLP) or "cnn" (conv layers) - 最佳模型用cnn
-BASEMAP_ROI_K=43                # ROI size in pixels (e.g., 43x43 pixels around each node)
+BASEMAP_ROI_K=63                # ROI size in pixels (63x63 pixels, same resolution as global patch)
 BASEMAP_ROI_DS=16               # Downsample factor for flat mode (reduces computation)
-BASEMAP_SCALES="1,2"            # Multi-scale factors, comma-separated (e.g., "1,2,4")
+BASEMAP_SCALES="1,2"            # Multi-scale: Scale 1=full resolution (63px), Scale 2=larger coverage (126px)
 BASEMAP_SCALES_FUSE="concat_linear"  # Fusion: "concat_linear", "sum", or "mean"
 BASEMAP_ROI_CNN_POOL_SIZE=4     # AdaptiveAvgPool size for local CNN (if using cnn mode)
 BASEMAP_NODE_HIDDEN_DIM=128     # Hidden dimension for node basemap MLP
+BASEMAP_ROI_BOUNDARY_AWARE=1    # NEW: Boundary-aware ROI sampling (adjust center for edge nodes)
 
 #-----------------------------------------------------------------------------
 # Global Tokens (方案B) - 添加全局上下文token
-# 注：最佳模型使用 144x144 + 3x3 grid = 9 tokens + cnn embedding
+# 更新: 2024-01 优化参数配置
+#   - POOL_HW: 144x144 -> 252x252 (全分辨率，与img_size相同)
+#   - GRID: 3x3 -> 4x4 (16个tokens，每个patch 63x63像素)
+#   - 与 local ROI Scale 1 的分辨率保持一致
 #-----------------------------------------------------------------------------
 USE_GLOBAL_TOKENS=1             # Enable global context tokens (1=True, 0=False)
-GLOBAL_POOL_HW="144,144"        # Pool basemap to this size (H,W) before grid split - 最佳模型配置
-GLOBAL_GRID="3,3"               # Grid size for global tokens (e.g., "3,3" = 9 tokens) - 最佳模型配置
+GLOBAL_POOL_HW="252,252"        # Full resolution (same as img_size) - 不进行下采样
+GLOBAL_GRID="4,4"               # Grid size: 4x4 = 16 tokens, each 63x63 px (same as ROI_K)
 GLOBAL_PATCH_DS=16              # Downsample factor for global patches (for flat mode)
 GLOBAL_POOL="mean_max"          # Pooling method: "mean", "max", or "mean_max"
 GLOBAL_ROI_EMBED="cnn"          # Global embedding: "flat", "cnn", or "stats" - 与local保持一致用cnn
 GLOBAL_ROI_CNN_POOL_SIZE=4      # AdaptiveAvgPool size for global CNN encoder
+GLOBAL_USE_POINT_CHANNEL=1      # Include point channel in global tokens (0=off, 1=on) - 让global tokens看到节点分布
+SHARE_LOCAL_GLOBAL_CNN=1        # NEW: Share CNN conv layers between local ROI and global (1=share, 0=separate)
 
 #-----------------------------------------------------------------------------
-# Basemap Gate (门控机制)
+# Basemap Alpha (标量注入) - 当前版本支持的两种融合方式
+# 1: 使用 tanh(alpha) 标量: node_emb = coord_emb + tanh(alpha) * bm_node
+# 0: 使用 concat + projection: node_emb = proj([coord_emb, bm_node])
 #-----------------------------------------------------------------------------
-USE_BASEMAP_GATE=1              # Enable gate mechanism for basemap injection (1=True, 0=False)
+USE_BASEMAP_GATE=1              # Enable alpha injection for basemap (1=True, 0=False)
+                                # 设为1：使用 tanh(alpha) 轻量级标量注入
 
 #-----------------------------------------------------------------------------
 # Common basemap parameters
+# 更新: 2024-01 禁用 smoothing (保留原始清晰度)
 #-----------------------------------------------------------------------------
 BASEMAP_CHANNEL_START=1         # Channel index where basemap starts (C0=points)
 BASEMAP_DROPOUT_P=0.0           # Dropout probability for basemap features (0.0-1.0)
-BASEMAP_SMOOTH_KERNEL=3         # Smoothing kernel for local ROI (0 to disable, 3 or 5 recommended)
-GLOBAL_SMOOTH_KERNEL=3          # Smoothing kernel for global tokens (与local ROI保持一致)
+BASEMAP_SMOOTH_KERNEL=1         # Smoothing disabled (1=no smoothing, keeps full resolution)
+GLOBAL_SMOOTH_KERNEL=1          # Smoothing disabled for global tokens
+
+#-----------------------------------------------------------------------------
+# Enhanced Image-Graph Fusion (增强图像-图融合)
+# 
+# 两种融合模式:
+# 
+# Mode A: Bottleneck Fusion (推荐, LOCAL_ROI_AS_IMG_TOKENS=1)
+#   - Node stream: 纯坐标嵌入 (图结构干净，无ROI注入)
+#   - Img stream: local ROI tokens + global tokens
+#   - 通过 fusion layers 的 cross-attention 选择性融合
+#   - 优点: 模态分离，attention机制更灵活
+#
+# Mode B: Injection Fusion (传统, LOCAL_ROI_AS_IMG_TOKENS=0)
+#   - 初始融合 (USE_INITIAL_FUSION): coord_emb + alpha * bm_node
+#   - 每层注入 (ROI_INJECT_EACH_LAYER): out + alpha * proj(roi_token)
+#   - 优点: 强制携带视觉信息
+#-----------------------------------------------------------------------------
+LOCAL_USE_POINT_CHANNEL=1       # Local ROI includes point channel to see nearby node distribution (0=off, 1=on)
+USE_IMG_LAYERS_WHEN_NODE_BASEMAP=1  # Run img transformer layers so global tokens are feature-extracted before fusion (0=off, 1=on)
+
+# NEW: Local ROI as independent img-stream tokens (Bottleneck Fusion mode)
+LOCAL_ROI_AS_IMG_TOKENS=0       # local ROI 不参与融合（edge-only）
+LOCAL_ROI_IN_FUSION=0           # NEW: 0=edge-only, 1=allow local ROI in fusion
+LOCAL_ROI_ADD_POS=1             # Add position embedding to local ROI tokens for node-ROI alignment (0=off, 1=on)
+LOCAL_ROI_ADD_TYPE=1            # Add type embedding to distinguish local vs global tokens (0=off, 1=on)
+
+# ROI-Node Fusion: Concat node features with ROI, project and add as weighted residual
+# Applied AFTER pre-fusion self-attention, BEFORE fusion layers
+ROI_NODE_FUSION_MODE="concat_linear_residual"  # 'none' or 'concat_linear_residual'
+ROI_NODE_FUSION_ALPHA_INIT=0.1                 # Initial alpha for fusion residual
+ROI_NODE_FUSION_USE_REFINED=0                  # NEW: Use refined ROI (out_img[:,:N]) instead of cached_node_roi (0=off, 1=on)
+
+#-----------------------------------------------------------------------------
+# Ablation: No Global Image Mode (消融实验配置)
+# 用于去掉 global image tokens，使用 POMO 经典的 mean pooling 作为 global context
+#-----------------------------------------------------------------------------
+ENCODER_DROP_IMG_TOKENS=0                      # NEW: Drop img tokens from encoder output (0=keep, 1=drop)
+USE_MEAN_POOL_GLOBAL_CONTEXT=0                 # NEW: Use mean pooling of node embeddings as global context in decoder (0=off, 1=on)
+
+# Legacy injection parameters (only used when LOCAL_ROI_AS_IMG_TOKENS=0)
+USE_INITIAL_FUSION=0            # 初始融合: 0=关闭, 1=开启 (仅在Injection模式下生效)
+ROI_INJECT_EACH_LAYER=0         # 每层ROI注入: 0=关闭, 1=开启 (仅在Injection模式下生效)
+ROI_INJECT_INIT=0.10            # 初始alpha值 (仅在Injection模式下生效)
+
+#-----------------------------------------------------------------------------
+# Multi-token ROI Mode (多token ROI模式) - 当前版本不支持
+# 注意：当前 MOTSPModel.py 版本不涉及 image-node cross-attention
+# 以下参数保留以兼容训练脚本参数解析，但实际不会生效
+#-----------------------------------------------------------------------------
+BASEMAP_ROI_MULTI_TOKENS=0      # 当前版本不支持，必须设为0
+USE_ROI_SCALE_EMBED=0           # 当前版本不支持 (multi-token 模式专用)
+ROI_READ_TWICE=0                # 当前版本不支持 (multi-token 模式专用)
+BASEMAP_ROI_TOKEN_GRID=3        # 当前版本不支持 (multi-token 模式专用)
 
 #=============================================================================
 # Debug mode check
@@ -222,12 +305,15 @@ echo "  - multimodal_augment: $MULTIMODAL_AUGMENT"
 echo ""
 echo "Model Configuration:"
 echo "  - embedding_dim: 128"
-echo "  - encoder_layer_num: 6"
+echo "  - encoder_layer_num: $ENCODER_LAYER_NUM"
+echo "  - fusion_layer_num: $FUSION_LAYER_NUM"
+echo "  - pre_fusion_layers: $((ENCODER_LAYER_NUM - FUSION_LAYER_NUM)) (node stream + ROI cross-attention)"
 echo "  - in_channels: $([ $USE_BASEMAP -eq 1 ] && echo '2' || echo '1')"
 echo "  - patch_size: $PATCH_SIZE"
 echo "  - pixel_density: $PIXEL_DENSITY"
 echo "  - use_edge_head: $USE_EDGE_HEAD"
 echo "  - use_edge_bias: $USE_EDGE_BIAS"
+echo "  - edge_head_use_roi: $EDGE_HEAD_USE_ROI"
 echo ""
 echo "Training Configuration:"
 echo "  - epochs: $EPOCHS"
@@ -259,12 +345,49 @@ echo "  - global_patch_ds: $GLOBAL_PATCH_DS"
 echo "  - global_pool: $GLOBAL_POOL"
 echo "  - global_roi_embed: $GLOBAL_ROI_EMBED"
 echo "  - global_roi_cnn_pool_size: $GLOBAL_ROI_CNN_POOL_SIZE"
+echo "  - global_use_point_channel: $GLOBAL_USE_POINT_CHANNEL"
+echo "  - share_local_global_cnn: $SHARE_LOCAL_GLOBAL_CNN"
 echo ""
 echo "Common Basemap Parameters:"
 echo "  - basemap_channel_start: $BASEMAP_CHANNEL_START"
 echo "  - basemap_dropout_p: $BASEMAP_DROPOUT_P"
 echo "  - basemap_smooth_kernel: $BASEMAP_SMOOTH_KERNEL (for local ROI)"
 echo "  - global_smooth_kernel: $GLOBAL_SMOOTH_KERNEL (for global tokens)"
+echo ""
+echo "Enhanced Image-Graph Fusion (增强图像-图融合):"
+echo "  - local_use_point_channel: $LOCAL_USE_POINT_CHANNEL"
+echo "  - use_img_layers_when_node_basemap: $USE_IMG_LAYERS_WHEN_NODE_BASEMAP"
+echo ""
+echo "  ROI-Node Fusion (新):"
+echo "  - roi_node_fusion_mode: $ROI_NODE_FUSION_MODE"
+echo "  - roi_node_fusion_alpha_init: $ROI_NODE_FUSION_ALPHA_INIT"
+if [ "$ROI_NODE_FUSION_MODE" = "concat_linear_residual" ]; then
+    echo "    >>> Concat+Linear+Residual 融合模式"
+    echo "        - 节点特征与ROI特征concatenate后投影"
+    echo "        - 加权残差: out = out + sigmoid(alpha) * proj"
+    echo "        - Edge Head使用融合后的节点特征(不再单独传ROI)"
+fi
+echo ""
+echo "  Legacy Fusion Mode:"
+echo "  - local_roi_as_img_tokens: $LOCAL_ROI_AS_IMG_TOKENS"
+echo "  - local_roi_in_fusion: $LOCAL_ROI_IN_FUSION (0=edge-only)"
+if [ "$LOCAL_ROI_AS_IMG_TOKENS" -eq 1 ]; then
+    echo "    >>> Mode A: Bottleneck Fusion (推荐)"
+    echo "        - Node stream: 纯坐标嵌入 (无ROI注入)"
+    echo "        - Img stream: local ROI + global tokens"
+    echo "        - 通过cross-attention选择性融合"
+    echo "  - local_roi_add_pos: $LOCAL_ROI_ADD_POS (位置嵌入)"
+    echo "  - local_roi_add_type: $LOCAL_ROI_ADD_TYPE (类型嵌入)"
+else
+    echo "    >>> Mode B: Injection Fusion (传统)"
+    echo "        - ROI直接注入node embedding"
+    echo "  - use_initial_fusion: $USE_INITIAL_FUSION (初始融合)"
+    echo "  - roi_inject_each_layer: $ROI_INJECT_EACH_LAYER (每层注入)"
+    echo "  - roi_inject_init: $ROI_INJECT_INIT (alpha初始值)"
+fi
+echo ""
+echo "Multi-token ROI Mode (当前版本不支持):"
+echo "  - basemap_roi_multi_tokens: $BASEMAP_ROI_MULTI_TOKENS (必须为0)"
 echo "=============================================="
 echo ""
 
@@ -298,10 +421,13 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_norm_clip $BASEMAP_NORM_CLIP \
     --use_distance_matrix $USE_DISTANCE_MATRIX \
     --multimodal_augment $MULTIMODAL_AUGMENT \
+    --encoder_layer_num $ENCODER_LAYER_NUM \
+    --fusion_layer_num $FUSION_LAYER_NUM \
     --patch_size $PATCH_SIZE \
     --pixel_density $PIXEL_DENSITY \
     --use_edge_head $USE_EDGE_HEAD \
     --use_edge_bias $USE_EDGE_BIAS \
+    --edge_head_use_roi $EDGE_HEAD_USE_ROI \
     --edge_pretrain_enable $EDGE_PRETRAIN_ENABLE \
     --edge_pretrain_epochs $EDGE_PRETRAIN_EPOCHS \
     --edge_sup_enable $EDGE_SUP_ENABLE \
@@ -316,6 +442,7 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_scales_fuse $BASEMAP_SCALES_FUSE \
     --basemap_roi_cnn_pool_size $BASEMAP_ROI_CNN_POOL_SIZE \
     --basemap_node_hidden_dim $BASEMAP_NODE_HIDDEN_DIM \
+    --basemap_roi_boundary_aware $BASEMAP_ROI_BOUNDARY_AWARE \
     --use_basemap_gate $USE_BASEMAP_GATE \
     --use_global_tokens $USE_GLOBAL_TOKENS \
     --global_pool_hw $GLOBAL_POOL_HW \
@@ -324,10 +451,31 @@ CMD="python train_motsp_n20_single_obj.py \
     --global_pool $GLOBAL_POOL \
     --global_roi_embed $GLOBAL_ROI_EMBED \
     --global_roi_cnn_pool_size $GLOBAL_ROI_CNN_POOL_SIZE \
+    --global_use_point_channel $GLOBAL_USE_POINT_CHANNEL \
+    --share_local_global_cnn $SHARE_LOCAL_GLOBAL_CNN \
     --basemap_channel_start $BASEMAP_CHANNEL_START \
     --basemap_dropout_p $BASEMAP_DROPOUT_P \
     --basemap_smooth_kernel $BASEMAP_SMOOTH_KERNEL \
     --global_smooth_kernel $GLOBAL_SMOOTH_KERNEL \
+    --local_use_point_channel $LOCAL_USE_POINT_CHANNEL \
+    --use_img_layers_when_node_basemap $USE_IMG_LAYERS_WHEN_NODE_BASEMAP \
+    --local_roi_as_img_tokens $LOCAL_ROI_AS_IMG_TOKENS \
+    --local_roi_in_fusion $LOCAL_ROI_IN_FUSION \
+    --local_roi_add_pos $LOCAL_ROI_ADD_POS \
+    --local_roi_add_type $LOCAL_ROI_ADD_TYPE \
+    --roi_node_fusion_mode $ROI_NODE_FUSION_MODE \
+    --roi_node_fusion_alpha_init $ROI_NODE_FUSION_ALPHA_INIT \
+    --roi_node_fusion_use_refined $ROI_NODE_FUSION_USE_REFINED \
+    --encoder_drop_img_tokens $ENCODER_DROP_IMG_TOKENS \
+    --use_mean_pool_global_context $USE_MEAN_POOL_GLOBAL_CONTEXT \
+    --use_initial_fusion $USE_INITIAL_FUSION \
+    --roi_inject_each_layer $ROI_INJECT_EACH_LAYER \
+    --roi_inject_init $ROI_INJECT_INIT \
+    --basemap_roi_multi_tokens $BASEMAP_ROI_MULTI_TOKENS \
+    --use_roi_scale_embed $USE_ROI_SCALE_EMBED \
+    --roi_read_twice $ROI_READ_TWICE \
+    --basemap_roi_token_grid $BASEMAP_ROI_TOKEN_GRID \
+    --script_path \"$SCRIPT_PATH\" \
     $DEBUG_FLAG"
 
 echo "Command: $CMD"

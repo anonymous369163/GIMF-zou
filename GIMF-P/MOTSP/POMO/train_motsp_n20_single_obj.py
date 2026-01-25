@@ -46,19 +46,25 @@ parser.add_argument('--multimodal_augment', type=int, default=0,
                     help='Enable multimodal augmentation: synchronized random transforms on coords and basemap (default: 0)')
 
 # Model settings
+parser.add_argument('--encoder_layer_num', type=int, default=6, help='Number of encoder layers (default: 6)')
+parser.add_argument('--fusion_layer_num', type=int, default=3, help='Number of fusion layers (default: 3). Set to 0 if not using global tokens')
 parser.add_argument('--patch_size', type=int, default=48, help='Patch size for image tokenization (default: 48). Ignored if adaptive_patch_size=1')
 parser.add_argument('--pixel_density', type=int, default=56, help='Pixel density for image tokenization (default: 56, larger=finer image)')
 parser.add_argument('--adaptive_patch_size', type=int, default=1, help='Enable adaptive patch size to maintain fixed number of patches (default: 1)')
 parser.add_argument('--target_patches_per_dim', type=int, default=6, help='Target patches per dimension when adaptive (default: 6, means 6x6=36 patches)')
 parser.add_argument('--use_edge_head', type=int, default=1, help='Enable edge prediction head (default: 1)')
 parser.add_argument('--use_edge_bias', type=int, default=0, help='Enable edge bias in decoder (default: 0, 不影响路径选择)')
+parser.add_argument('--edge_head_use_roi', type=int, default=1,
+                    help='Use node ROI embeddings in edge head (0=off, 1=on, default: 1)')
+parser.add_argument('--edge_head_roi_dim', type=int, default=None,
+                    help='ROI embedding dim for edge head (default: None=embedding_dim)')
 
 # Sparse mode for large-scale problems (reduces O(N²) to O(N*k))
 parser.add_argument('--edge_sparse_threshold', type=int, default=10, 
                     help='Use sparse edge prediction when N > threshold (default: 50, 0 to disable)')
 parser.add_argument('--edge_sparse_k', type=int, default=10, 
                     help='Number of neighbors to compute in sparse mode (default: 10, should >= euclid_topk)')
-    
+
 # Auxiliary loss settings
 parser.add_argument('--edge_pretrain_enable', type=int, default=0, help='Enable pretrain stage (default: 0)')
 parser.add_argument('--edge_pretrain_epochs', type=int, default=5, help='Pretrain epochs (default: 5)')
@@ -82,8 +88,12 @@ parser.add_argument('--basemap_roi_cnn_pool_size', type=int, default=4,
                     help='AdaptiveAvgPool size for CNN ROI encoder (default: 1, larger retains more spatial info)')
 parser.add_argument('--basemap_node_hidden_dim', type=int, default=128, 
                     help='Hidden dimension for node basemap MLP (default: 128)')
+parser.add_argument('--basemap_roi_boundary_aware', type=int, default=1,
+                    help='Boundary-aware ROI sampling: adjust center for edge nodes to maximize valid pixels (default: 1)')
 parser.add_argument('--use_basemap_gate', type=int, default=1, 
                     help='Use learned gate to control basemap feature injection (default: 1, 0=direct add)')
+parser.add_argument('--use_initial_fusion', type=int, default=0,
+                    help='Enable initial fusion of basemap features into node embeddings (default: 1, 0=only per-layer injection)')
 
 # Global Tokens (方案B) - 添加全局上下文token
 parser.add_argument('--use_global_tokens', type=int, default=1, help='Enable global context tokens (方案B, default: 1)')
@@ -98,6 +108,10 @@ parser.add_argument('--global_roi_embed', type=str, default='cnn', choices=['fla
                     help='ROI embedding method for global tokens, independent from local (default: cnn)')
 parser.add_argument('--global_roi_cnn_pool_size', type=int, default=4,
                     help='AdaptiveAvgPool size for global CNN encoder (default: 4)')
+parser.add_argument('--share_local_global_cnn', type=int, default=1,
+                    help='Share CNN conv layers between local ROI and global tokens (0=separate, 1=share, default: 0)')
+parser.add_argument('--global_use_point_channel', type=int, default=0,
+                    help='Include point channel in global tokens to see node distribution (0=off, 1=on, default: 0)')
 
 # Common basemap parameters
 parser.add_argument('--basemap_channel_start', type=int, default=1, 
@@ -109,6 +123,54 @@ parser.add_argument('--basemap_smooth_kernel', type=int, default=3,
 parser.add_argument('--global_smooth_kernel', type=int, default=3,
                     help='Smoothing kernel size for global tokens (default: 3, 与 local ROI 保持一致)')
 
+# New: Enhanced image-graph fusion parameters
+parser.add_argument('--local_use_point_channel', type=int, default=1,
+                    help='Include point channel in local ROI to see nearby node distribution (0=off, 1=on, default: 1)')
+parser.add_argument('--use_img_layers_when_node_basemap', type=int, default=1,
+                    help='Run img transformer layers in node-basemap mode so global tokens are feature-extracted before fusion (0=off, 1=on, default: 1)')
+parser.add_argument('--roi_inject_each_layer', type=int, default=1,
+                    help='Inject ROI token into node stream at each encoder layer (0=off, 1=on, default: 1)')
+parser.add_argument('--roi_inject_init', type=float, default=0.10,
+                    help='Initial alpha value for per-layer ROI injection (default: 0.10, range: 0.05~0.15)')
+
+# NEW: Treat local ROI as independent img-stream tokens (recommended for better modality separation)
+parser.add_argument('--local_roi_as_img_tokens', type=int, default=0,
+                    help='Treat local ROI as independent img-stream tokens instead of injecting into node stream (0=off/inject, 1=on/independent, default: 0)')
+parser.add_argument('--local_roi_in_fusion', type=int, default=0,
+                    help='Allow local ROI to participate in node/img fusion (0=edge-only, 1=use in fusion, default: 0)')
+parser.add_argument('--local_roi_add_pos', type=int, default=1,
+                    help='Add position embedding to local ROI tokens for node-ROI alignment (0=off, 1=on, default: 1)')
+parser.add_argument('--local_roi_add_type', type=int, default=1,
+                    help='Add type embedding to distinguish local vs global tokens in img stream (0=off, 1=on, default: 1)')
+
+# ROI-Node Fusion: Concat node features with ROI features, project and add as weighted residual
+parser.add_argument('--roi_node_fusion_mode', type=str, default='concat_linear_residual',
+                    choices=['none', 'concat_linear_residual'],
+                    help='ROI-Node fusion mode: none (no fusion) or concat_linear_residual (default: concat_linear_residual)')
+parser.add_argument('--roi_node_fusion_alpha_init', type=float, default=0.1,
+                    help='Initial alpha value for ROI-Node fusion residual (default: 0.1)')
+parser.add_argument('--roi_node_fusion_use_refined', type=int, default=0,
+                    help='Use refined ROI from out_img[:,:N] instead of cached_node_roi (0=off, 1=on, default: 0)')
+
+# Ablation: No Global Image Mode (消融实验配置)
+parser.add_argument('--encoder_drop_img_tokens', type=int, default=0,
+                    help='Drop img tokens from encoder output, only return node tokens (0=keep, 1=drop, default: 0)')
+parser.add_argument('--use_mean_pool_global_context', type=int, default=0,
+                    help='Use mean pooling of node embeddings as global context in decoder (0=off, 1=on, default: 0)')
+
+# Multi-token ROI mode: represent each node's ROI as multiple spatial tokens for richer information
+parser.add_argument('--basemap_roi_multi_tokens', type=int, default=0,
+                    help='Enable multi-token ROI mode: each node ROI becomes multiple spatial tokens (0=off, 1=on, default: 0)')
+parser.add_argument('--use_roi_scale_embed', type=int, default=1,
+                    help='Add learnable scale embedding to distinguish tokens from different ROI scales (0=off, 1=on, default: 1)')
+parser.add_argument('--roi_read_twice', type=int, default=0,
+                    help='Read ROI tokens twice per layer for iterative refinement (0=off, 1=on, default: 0)')
+parser.add_argument('--basemap_roi_token_grid', type=int, default=3,
+                    help='Grid size for multi-token ROI in flat mode (e.g., 3 means 3x3=9 tokens per scale, default: 3)')
+
+# Script path for saving the training script to result folder
+parser.add_argument('--script_path', type=str, default=None,
+                    help='Path to the bash script that launched this training (will be copied to result/src/)')
 
 args = parser.parse_args()
 
@@ -334,6 +396,7 @@ sys.path.insert(0, "../..")  # for utils
 # import
 import logging
 from utils.utils import create_logger, copy_all_src, get_result_folder
+import shutil
 import math
 import torch
 import numpy as np
@@ -388,15 +451,22 @@ if args.split_strategy == 'random_per_city':
 else:
     # Fixed split strategy (use train_folders / test_folders)
     train_folder_indices = parse_folder_range(args.train_folders)
+    test_folder_indices = parse_folder_range(args.test_folders)
     DATASETS = build_datasets_from_regions(
         dataset_root=args.dataset_root,
         regions=selected_regions,
         folder_indices=train_folder_indices
     )
-    TEST_DATASETS = None  # Will be built separately if needed
+    # Build TEST_DATASETS from test_folders for validation on unseen locations
+    TEST_DATASETS = build_datasets_from_regions(
+        dataset_root=args.dataset_root,
+        regions=selected_regions,
+        folder_indices=test_folder_indices
+    )
     print(f"  Training folders: {args.train_folders} -> {train_folder_indices}")
-    print(f"  Test folders: {args.test_folders}")
+    print(f"  Test folders: {args.test_folders} -> {test_folder_indices}")
     print(f"  Total training locations: {len(DATASETS)}")
+    print(f"  Total test locations: {len(TEST_DATASETS)}")
 
 if DATASETS:
     print(f"  Sample dataset entry: {DATASETS[0]['name']}")
@@ -433,7 +503,7 @@ env_params = {
 model_params = {
     'embedding_dim': 128,
     'sqrt_embedding_dim': 128**(1/2),
-    'encoder_layer_num': 6,
+    'encoder_layer_num': args.encoder_layer_num,
     'qkv_dim': 16,
     'head_num': 8,
     'logit_clipping': 10,
@@ -444,7 +514,7 @@ model_params = {
     'in_channels': 2 if args.use_basemap else 1,  # 2 channels with basemap, 1 without
     'patch_size': args.patch_size,
     'pixel_density': args.pixel_density,  # 56 for 256x256, 10 for 48x48  todo: import params  origin: 56
-    'fusion_layer_num': 3,
+    'fusion_layer_num': args.fusion_layer_num,
     'bn_num': 10,
     'bn_img_num': 10,
 
@@ -453,6 +523,8 @@ model_params = {
     'use_edge_bias': bool(args.use_edge_bias),  # 禁用edge_bias，避免干扰RL决策
     'edge_head_hidden_dim': 256,
     'edge_head_use_euclid': True,
+    'edge_head_use_roi': bool(args.edge_head_use_roi),
+    'edge_head_roi_dim': args.edge_head_roi_dim,
     'edge_bias_alpha': 1.0,
     'edge_bias_clip': 5.0,
     
@@ -532,6 +604,8 @@ model_params.update({
     "global_pool": args.global_pool,                 # "mean", "max", or "mean_max"
     "global_roi_embed": args.global_roi_embed,       # Separate embed mode for global (flat/cnn/stats)
     "global_roi_cnn_pool_size": args.global_roi_cnn_pool_size,  # CNN pool size for global
+    "global_use_point_channel": bool(args.global_use_point_channel),  # Include point channel in global tokens
+    "share_local_global_cnn": bool(args.share_local_global_cnn),  # Share CNN conv layers
 
     # Common basemap parameters
     "basemap_channel_start": args.basemap_channel_start,
@@ -540,7 +614,36 @@ model_params.update({
     "global_smooth_kernel": args.global_smooth_kernel,  # Separate smooth for global tokens (1=no smooth)
     "basemap_roi_cnn_pool_size": args.basemap_roi_cnn_pool_size,  # CNN pooling size (4 retains more spatial info)
     "basemap_node_hidden_dim": args.basemap_node_hidden_dim,
+    "basemap_roi_boundary_aware": bool(args.basemap_roi_boundary_aware),  # Boundary-aware ROI sampling
     "use_basemap_gate": bool(args.use_basemap_gate),  # Gate for adaptive basemap feature injection
+    "use_initial_fusion": bool(args.use_initial_fusion),  # Enable initial fusion (0=only per-layer injection)
+    
+    # Enhanced image-graph fusion parameters
+    "local_use_point_channel": bool(args.local_use_point_channel),  # Local ROI includes point channel
+    "use_img_layers_when_node_basemap": bool(args.use_img_layers_when_node_basemap),  # Run img layers in node-basemap mode
+    "roi_inject_each_layer": bool(args.roi_inject_each_layer),  # Per-layer ROI injection
+    "roi_inject_init": args.roi_inject_init,  # Initial alpha for per-layer injection
+    
+    # NEW: Local ROI as independent img-stream tokens (modality separation)
+    "local_roi_as_img_tokens": bool(args.local_roi_as_img_tokens),  # Treat local ROI as img-stream tokens
+    "local_roi_in_fusion": bool(args.local_roi_in_fusion),          # If False: local ROI only for edge head
+    "local_roi_add_pos": bool(args.local_roi_add_pos),  # Position embedding for node-ROI alignment
+    "local_roi_add_type": bool(args.local_roi_add_type),  # Type embedding for local vs global distinction
+    
+    # ROI-Node Fusion: fuse node features with ROI before fusion layers
+    "roi_node_fusion_mode": args.roi_node_fusion_mode,  # 'none' or 'concat_linear_residual'
+    "roi_node_fusion_alpha_init": args.roi_node_fusion_alpha_init,  # Initial alpha for fusion residual
+    "roi_node_fusion_use_refined": bool(args.roi_node_fusion_use_refined),  # Use refined ROI from out_img[:,:N]
+    
+    # Ablation: No Global Image Mode
+    "encoder_drop_img_tokens": bool(args.encoder_drop_img_tokens),  # Drop img tokens from encoder output
+    "use_mean_pool_global_context": bool(args.use_mean_pool_global_context),  # Use mean pooling as global context
+    
+    # Multi-token ROI mode parameters
+    "basemap_roi_multi_tokens": bool(args.basemap_roi_multi_tokens),  # Enable multi-token ROI mode
+    "use_roi_scale_embed": bool(args.use_roi_scale_embed),  # Scale embedding for multi-scale tokens
+    "roi_read_twice": bool(args.roi_read_twice),  # Read ROI twice per layer
+    "basemap_roi_token_grid": args.basemap_roi_token_grid,  # Grid size for flat mode multi-token
 })
 
 
@@ -587,6 +690,7 @@ trainer_params = {
     # Optimality gap validation settings
     'validation_interval': args.validation_interval,  # Validate every N epochs (set to 0 to disable)
     'validation_batch_size': 64,  # Batch size for validation
+    'validation_datasets': TEST_DATASETS,  # Use held-out test locations for validation (unseen satellite images)
     
     # Edge-aware multi-task training (roadnet supervision)
     'edge_pretrain': {
@@ -602,7 +706,7 @@ trainer_params = {
     'edge_ranking': {
         'enable': bool(args.edge_rank_enable),
         'weight': args.edge_rank_weight,
-        'euclid_topk': 5,
+        'euclid_topk': 10,
         'margin': 0.5,
         'unreachable_threshold': None,
         'eps': 1e-6,
@@ -754,6 +858,16 @@ def main():
                       trainer_params=trainer_params)
 
     copy_all_src(trainer.result_folder)
+    
+    # Copy the bash script that launched this training (if provided)
+    if args.script_path and os.path.exists(args.script_path):
+        src_dir = os.path.join(trainer.result_folder, 'src')
+        if not os.path.exists(src_dir):
+            os.makedirs(src_dir)
+        script_name = os.path.basename(args.script_path)
+        dst_path = os.path.join(src_dir, script_name)
+        shutil.copy(args.script_path, dst_path)
+        logging.getLogger('root').info(f'Copied training script: {script_name} -> {dst_path}')
 
     trainer.run()
 

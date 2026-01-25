@@ -82,8 +82,11 @@ DEFAULT_CONFIG = {
 # 模型配置
 MODEL_CONFIGS = {
     # Baseline: 无 basemap
+    # Baseline 配置 (无basemap)
+    # 与 train_n20_single_obj_baseline.sh 参数保持一致 (20260122 模型, adaptive_patch_size=1)
+    # 注意: adaptive_patch_size 会自动计算 patch_size=42 (target_patches_per_dim=6, img_size=252)
     'no_basemap': {
-        'name': 'No Basemap (黑点白底)',
+        'name': 'No Basemap (黑点白底 1x1 baseline)',
         'use_basemap': False,
         'in_channels': 1,
         'point_style': 'black_on_white',
@@ -91,12 +94,19 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'none',
         'basemap_norm_clip': None,
         'use_edge_head': False,
-        'patch_size': 48,
-        'pixel_density': 28,  # 从训练日志获取
+        'use_edge_bias': False,
+        'patch_size': 42,  # adaptive: 252 / 6 = 42
+        'pixel_density': 56,  # 与 basemap 模型一致
+        # 以下模块全部禁用
+        'use_node_basemap': False,
+        'use_global_tokens': False,
+        'use_basemap_gate': False,
     },
-    # With basemap: 白点黑底 + 3x3膨胀 + zscore (旧版本，简单配置)
+    # With basemap: 白点黑底 + 3x3膨胀 + zscore + Node ROI + Global Tokens
+    # 与 train_n20_single_obj.sh 参数保持一致 (20260122 模型, adaptive_patch_size=1)
+    # 注意: adaptive_patch_size 会自动计算 patch_size=42 (target_patches_per_dim=6, img_size=252)
     'basemap': {
-        'name': 'Basemap (白点黑底 3x3)',
+        'name': 'Basemap (白点黑底 3x3 + Node ROI + Global Tokens)',
         'use_basemap': True,
         'in_channels': 2,
         'point_style': 'white_on_black',
@@ -104,8 +114,33 @@ MODEL_CONFIGS = {
         'basemap_normalize': 'zscore',
         'basemap_norm_clip': 3.0,
         'use_edge_head': True,
-        'patch_size': 48,
+        'use_edge_bias': False,
+        'patch_size': 42,  # adaptive: 252 / 6 = 42
         'pixel_density': 56,
+        # Node Basemap (方案A) 参数 - 与 train_n20_single_obj.sh 一致
+        'use_node_basemap': True,
+        'basemap_roi_embed': 'cnn',
+        'basemap_roi_k': 43,
+        'basemap_roi_ds': 16,
+        'basemap_scales': (1, 2),
+        'basemap_scales_fuse': 'concat_linear',
+        'basemap_roi_cnn_pool_size': 4,
+        'basemap_node_hidden_dim': 128,
+        'use_basemap_gate': True,
+        # Global Tokens (方案B) 参数 - 与 train_n20_single_obj.sh 一致
+        'use_global_tokens': True,
+        'global_pool_hw': (144, 144),
+        'global_grid': (3, 3),
+        'global_patch_ds': 16,
+        'global_pool': 'mean_max',
+        'global_roi_embed': 'cnn',
+        'global_roi_cnn_pool_size': 4,
+        'global_use_point_channel': True,
+        # 通用 basemap 参数
+        'basemap_channel_start': 1,
+        'basemap_dropout_p': 0.0,
+        'basemap_smooth_kernel': 3,
+        'global_smooth_kernel': 3,
     },
     # Gate消融实验 with_gate: 启用门控机制 (20260122训练的模型)
     'with_gate': {
@@ -138,6 +173,7 @@ MODEL_CONFIGS = {
         'global_pool': 'mean_max',
         'global_roi_embed': 'cnn',
         'global_roi_cnn_pool_size': 4,
+        'global_use_point_channel': True,  # 让global tokens看到节点分布
         # 通用 basemap 参数
         'basemap_channel_start': 1,
         'basemap_dropout_p': 0.0,
@@ -175,11 +211,56 @@ MODEL_CONFIGS = {
         'global_pool': 'mean_max',
         'global_roi_embed': 'cnn',
         'global_roi_cnn_pool_size': 4,
+        'global_use_point_channel': True,  # 让global tokens看到节点分布
         # 通用 basemap 参数
         'basemap_channel_start': 1,
         'basemap_dropout_p': 0.0,
         'basemap_smooth_kernel': 3,
         'global_smooth_kernel': 3,
+    },
+    # 20260123 模型: scale(2,4) + pretrain50 + rank10.0 + roi_inject_each_layer
+    # 与 with_gate 类似，但 basemap_scales 不同，且增加了 roi_inject_each_layer 等增强融合参数
+    'scale24_pretrain50': {
+        'name': 'Scale(2,4) + Pretrain50 + Rank10 (20260123 Model)',
+        'use_basemap': True,
+        'in_channels': 2,
+        'point_style': 'white_on_black',
+        'point_dilation': '3x3',
+        'basemap_normalize': 'zscore',
+        'basemap_norm_clip': 3.0,
+        'use_edge_head': True,
+        'use_edge_bias': False,
+        'patch_size': 42,
+        'pixel_density': 56,
+        # Node Basemap (方案A) 参数 - 与 20260123 训练一致
+        'use_node_basemap': True,
+        'basemap_roi_embed': 'cnn',
+        'basemap_roi_k': 43,
+        'basemap_roi_ds': 16,
+        'basemap_scales': (2, 4),  # 关键: 与 20260122 模型不同
+        'basemap_scales_fuse': 'concat_linear',
+        'basemap_roi_cnn_pool_size': 4,
+        'basemap_node_hidden_dim': 128,
+        'use_basemap_gate': True,
+        # Global Tokens (方案B) 参数
+        'use_global_tokens': True,
+        'global_pool_hw': (144, 144),
+        'global_grid': (3, 3),
+        'global_patch_ds': 16,
+        'global_pool': 'mean_max',
+        'global_roi_embed': 'cnn',
+        'global_roi_cnn_pool_size': 4,
+        'global_use_point_channel': True,
+        # 通用 basemap 参数
+        'basemap_channel_start': 1,
+        'basemap_dropout_p': 0.0,
+        'basemap_smooth_kernel': 3,
+        'global_smooth_kernel': 3,
+        # 增强融合参数 (20260123 新增)
+        'local_use_point_channel': True,
+        'use_img_layers_when_node_basemap': True,
+        'roi_inject_each_layer': True,
+        'roi_inject_init': 0.1,
     },
 }
 
@@ -384,6 +465,19 @@ def get_params(config):
         model_params['global_roi_embed'] = config.get('global_roi_embed', 'cnn')
         model_params['global_roi_cnn_pool_size'] = config.get('global_roi_cnn_pool_size', 4)
         model_params['global_smooth_kernel'] = config.get('global_smooth_kernel', 3)
+        model_params['global_use_point_channel'] = config.get('global_use_point_channel', True)
+    
+    # ================================================================
+    # 增强融合参数 (20260123 新增)
+    # ================================================================
+    if config.get('local_use_point_channel') is not None:
+        model_params['local_use_point_channel'] = config.get('local_use_point_channel', True)
+    if config.get('use_img_layers_when_node_basemap') is not None:
+        model_params['use_img_layers_when_node_basemap'] = config.get('use_img_layers_when_node_basemap', True)
+    if config.get('roi_inject_each_layer') is not None:
+        model_params['roi_inject_each_layer'] = config.get('roi_inject_each_layer', True)
+    if config.get('roi_inject_init') is not None:
+        model_params['roi_inject_init'] = config.get('roi_inject_init', 0.1)
     
     return env_params, model_params
 
@@ -591,7 +685,9 @@ def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basema
                             # 对于不在 topk 中的边，使用一个较大的默认值
                             B, N, k = edge_pred.shape
                             # 创建完整矩阵，初始化为较大值（表示较大的 detour）
-                            full_edge_pred = torch.zeros(B, N, N, device=device)
+                            # 使用 edge_pred.max() + 1.0 确保未预测的边被视为"很差"
+                            default_fill = (edge_pred.max().detach() + 1.0).item()
+                            full_edge_pred = torch.full((B, N, N), fill_value=default_fill, device=device)
                             # 将稀疏预测值填入对应位置
                             sparse_idx = model.sparse_topk_idx  # (B, N, k)
                             batch_idx_sparse = torch.arange(B, device=device)[:, None, None].expand(B, N, k)
@@ -669,6 +765,188 @@ def print_results(results, model_name):
 
 
 ##########################################################################################
+# Additional Utilities for Train/Test Split Testing
+##########################################################################################
+
+# 20260122 模型训练时的实际划分 (random_per_city策略生成)
+# 每个城市在训练时随机选取了1个位置作为测试集
+TRAIN_SPLIT_20260122 = {
+    'hangzhou': {'train': [0,1,3,4,5,6,7,8,9,10,11,12,13,14,15], 'test': [2]},
+    'shanghai': {'train': [0,2,3,4,5,6,7,8,9,10,11,12,13,14,15], 'test': [1]},
+    'chongqing': {'train': [0,1,2,3,4,5,6,7,9,10,11,12,13,14,15], 'test': [8]},
+    'chengdu': {'train': [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], 'test': [0]},
+    'xian': {'train': [0,1,2,3,4,5,6,7,8,9,10,11,13,14,15], 'test': [12]},
+    'shenyang': {'train': [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14], 'test': [15]},
+}
+
+# 20260123 模型训练时的实际划分 (random_per_city策略, seed=42)
+# 从训练日志提取: scale(2,4) + pretrain50 + rank10.0 模型
+TRAIN_SPLIT_20260123 = {
+    'hangzhou': {'train': [0,1,2,4,5,6,7,8,9,10,11,12,13,14,15], 'test': [3]},
+    'shanghai': {'train': [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], 'test': [0]},
+    'chongqing': {'train': [0,1,2,3,4,5,6,7,9,10,11,12,13,14,15], 'test': [8]},
+    'chengdu': {'train': [0,1,2,3,4,5,6,8,9,10,11,12,13,14,15], 'test': [7]},
+    'xian': {'train': [0,1,2,3,4,5,6,8,9,10,11,12,13,14,15], 'test': [7]},
+    'shenyang': {'train': [0,1,2,3,5,6,7,8,9,10,11,12,13,14,15], 'test': [4]},
+}
+
+
+def build_datasets_with_split(dataset_root, regions, split_info, split_type='all'):
+    """
+    根据训练/测试划分信息构建数据集列表
+    
+    Args:
+        dataset_root: 数据集根目录
+        regions: 区域列表 (如 ['hangzhou', 'shanghai', ...])
+        split_info: 划分信息字典 (如 TRAIN_SPLIT_20260122)
+        split_type: 'train', 'test', 或 'all'
+    
+    Returns:
+        datasets_list: 数据集列表
+        split_labels: 每个数据集对应的标签 ('train' 或 'test')
+    """
+    datasets = []
+    split_labels = []
+    
+    for region_name in regions:
+        region_coord = REGION_MAPPING.get(region_name.lower())
+        if not region_coord:
+            print(f"Warning: Unknown region: {region_name}")
+            continue
+        
+        region_path = os.path.join(dataset_root, region_coord)
+        if not os.path.exists(region_path):
+            print(f"Warning: Region path not found: {region_path}")
+            continue
+        
+        # 获取该城市的划分信息
+        city_split = split_info.get(region_name.lower(), {})
+        train_folders = city_split.get('train', list(range(16)))
+        test_folders = city_split.get('test', [])
+        
+        # 根据 split_type 选择要加载的文件夹
+        if split_type == 'train':
+            target_folders = train_folders
+        elif split_type == 'test':
+            target_folders = test_folders
+        else:  # 'all'
+            target_folders = list(range(16))
+        
+        subfolders = sorted(glob.glob(os.path.join(region_path, '*_*_*_*')))
+        
+        for subfolder in subfolders:
+            folder_name = os.path.basename(subfolder)
+            try:
+                folder_idx = int(folder_name.split('_')[0])
+            except (ValueError, IndexError):
+                continue
+            
+            if folder_idx not in target_folders:
+                continue
+            
+            npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
+            
+            if not npz_files or not basemap_files:
+                continue
+            
+            parts = folder_name.split('_')
+            loc_name = f"loc_{parts[1]}_{parts[2]}" if len(parts) >= 3 else folder_name
+            
+            datasets.append({
+                'name': f'{region_name}_{loc_name}',
+                'npz_path': npz_files[0],
+                'basemap_path': basemap_files[0],
+                'region': region_coord,
+                'folder_idx': folder_idx,
+            })
+            
+            # 标记是训练集还是测试集
+            if folder_idx in test_folders:
+                split_labels.append('test')
+            else:
+                split_labels.append('train')
+    
+    return datasets, split_labels
+
+
+def print_results_by_split(results, split_labels, model_name):
+    """按训练/测试集分别打印评估结果"""
+    print(f"\n{'='*70}")
+    print(f" {model_name} - Results by Train/Test Split")
+    print(f"{'='*70}")
+    
+    # 分组
+    train_results = {}
+    test_results = {}
+    
+    dataset_names = list(results.keys())
+    for i, name in enumerate(dataset_names):
+        label = split_labels[i] if i < len(split_labels) else 'unknown'
+        if label == 'train':
+            train_results[name] = results[name]
+        else:
+            test_results[name] = results[name]
+    
+    # 打印训练集结果
+    if train_results:
+        print(f"\n{'─'*70}")
+        print(f" SEEN LOCATIONS (训练时见过的卫星图)")
+        print(f"{'─'*70}")
+        train_gaps = []
+        train_model_dists = []
+        train_opt_dists = []
+        for name, m in train_results.items():
+            print(f"  {name}: Gap {m['gap_mean']:.2f}% ± {m['gap_std']:.2f}% (n={m['num_samples']})")
+            train_gaps.extend(m['gaps'].tolist())
+            train_model_dists.append(m['model_dist_mean'] * m['num_samples'])
+            train_opt_dists.append(m['optimal_dist_mean'] * m['num_samples'])
+        train_gaps = np.array(train_gaps)
+        train_model_dist_avg = sum(train_model_dists) / len(train_gaps)
+        train_opt_dist_avg = sum(train_opt_dists) / len(train_gaps)
+        print(f"\n  >> SEEN Overall: {np.mean(train_gaps):.2f}% ± {np.std(train_gaps):.2f}% ({len(train_gaps)} samples)")
+        print(f"  >> Model Dist: {train_model_dist_avg:.4f}, Optimal Dist: {train_opt_dist_avg:.4f}")
+    
+    # 打印测试集结果
+    if test_results:
+        print(f"\n{'─'*70}")
+        print(f" UNSEEN LOCATIONS (训练时未见过的卫星图)")
+        print(f"{'─'*70}")
+        test_gaps = []
+        test_model_dists = []
+        test_opt_dists = []
+        for name, m in test_results.items():
+            print(f"  {name}: Gap {m['gap_mean']:.2f}% ± {m['gap_std']:.2f}% (n={m['num_samples']})")
+            test_gaps.extend(m['gaps'].tolist())
+            test_model_dists.append(m['model_dist_mean'] * m['num_samples'])
+            test_opt_dists.append(m['optimal_dist_mean'] * m['num_samples'])
+        test_gaps = np.array(test_gaps)
+        test_model_dist_avg = sum(test_model_dists) / len(test_gaps)
+        test_opt_dist_avg = sum(test_opt_dists) / len(test_gaps)
+        print(f"\n  >> UNSEEN Overall: {np.mean(test_gaps):.2f}% ± {np.std(test_gaps):.2f}% ({len(test_gaps)} samples)")
+        print(f"  >> Model Dist: {test_model_dist_avg:.4f}, Optimal Dist: {test_opt_dist_avg:.4f}")
+    
+    # 总体结果
+    all_gaps = []
+    all_model_dists = []
+    all_opt_dists = []
+    for m in results.values():
+        all_gaps.extend(m['gaps'].tolist())
+        all_model_dists.append(m['model_dist_mean'] * m['num_samples'])
+        all_opt_dists.append(m['optimal_dist_mean'] * m['num_samples'])
+    all_gaps = np.array(all_gaps)
+    all_model_dist_avg = sum(all_model_dists) / len(all_gaps)
+    all_opt_dist_avg = sum(all_opt_dists) / len(all_gaps)
+    
+    print(f"\n{'='*70}")
+    print(f" TOTAL Overall: {np.mean(all_gaps):.2f}% ± {np.std(all_gaps):.2f}% ({len(all_gaps)} samples)")
+    print(f" Model Dist: {all_model_dist_avg:.4f}, Optimal Dist: {all_opt_dist_avg:.4f}")
+    print(f"{'='*70}")
+    
+    return np.mean(all_gaps)
+
+
+##########################################################################################
 # Main
 ##########################################################################################
 
@@ -678,19 +956,27 @@ def main():
     # 核心参数
     parser.add_argument('--checkpoint', type=str, required=True, help='Model checkpoint path')
     parser.add_argument('--config', type=str, default=None, 
-                        choices=['no_basemap', 'basemap', 'with_gate', 'without_gate'],
-                        help='Model config (auto-detect if not specified): no_basemap, basemap, with_gate, without_gate')
+                        choices=['no_basemap', 'basemap', 'with_gate', 'without_gate', 'scale24_pretrain50'],
+                        help='Model config (auto-detect if not specified): no_basemap, basemap, with_gate, without_gate, scale24_pretrain50')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device (-1 for CPU)')
     
     # 数据集参数 (使用默认值)
     parser.add_argument('--regions', type=str, default=DEFAULT_CONFIG['regions'],
                         help='Regions to test')
     parser.add_argument('--test_folders', type=str, default=DEFAULT_CONFIG['test_folders'],
-                        help='Test folder indices')
+                        help='Test folder indices (used when --split_mode is not set)')
     parser.add_argument('--dataset_root', type=str, default=DEFAULT_CONFIG['dataset_root'],
                         help='Dataset root directory')
     parser.add_argument('--batch_size', type=int, default=DEFAULT_CONFIG['batch_size'],
                         help='Batch size')
+    
+    # 新增: 按训练/测试划分模式
+    parser.add_argument('--split_mode', type=str, default=None,
+                        choices=['20260122', '20260123', 'all_with_split'],
+                        help='Split mode for testing: '
+                             '20260122 (use the exact train/test split from 20260122 model), '
+                             '20260123 (use the exact train/test split from 20260123 scale24_pretrain50 model), '
+                             'all_with_split (test all locations and show results separately)')
     
     # POMO解选择方法
     parser.add_argument('--selection', type=str, default='euclidean',
@@ -710,6 +996,9 @@ def main():
             config_name = 'no_basemap'
         elif 'without_gate' in checkpoint_lower:
             config_name = 'without_gate'
+        elif 'pretrain50ep' in checkpoint_lower or 'rank10.0' in checkpoint_lower:
+            # 20260123 模型: scale(2,4) + pretrain50 + rank10.0
+            config_name = 'scale24_pretrain50'
         elif 'with_gate' in checkpoint_lower or 'aux_rank' in checkpoint_lower:
             # aux_rank 是 20260122 with_gate 模型的标志
             config_name = 'with_gate'
@@ -740,17 +1029,45 @@ def main():
     print(f"  point_style: {config['point_style']}")
     print(f"  patch_size: {config['patch_size']}, pixel_density: {config['pixel_density']}")
     print(f"Regions: {args.regions}")
-    print(f"Test folders: {args.test_folders}")
-    print(f"POMO Selection: {args.selection}")
     
     # 构建数据集
     script_dir = os.path.dirname(os.path.abspath(__file__))
     dataset_root = os.path.normpath(os.path.join(script_dir, args.dataset_root))
-    selected_regions = get_selected_regions(args.regions)
-    test_folders = parse_folder_range(args.test_folders)
     
-    datasets_list = build_datasets_from_regions(dataset_root, selected_regions, test_folders)
-    print(f"Test locations: {len(datasets_list)}")
+    # 解析区域名称
+    region_names = [r.strip().lower() for r in args.regions.split(',')]
+    
+    # 根据 split_mode 选择构建数据集的方式
+    split_labels = None
+    if args.split_mode in ['20260122', '20260123', 'all_with_split']:
+        # 选择对应的划分信息
+        if args.split_mode == '20260123':
+            split_info = TRAIN_SPLIT_20260123
+            split_desc = "20260123 model's train/test split (scale24_pretrain50, seed=42)"
+        else:
+            split_info = TRAIN_SPLIT_20260122
+            split_desc = "20260122 model's train/test split (random_per_city)"
+        
+        # 使用模型的划分信息，测试所有位置
+        print(f"Split mode: {args.split_mode}")
+        print(f"  Using {split_desc}:")
+        for city, split in split_info.items():
+            if city in region_names:
+                print(f"    {city}: train={len(split['train'])} locations, test={split['test']}")
+        
+        datasets_list, split_labels = build_datasets_with_split(
+            dataset_root, region_names, split_info, split_type='all'
+        )
+        print(f"Test locations: {len(datasets_list)} (train: {split_labels.count('train')}, test: {split_labels.count('test')})")
+    else:
+        # 使用原来的方式
+        print(f"Test folders: {args.test_folders}")
+        selected_regions = get_selected_regions(args.regions)
+        test_folders = parse_folder_range(args.test_folders)
+        datasets_list = build_datasets_from_regions(dataset_root, selected_regions, test_folders)
+        print(f"Test locations: {len(datasets_list)}")
+    
+    print(f"POMO Selection: {args.selection}")
     
     if not datasets_list:
         print("Error: No datasets found!")
@@ -782,7 +1099,11 @@ def main():
                              selection_method=args.selection)
     
     # 打印结果
-    print_results(results, config['name'])
+    if split_labels is not None:
+        # 按训练/测试集分别展示结果
+        print_results_by_split(results, split_labels, config['name'])
+    else:
+        print_results(results, config['name'])
 
 
 if __name__ == "__main__":
