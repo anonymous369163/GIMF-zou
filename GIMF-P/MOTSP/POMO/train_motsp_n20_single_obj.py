@@ -282,7 +282,10 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
                 continue
             
             # Find npz and basemap files (use npz_suffix to match correct file)
+            # Support both old format (distance_dataset_train_*) and new format (distance_dataset_all_*)
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
+            if not npz_files:
+                npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
             basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:
@@ -361,7 +364,10 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
             except (ValueError, IndexError):
                 continue
             
+            # Support both old format (distance_dataset_train_*) and new format (distance_dataset_all_*)
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
+            if not npz_files:
+                npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
             basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:

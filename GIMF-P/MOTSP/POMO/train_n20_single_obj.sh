@@ -66,6 +66,11 @@ fi
 # Basic settings
 GPU=${1:-0}                     # GPU device number
 
+# Dataset root directory - 数据集根目录
+# Gen_dataset: 旧数据集 (8个城市)
+# Gen_dataset_V1/Gen_dataset: 新数据集 (29个城市)
+DATASET_ROOT="../../../MMDataset/Gen_dataset_V1/Gen_dataset"
+
 # Dataset settings - 选择训练地区
 # Available: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all
 # Default: 6个城市 (排除拉萨和鹤岗，因为路网结构差异较大)
@@ -298,6 +303,7 @@ echo "=============================================="
 echo "GPU Device: $GPU"
 echo ""
 echo "Dataset Configuration:"
+echo "  - dataset_root: $DATASET_ROOT"
 echo "  - regions: $REGIONS"
 echo "  - train_folders: $TRAIN_FOLDERS"
 echo "  - test_folders: $TEST_FOLDERS"
@@ -418,6 +424,7 @@ fi
 
 CMD="python train_motsp_n20_single_obj.py \
     --gpu $GPU \
+    --dataset_root $DATASET_ROOT \
     --regions $REGIONS \
     --train_folders $TRAIN_FOLDERS \
     --test_folders $TEST_FOLDERS \

@@ -317,7 +317,10 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
             if folder_idx not in folder_indices:
                 continue
             
+            # Support both old format (distance_dataset_train_*) and new format (distance_dataset_all_*)
             npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            if not npz_files:
+                npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_all_*.npz'))
             basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:
@@ -367,15 +370,18 @@ def load_test_data(datasets_list):
             }
             print(f'Loaded {len(sample_indices)} samples for {name} (exact DP)')
         else:
-            # 使用 OR-Tools 解
-            num_samples = len(src_data['tsp_obj_norm'])
+            # 使用 OR-Tools/Gurobi 解
+            # Support both old field names (tsp_obj_norm) and new field names (tsp_obj_norm_undirected)
+            obj_key = 'tsp_obj_norm' if 'tsp_obj_norm' in src_data.files else 'tsp_obj_norm_undirected'
+            route_key = 'tsp_route_idx' if 'tsp_route_idx' in src_data.files else 'tsp_route_idx_undirected'
+            num_samples = len(src_data[obj_key])
             sample_indices = np.arange(num_samples)
             optimal_data[name] = {
                 'sample_indices': sample_indices,
-                'optimal_tours': src_data['tsp_route_idx'][:, :-1],
-                'optimal_distances_norm': src_data['tsp_obj_norm'],
+                'optimal_tours': src_data[route_key][:, :-1],
+                'optimal_distances_norm': src_data[obj_key],
             }
-            print(f'Loaded {len(sample_indices)} samples for {name} (OR-Tools)')
+            print(f'Loaded {len(sample_indices)} samples for {name} (using {obj_key})')
         
         source_data[name] = {
             'matched_node_norm': src_data['matched_node_norm'][sample_indices],
@@ -844,7 +850,10 @@ def build_datasets_with_split(dataset_root, regions, split_info, split_type='all
             if folder_idx not in target_folders:
                 continue
             
+            # Support both old format (distance_dataset_train_*) and new format (distance_dataset_all_*)
             npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            if not npz_files:
+                npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_all_*.npz'))
             basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:

@@ -67,16 +67,19 @@ class OptimalSolutionValidator:
                     'optimal_distances_norm': opt_data['optimal_distances_norm'],
                 }
                 logger.info(f'Loaded {len(sample_indices)} exact DP optimal solutions for {name}')
-            elif 'tsp_obj_norm' in src_data.files:
-                # Fallback to OR-Tools solutions embedded in dataset
-                num_samples = len(src_data['tsp_obj_norm'])
+            elif 'tsp_obj_norm' in src_data.files or 'tsp_obj_norm_undirected' in src_data.files:
+                # Fallback to OR-Tools/Gurobi solutions embedded in dataset
+                # Support both old field names (tsp_obj_norm) and new field names (tsp_obj_norm_undirected)
+                obj_key = 'tsp_obj_norm' if 'tsp_obj_norm' in src_data.files else 'tsp_obj_norm_undirected'
+                route_key = 'tsp_route_idx' if 'tsp_route_idx' in src_data.files else 'tsp_route_idx_undirected'
+                num_samples = len(src_data[obj_key])
                 sample_indices = np.arange(num_samples)
                 self.optimal_data[name] = {
                     'sample_indices': sample_indices,
-                    'optimal_tours': src_data['tsp_route_idx'][:, :-1] if 'tsp_route_idx' in src_data.files else None,
-                    'optimal_distances_norm': src_data['tsp_obj_norm'],
+                    'optimal_tours': src_data[route_key][:, :-1] if route_key in src_data.files else None,
+                    'optimal_distances_norm': src_data[obj_key],
                 }
-                logger.info(f'Loaded {num_samples} OR-Tools optimal solutions for {name}')
+                logger.info(f'Loaded {num_samples} optimal solutions for {name} (using {obj_key})')
             else:
                 logger.warning(f'No optimal solution available for {name}, skipping')
                 continue
