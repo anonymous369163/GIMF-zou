@@ -39,7 +39,6 @@ SatDINO/SatDINO-main/satdino_feats.npy
 SatDINO/SatDINO-main/satdino_labels.npy
 SatDINO/SatDINO-main/satdino_paths.txt
 SatDINO/SatDINO-main/dataset_stats_cache.json
-MMDataset/compare_datasets.py
 MMDataset/comparison_report.txt
 MMDataset/Gen_dataset_n20_50.zip
 MMDataset/MDDM_code_backup.zip
