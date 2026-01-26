@@ -7,11 +7,13 @@
 """
 
 import os
+import json
+import hashlib
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 from sklearn.cluster import KMeans
-from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score, accuracy_score
+from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score, accuracy_score, confusion_matrix, classification_report
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import normalize
 from sklearn.linear_model import LogisticRegression
@@ -35,6 +37,58 @@ from load_model import (
     estimate_mean_std,
     extract_features
 )
+
+
+def compute_dataset_fingerprint(tif_paths: list) -> str:
+    """
+    计算数据集的指纹（用于检测数据集是否发生变化）
+    基于：文件数量 + 排序后的文件路径列表的 hash
+    """
+    sorted_paths = sorted(tif_paths)
+    content = f"{len(sorted_paths)}:" + "\n".join(sorted_paths)
+    return hashlib.md5(content.encode()).hexdigest()
+
+
+def load_cached_stats(cache_path: str, current_fingerprint: str):
+    """
+    加载缓存的 mean/std 统计量
+    返回 (mean, std) 或 None（如果缓存不存在或指纹不匹配）
+    """
+    if not os.path.exists(cache_path):
+        return None
+    
+    try:
+        with open(cache_path, 'r') as f:
+            cache = json.load(f)
+        
+        if cache.get('fingerprint') != current_fingerprint:
+            print("[INFO] Dataset changed, cached stats invalid")
+            return None
+        
+        mean = cache['mean']
+        std = cache['std']
+        print(f"[INFO] Loaded cached stats (fingerprint: {current_fingerprint[:8]}...)")
+        return mean, std
+    except Exception as e:
+        print(f"[WARN] Failed to load cache: {e}")
+        return None
+
+
+def save_stats_cache(cache_path: str, fingerprint: str, mean: list, std: list):
+    """
+    保存 mean/std 统计量到缓存文件
+    """
+    cache = {
+        'fingerprint': fingerprint,
+        'mean': mean,
+        'std': std
+    }
+    try:
+        with open(cache_path, 'w') as f:
+            json.dump(cache, f, indent=2)
+        print(f"[INFO] Saved stats cache to {cache_path}")
+    except Exception as e:
+        print(f"[WARN] Failed to save cache: {e}")
 
 
 def get_city_label_from_path(path: str) -> str:
@@ -199,22 +253,38 @@ def main():
         count = city_labels.count(city)
         print(f"  - {city}: {count} images")
     
-    # 构建数据集（先用于估计 mean/std）
-    stats_transform = transforms.Compose([
-        transforms.Resize(256, antialias=True),
-        transforms.CenterCrop(224),
-    ])
-    ds_for_stats = TifFolderDataset(tif_paths, transform=stats_transform)
+    # ========== 计算数据集指纹，检查缓存 ==========
+    dataset_fingerprint = compute_dataset_fingerprint(tif_paths)
+    stats_cache_path = os.path.join(script_dir, "dataset_stats_cache.json")
     
-    print("\n[INFO] Estimating mean/std...")
-    mean, std = estimate_mean_std(
-        ds_for_stats,
-        batch_size=32,
-        num_workers=4,
-        max_samples=2000,
-        device=device
-    )
-    print(f"[INFO] mean={mean}, std={std}")
+    print(f"\n[INFO] Dataset fingerprint: {dataset_fingerprint[:8]}... ({len(tif_paths)} files)")
+    
+    # 尝试从缓存加载 mean/std
+    cached_stats = load_cached_stats(stats_cache_path, dataset_fingerprint)
+    
+    if cached_stats is not None:
+        mean, std = cached_stats
+        print(f"[INFO] Using cached mean={mean}, std={std}")
+    else:
+        # 构建数据集（用于估计 mean/std）
+        stats_transform = transforms.Compose([
+            transforms.Resize(256, antialias=True),
+            transforms.CenterCrop(224),
+        ])
+        ds_for_stats = TifFolderDataset(tif_paths, transform=stats_transform)
+        
+        print("[INFO] Estimating mean/std (this may take a while)...")
+        mean, std = estimate_mean_std(
+            ds_for_stats,
+            batch_size=32,
+            num_workers=4,
+            max_samples=2000,
+            device=device
+        )
+        print(f"[INFO] Estimated mean={mean}, std={std}")
+        
+        # 保存到缓存
+        save_stats_cache(stats_cache_path, dataset_fingerprint, mean, std)
     
     # 正式 transform
     tfm = transforms.Compose([
@@ -317,6 +387,9 @@ def main():
     # 使用 L2 归一化特征做线性探针（ViT 特征更适合）
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     
+    # 存储所有线性探针的配置，用于后续选择最佳模型
+    probe_configs = {}
+    
     # LogReg on raw features
     logreg_raw = LogisticRegression(max_iter=1000, random_state=42, n_jobs=-1)
     scores_logreg_raw = cross_val_score(logreg_raw, all_feats, y_true, cv=cv, scoring='accuracy')
@@ -324,6 +397,12 @@ def main():
         'Acc_mean': scores_logreg_raw.mean(),
         'Acc_std': scores_logreg_raw.std(),
         'type': 'probe'
+    }
+    probe_configs['Linear Probe (Raw)'] = {
+        'model_class': LogisticRegression,
+        'model_params': {'max_iter': 1000, 'random_state': 42, 'n_jobs': -1},
+        'features': all_feats,
+        'acc': scores_logreg_raw.mean()
     }
     print(f"  LogReg (Raw): {scores_logreg_raw.mean():.4f} ± {scores_logreg_raw.std():.4f}")
     
@@ -334,6 +413,12 @@ def main():
         'Acc_mean': scores_logreg_l2.mean(),
         'Acc_std': scores_logreg_l2.std(),
         'type': 'probe'
+    }
+    probe_configs['Linear Probe (L2)'] = {
+        'model_class': LogisticRegression,
+        'model_params': {'max_iter': 1000, 'random_state': 42, 'n_jobs': -1},
+        'features': feats_l2,
+        'acc': scores_logreg_l2.mean()
     }
     print(f"  LogReg (L2):  {scores_logreg_l2.mean():.4f} ± {scores_logreg_l2.std():.4f}")
     
@@ -346,7 +431,47 @@ def main():
         'Acc_std': scores_svm_l2.std(),
         'type': 'probe'
     }
+    probe_configs['Linear SVM (L2)'] = {
+        'model_class': LinearSVC,
+        'model_params': {'max_iter': 2000, 'random_state': 42, 'dual': 'auto'},
+        'features': feats_l2,
+        'acc': scores_svm_l2.mean()
+    }
     print(f"  LinearSVM (L2): {scores_svm_l2.mean():.4f} ± {scores_svm_l2.std():.4f}")
+    
+    # ========== 7. 训练最佳分类模型并生成预测 ==========
+    print(f"\n[INFO] Training best classifier on full dataset...")
+    
+    # 找到最佳线性探针
+    best_probe_name = max(probe_configs.keys(), key=lambda k: probe_configs[k]['acc'])
+    best_config = probe_configs[best_probe_name]
+    
+    print(f"  Best probe: {best_probe_name} (CV Acc: {best_config['acc']:.4f})")
+    
+    # 在全数据上训练最佳模型
+    best_classifier = best_config['model_class'](**best_config['model_params'])
+    best_classifier.fit(best_config['features'], y_true)
+    
+    # 生成分类预测
+    y_pred_classifier = best_classifier.predict(best_config['features'])
+    classifier_acc = accuracy_score(y_true, y_pred_classifier)
+    
+    print(f"  Full dataset training accuracy: {classifier_acc:.4f}")
+    
+    # 生成分类报告
+    print("\n" + "=" * 80)
+    print(f"Best Classifier: {best_probe_name}")
+    print("=" * 80)
+    print("\nClassification Report:")
+    print(classification_report(y_true, y_pred_classifier, target_names=unique_cities))
+    
+    # 保存分类预测结果到 results
+    results['Best Classifier'] = {
+        'name': best_probe_name,
+        'y_pred': y_pred_classifier,
+        'accuracy': classifier_acc,
+        'type': 'classifier'
+    }
     
     # ========== 打印对比结果表格 ==========
     print("\n" + "=" * 80)
@@ -359,7 +484,7 @@ def main():
     print("-" * 60)
     
     for name, res in results.items():
-        if res.get('type') != 'probe':
+        if res.get('type') not in ('probe', 'classifier'):
             print(f"{name:<30} {res['ARI']:>10.4f} {res['NMI']:>10.4f} {res['Acc']:>10.4f}")
     
     print("\n【线性探针对比 (5-fold CV)】")
@@ -376,8 +501,8 @@ def main():
     print("结果解读")
     print("=" * 80)
     
-    # 找出最佳聚类方法
-    best_cluster = max([(k, v) for k, v in results.items() if v.get('type') != 'probe'], 
+    # 找出最佳聚类方法（排除 probe 和 classifier）
+    best_cluster = max([(k, v) for k, v in results.items() if v.get('type') not in ('probe', 'classifier')], 
                        key=lambda x: x[1]['Acc'])
     best_probe = max([(k, v) for k, v in results.items() if v.get('type') == 'probe'], 
                      key=lambda x: x[1]['Acc_mean'])
@@ -412,12 +537,17 @@ def main():
     acc = best_cluster[1]['Acc']
     best_method_name = best_cluster[0]
     
+    # 获取分类器预测结果
+    y_pred_clf = results['Best Classifier']['y_pred']
+    clf_acc = results['Best Classifier']['accuracy']
+    best_clf_name = results['Best Classifier']['name']
+    
     # t-SNE 可视化 (使用 L2 归一化特征，对 ViT 特征更友好)
     print("\n[INFO] Running t-SNE for visualization (on L2 normalized features)...")
     tsne = TSNE(n_components=2, random_state=42, perplexity=min(30, len(all_feats) - 1))
     feats_2d = tsne.fit_transform(feats_l2)
     
-    # ========== 图1：主要对比图 ==========
+    # ========== 图1：聚类对比图 ==========
     fig, axes = plt.subplots(1, 2, figsize=(16, 7))
     
     # 左图：按真实城市标签着色
@@ -451,11 +581,91 @@ def main():
     print(f"\n[INFO] Visualization saved to: {output_path}")
     plt.close()
     
+    # ========== 图1b：分类结果对比图 ==========
+    fig_clf, axes_clf = plt.subplots(1, 3, figsize=(20, 6))
+    
+    # 左图：真实标签
+    ax_clf1 = axes_clf[0]
+    scatter_clf1 = ax_clf1.scatter(feats_2d[:, 0], feats_2d[:, 1], c=y_true, cmap='tab10', alpha=0.7, s=50)
+    ax_clf1.set_title("Ground Truth Labels", fontsize=14)
+    ax_clf1.set_xlabel("t-SNE Dimension 1")
+    ax_clf1.set_ylabel("t-SNE Dimension 2")
+    handles_clf1, _ = scatter_clf1.legend_elements()
+    ax_clf1.legend(handles_clf1, unique_cities, title="City", loc="best", fontsize=8)
+    
+    # 中图：分类器预测结果
+    ax_clf2 = axes_clf[1]
+    scatter_clf2 = ax_clf2.scatter(feats_2d[:, 0], feats_2d[:, 1], c=y_pred_clf, cmap='tab10', alpha=0.7, s=50)
+    ax_clf2.set_title(f"Classifier Prediction ({best_clf_name})", fontsize=14)
+    ax_clf2.set_xlabel("t-SNE Dimension 1")
+    ax_clf2.set_ylabel("t-SNE Dimension 2")
+    ax_clf2.text(0.02, 0.98, f"Accuracy: {clf_acc:.3f}", transform=ax_clf2.transAxes, fontsize=11,
+                 verticalalignment='top', bbox=dict(boxstyle='round', facecolor='lightgreen', alpha=0.5))
+    
+    # 右图：分类错误标记（正确=绿色，错误=红色）
+    ax_clf3 = axes_clf[2]
+    correct_mask = (y_true == y_pred_clf)
+    colors_correct = ['#2ecc71' if c else '#e74c3c' for c in correct_mask]
+    ax_clf3.scatter(feats_2d[:, 0], feats_2d[:, 1], c=colors_correct, alpha=0.7, s=50)
+    ax_clf3.set_title("Classification Errors (Green=Correct, Red=Wrong)", fontsize=14)
+    ax_clf3.set_xlabel("t-SNE Dimension 1")
+    ax_clf3.set_ylabel("t-SNE Dimension 2")
+    
+    n_correct = sum(correct_mask)
+    n_wrong = len(correct_mask) - n_correct
+    ax_clf3.text(0.02, 0.98, f"Correct: {n_correct}\nWrong: {n_wrong}", 
+                 transform=ax_clf3.transAxes, fontsize=11,
+                 verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    
+    plt.tight_layout()
+    
+    output_path_clf = os.path.join(script_dir, "classification_results.png")
+    plt.savefig(output_path_clf, dpi=150, bbox_inches='tight')
+    print(f"[INFO] Classification results saved to: {output_path_clf}")
+    plt.close()
+    
+    # ========== 图1c：混淆矩阵 ==========
+    fig_cm, ax_cm = plt.subplots(figsize=(10, 8))
+    
+    cm = confusion_matrix(y_true, y_pred_clf)
+    
+    # 绘制混淆矩阵
+    im = ax_cm.imshow(cm, interpolation='nearest', cmap='Blues')
+    ax_cm.figure.colorbar(im, ax=ax_cm)
+    
+    # 设置标签
+    ax_cm.set(xticks=np.arange(cm.shape[1]),
+              yticks=np.arange(cm.shape[0]),
+              xticklabels=unique_cities, 
+              yticklabels=unique_cities,
+              title=f'Confusion Matrix ({best_clf_name})\nAccuracy: {clf_acc:.4f}',
+              ylabel='True Label',
+              xlabel='Predicted Label')
+    
+    # 旋转 x 轴标签
+    plt.setp(ax_cm.get_xticklabels(), rotation=45, ha="right", rotation_mode="anchor")
+    
+    # 在格子中添加数字
+    thresh = cm.max() / 2.
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax_cm.text(j, i, format(cm[i, j], 'd'),
+                      ha="center", va="center",
+                      color="white" if cm[i, j] > thresh else "black",
+                      fontsize=10)
+    
+    plt.tight_layout()
+    
+    output_path_cm = os.path.join(script_dir, "confusion_matrix.png")
+    plt.savefig(output_path_cm, dpi=150, bbox_inches='tight')
+    print(f"[INFO] Confusion matrix saved to: {output_path_cm}")
+    plt.close()
+    
     # ========== 图2：方法对比柱状图 ==========
     fig2, axes2 = plt.subplots(1, 2, figsize=(14, 6))
     
-    # 聚类方法对比
-    cluster_methods = [(k, v) for k, v in results.items() if v.get('type') != 'probe']
+    # 聚类方法对比（排除 probe 和 classifier）
+    cluster_methods = [(k, v) for k, v in results.items() if v.get('type') not in ('probe', 'classifier')]
     method_names = [m[0] for m in cluster_methods]
     aris = [m[1]['ARI'] for m in cluster_methods]
     nmis = [m[1]['NMI'] for m in cluster_methods]
