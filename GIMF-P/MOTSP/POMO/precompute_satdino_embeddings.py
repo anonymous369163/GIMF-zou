@@ -6,10 +6,14 @@
     cd GIMF-P/MOTSP/POMO
     conda activate satdino
     
-    # 方式1: 使用HuggingFace在线加载（推荐，自动下载模型）
+    # 方式1: 使用HuggingFace（推荐，自动检测本地缓存或下载模型）
     python precompute_satdino_embeddings.py --dataset_root ../../../MMDataset/Gen_dataset --use_hf
     
-    # 方式2: 使用本地checkpoint
+    # 方式2: 使用HuggingFace本地缓存（离线模式，不联网）
+    # 适用于已经下载过模型的情况，缓存位于 ~/.cache/huggingface/hub/models--strakajk--satdino-vit_small-16/
+    python precompute_satdino_embeddings.py --dataset_root ../../../MMDataset/Gen_dataset --use_hf --local_files_only
+    
+    # 方式3: 使用本地checkpoint文件
     python precompute_satdino_embeddings.py --dataset_root ../../../MMDataset/Gen_dataset --ckpt_path /path/to/satdino-vit_small-16.pth
 
     # 如果网络问题，可以设置HuggingFace镜像:
@@ -98,25 +102,90 @@ def extract_cls_token(model, rgb_tensor, mean, std, device):
     return cls_token.cpu().numpy().squeeze()  # [384]
 
 
-def load_model_from_hf(device='cuda'):
-    """从HuggingFace下载checkpoint并加载模型"""
+def find_hf_cache_checkpoint():
+    """查找HuggingFace缓存中的checkpoint文件
+    
+    使用huggingface_hub官方API获取缓存路径，支持自定义HF_HOME等环境变量
+    """
+    # 方法1: 使用huggingface_hub官方API（推荐，支持自定义缓存路径）
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        cached_path = try_to_load_from_cache(
+            repo_id="strakajk/satdino-vit_small-16",
+            filename="satdino-vit_small-16.pth"
+        )
+        if cached_path is not None and not isinstance(cached_path, str):
+            # 返回的是_CACHED_NO_EXIST标记，表示文件不存在
+            cached_path = None
+        if cached_path and os.path.exists(cached_path):
+            return cached_path
+    except ImportError:
+        pass  # huggingface_hub未安装，回退到手动查找
+    except Exception:
+        pass  # 其他错误，回退到手动查找
+    
+    # 方法2: 手动查找（回退方案，支持HF_HOME环境变量）
+    # 获取HuggingFace缓存根目录
+    hf_home = os.environ.get('HF_HOME', os.path.expanduser('~/.cache/huggingface'))
+    hf_hub_cache = os.environ.get('HUGGINGFACE_HUB_CACHE', os.path.join(hf_home, 'hub'))
+    
+    cache_base = os.path.join(hf_hub_cache, "models--strakajk--satdino-vit_small-16")
+    
+    if not os.path.exists(cache_base):
+        return None
+    
+    # 在snapshots目录下查找
+    snapshots_dir = os.path.join(cache_base, "snapshots")
+    if not os.path.exists(snapshots_dir):
+        return None
+    
+    # 遍历所有快照版本
+    for snapshot_hash in os.listdir(snapshots_dir):
+        ckpt_path = os.path.join(snapshots_dir, snapshot_hash, "satdino-vit_small-16.pth")
+        if os.path.exists(ckpt_path):
+            return ckpt_path
+    
+    return None
+
+
+def load_model_from_hf(device='cuda', local_files_only=False):
+    """从HuggingFace下载checkpoint并加载模型
+    
+    Args:
+        device: 计算设备
+        local_files_only: 是否只使用本地缓存（不联网）
+    """
     if not SATDINO_LOCAL_AVAILABLE:
         raise ImportError("Local SatDINO module not available. Check SatDINO installation.")
     
-    try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        raise ImportError("huggingface_hub not installed. Run: pip install huggingface_hub")
+    ckpt_path = None
     
-    print("Downloading SatDINO checkpoint from HuggingFace (strakajk/satdino-vit_small-16)...")
-    print("Tip: If download fails, set mirror: export HF_ENDPOINT=https://hf-mirror.com")
-    
-    # 下载checkpoint文件到缓存
-    ckpt_path = hf_hub_download(
-        repo_id="strakajk/satdino-vit_small-16",
-        filename="satdino-vit_small-16.pth"
-    )
-    print(f"Checkpoint downloaded to: {ckpt_path}")
+    # 首先尝试查找本地缓存
+    cached_path = find_hf_cache_checkpoint()
+    if cached_path:
+        print(f"Found cached checkpoint at: {cached_path}")
+        ckpt_path = cached_path
+    elif local_files_only:
+        raise FileNotFoundError(
+            "No cached checkpoint found and local_files_only=True. "
+            "Please download the model first or set local_files_only=False."
+        )
+    else:
+        # 本地缓存不存在，尝试下载
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError:
+            raise ImportError("huggingface_hub not installed. Run: pip install huggingface_hub")
+        
+        print("Downloading SatDINO checkpoint from HuggingFace (strakajk/satdino-vit_small-16)...")
+        print("Tip: If download fails, set mirror: export HF_ENDPOINT=https://hf-mirror.com")
+        
+        # 下载checkpoint文件到缓存
+        ckpt_path = hf_hub_download(
+            repo_id="strakajk/satdino-vit_small-16",
+            filename="satdino-vit_small-16.pth"
+        )
+        print(f"Checkpoint downloaded to: {ckpt_path}")
     
     # 使用本地satdino模块加载
     model = vit_small(patch_size=16)
@@ -144,7 +213,7 @@ def load_model_from_checkpoint(ckpt_path, device='cuda'):
     return model
 
 
-def main(dataset_root, ckpt_path=None, device='cuda', force=False, use_hf=False):
+def main(dataset_root, ckpt_path=None, device='cuda', force=False, use_hf=False, local_files_only=False):
     """主函数
     
     Args:
@@ -152,12 +221,13 @@ def main(dataset_root, ckpt_path=None, device='cuda', force=False, use_hf=False)
         ckpt_path: SatDINO checkpoint路径 (use_hf=False时使用)
         device: 计算设备
         force: 是否强制重新计算已存在的embedding
-        use_hf: 是否使用HuggingFace在线加载模型
+        use_hf: 是否使用HuggingFace加载模型（自动检测本地缓存）
+        local_files_only: 是否只使用本地缓存（不联网，配合use_hf使用）
     """
     # 加载模型
     try:
         if use_hf:
-            model = load_model_from_hf(device)
+            model = load_model_from_hf(device, local_files_only=local_files_only)
         else:
             if ckpt_path is None:
                 ckpt_path = os.path.join(satdino_path, "checkpoints", "satdino-vit_small-16.pth")
@@ -228,7 +298,9 @@ if __name__ == '__main__':
     parser.add_argument('--force', action='store_true',
                         help='Force recompute even if embedding already exists')
     parser.add_argument('--use_hf', action='store_true',
-                        help='Use HuggingFace to load model online (recommended, auto-downloads)')
+                        help='Use HuggingFace to load model (auto-detects local cache or downloads)')
+    parser.add_argument('--local_files_only', action='store_true',
+                        help='Only use local HuggingFace cache, do not attempt to download (use with --use_hf)')
     args = parser.parse_args()
     
-    main(args.dataset_root, args.ckpt_path, args.device, args.force, args.use_hf)
+    main(args.dataset_root, args.ckpt_path, args.device, args.force, args.use_hf, args.local_files_only)

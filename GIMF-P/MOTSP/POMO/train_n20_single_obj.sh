@@ -199,7 +199,7 @@ GLOBAL_ROI_EMBED="cnn"          # Global embedding: "flat", "cnn", or "stats" - 
 GLOBAL_ROI_CNN_POOL_SIZE=4      # AdaptiveAvgPool size for global CNN encoder
 GLOBAL_USE_POINT_CHANNEL=1      # Include point channel in global tokens (0=off, 1=on) - 让global tokens看到节点分布
 SHARE_LOCAL_GLOBAL_CNN=1        # NEW: Share CNN conv layers between local ROI and global (1=share, 0=separate)
-SHARE_LOCAL_GLOBAL_MLP=1        # NEW: Share MLP (FC layers) after CNN between local ROI and global (1=share, 0=separate)
+SHARE_LOCAL_GLOBAL_MLP=0        # NEW: Share MLP (FC layers) after CNN between local ROI and global (1=share, 0=separate)  之前最好的是设置为0
 
 #-----------------------------------------------------------------------------
 # Basemap Alpha (标量注入) - 当前版本支持的两种融合方式

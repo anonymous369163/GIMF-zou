@@ -1,6 +1,8 @@
 ---
+description: 
 alwaysApply: true
 ---
+
 # Python Environment Setup
 
 ## Conda Environment Activation
