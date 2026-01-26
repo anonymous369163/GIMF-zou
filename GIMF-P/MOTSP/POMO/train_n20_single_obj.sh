@@ -130,7 +130,7 @@ else
 fi
 # Training settings
 EPOCHS=50                      # Number of training epochs
-BATCH_SIZE=64                   # Training batch size
+BATCH_SIZE=128                   # Training batch size
 LEARNING_RATE=1e-4              # Learning rate
 RANDOM_SEED=1234                # Random seed for reproducibility
 VALIDATION_INTERVAL=10          # Validate every N epochs (0 to disable)
@@ -155,14 +155,14 @@ USE_EDGE_BIAS=0                 # Enable edge bias in decoder (0=不影响路径
 EDGE_HEAD_USE_ROI=0             # NEW: Use node ROI embedding in edge head (0=不使用local ROI辅助边预测)
 
 # Auxiliary loss settings
-EDGE_PRETRAIN_ENABLE=1          # Enable pretrain stage (0=无预训练)
-EDGE_PRETRAIN_EPOCHS=20          # Pretrain epochs (only used if EDGE_PRETRAIN_ENABLE=1)
+EDGE_PRETRAIN_ENABLE=0          # Enable pretrain stage (0=无预训练)
+EDGE_PRETRAIN_EPOCHS=5          # Pretrain epochs (only used if EDGE_PRETRAIN_ENABLE=1)
 EDGE_SUP_ENABLE=0               # Disable edge supervised loss (消融实验显示禁用更好)
 EDGE_SUP_WEIGHT=1.0             # Edge supervised loss weight
 EDGE_RANK_ENABLE=1              # Enable edge ranking loss
 EDGE_RANK_WEIGHT=1.0            # Edge ranking loss weight (消融实验显示较高权重更好)
 EDGE_RANK_MULTILEVEL=1          # Enable multi-level Hard Negative Mining (0=off, 1=on)
-EDGE_RANK_K_LEVELS="5,10"       # K values for multi-level ranking (comma-separated)
+EDGE_RANK_K_LEVELS="10"       # K values for multi-level ranking (comma-separated)
 EDGE_RANK_LEVEL_WEIGHTS=""      # Weights for each level (empty=equal weights, e.g., "0.5,1.0")
 
 #-----------------------------------------------------------------------------
@@ -175,7 +175,7 @@ EDGE_RANK_LEVEL_WEIGHTS=""      # Weights for each level (empty=equal weights, e
 #-----------------------------------------------------------------------------
 USE_NODE_BASEMAP=1              # Enable node basemap ROI features (1=True, 0=False)
 BASEMAP_ROI_EMBED="cnn"         # ROI embedding: "flat" (flatten+MLP) or "cnn" (conv layers) - 最佳模型用cnn
-BASEMAP_ROI_K=63                # ROI size in pixels (63x63 pixels, same resolution as global patch)
+BASEMAP_ROI_K=43                # ROI size in pixels (63x63 pixels, same resolution as global patch)
 BASEMAP_ROI_DS=16               # Downsample factor for flat mode (reduces computation)
 BASEMAP_SCALES="1,2"            # Multi-scale: Scale 1=full resolution (63px), Scale 2=larger coverage (126px)
 BASEMAP_SCALES_FUSE="concat_linear"  # Fusion: "concat_linear", "sum", or "mean"
@@ -191,7 +191,7 @@ BASEMAP_ROI_BOUNDARY_AWARE=1    # NEW: Boundary-aware ROI sampling (adjust cente
 #   - 与 local ROI Scale 1 的分辨率保持一致
 #-----------------------------------------------------------------------------
 USE_GLOBAL_TOKENS=1             # Enable global context tokens (1=True, 0=False)
-GLOBAL_POOL_HW="252,252"        # Full resolution (same as img_size) - 不进行下采样
+GLOBAL_POOL_HW="144,144"        # Full resolution (same as img_size) - 不进行下采样
 GLOBAL_GRID="4,4"               # Grid size: 4x4 = 16 tokens, each 63x63 px (same as ROI_K)
 GLOBAL_PATCH_DS=16              # Downsample factor for global patches (for flat mode)
 GLOBAL_POOL="mean_max"          # Pooling method: "mean", "max", or "mean_max"
