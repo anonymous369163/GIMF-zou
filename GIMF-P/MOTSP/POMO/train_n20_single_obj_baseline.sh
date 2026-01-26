@@ -121,7 +121,7 @@ fi
 
 # Training settings
 EPOCHS=50                      # Number of training epochs
-BATCH_SIZE=64                   # Training batch size
+BATCH_SIZE=128                   # Training batch size
 LEARNING_RATE=1e-4              # Learning rate
 RANDOM_SEED=1234                # Random seed for reproducibility
 VALIDATION_INTERVAL=10          # Validate every N epochs (0 to disable)
@@ -137,11 +137,12 @@ MULTIMODAL_AUGMENT=1            # Multimodal augmentation: synchronized random t
 
 # Model settings - BASELINE (无Edge模块)
 ENCODER_LAYER_NUM=6             # Number of encoder layers (与主脚本一致)
-FUSION_LAYER_NUM=3              # Number of fusion layers (BASELINE: 0，因为不使用global tokens)
+FUSION_LAYER_NUM=3              # Number of fusion layers (与主脚本一致)
 PATCH_SIZE=42                   # Patch size for image tokenization (与主脚本一致)
-PIXEL_DENSITY=56                # Pixel density for image tokenization (larger=coarser)
+PIXEL_DENSITY=56                # Pixel density for image tokenization (与主脚本一致)
 USE_EDGE_HEAD=0                 # NO edge prediction head
 USE_EDGE_BIAS=0                 # NO edge bias
+EDGE_HEAD_USE_ROI=0             # NO edge head use ROI (与主脚本保持一致)
 
 # Auxiliary loss settings - BASELINE (全部禁用)
 EDGE_PRETRAIN_ENABLE=0          # NO pretrain stage
@@ -150,30 +151,36 @@ EDGE_SUP_ENABLE=0               # NO edge supervised loss
 EDGE_SUP_WEIGHT=0.0             # N/A
 EDGE_RANK_ENABLE=0              # NO edge ranking loss
 EDGE_RANK_WEIGHT=0.0            # N/A
+EDGE_RANK_MULTILEVEL=0          # NO multi-level Hard Negative Mining (BASELINE禁用)
+EDGE_RANK_K_LEVELS="10"       # K values for multi-level ranking (与主脚本保持一致)
+EDGE_RANK_LEVEL_WEIGHTS=""      # Weights for each level (与主脚本保持一致)
 
 #-----------------------------------------------------------------------------
 # Node Basemap (方案A) - BASELINE: 全部禁用
 #-----------------------------------------------------------------------------
 USE_NODE_BASEMAP=0              # Disable node basemap ROI features
 BASEMAP_ROI_EMBED="cnn"         # ROI embedding (not used when disabled)
-BASEMAP_ROI_K=43                # ROI size in pixels (not used when disabled)
+BASEMAP_ROI_K=43                # ROI size in pixels (与主脚本保持一致)
 BASEMAP_ROI_DS=16               # Downsample factor (not used when disabled)
-BASEMAP_SCALES="1,2"            # Multi-scale factors (not used when disabled)
+BASEMAP_SCALES="1,2"            # Multi-scale factors (与主脚本保持一致)
 BASEMAP_SCALES_FUSE="concat_linear"  # Fusion method (not used when disabled)
 BASEMAP_ROI_CNN_POOL_SIZE=4     # CNN pool size (not used when disabled)
 BASEMAP_NODE_HIDDEN_DIM=128     # Hidden dimension (not used when disabled)
+BASEMAP_ROI_BOUNDARY_AWARE=1    # Boundary-aware ROI sampling (与主脚本保持一致)
 
 #-----------------------------------------------------------------------------
 # Global Tokens (方案B) - BASELINE: 全部禁用
 #-----------------------------------------------------------------------------
 USE_GLOBAL_TOKENS=0             # Disable global context tokens
-GLOBAL_POOL_HW="144,144"        # Pool size (not used when disabled)
-GLOBAL_GRID="3,3"               # Grid size (not used when disabled)
+GLOBAL_POOL_HW="144,144"        # Pool size (与主脚本保持一致)
+GLOBAL_GRID="4,4"               # Grid size (与主脚本保持一致: 4x4=16 tokens)
 GLOBAL_PATCH_DS=16              # Downsample factor (not used when disabled)
 GLOBAL_POOL="mean_max"          # Pooling method (not used when disabled)
 GLOBAL_ROI_EMBED="cnn"          # Global embedding (not used when disabled)
 GLOBAL_ROI_CNN_POOL_SIZE=4      # CNN pool size (not used when disabled)
-GLOBAL_USE_POINT_CHANNEL=0      # Include point channel in global tokens (0=off, 1=on)
+GLOBAL_USE_POINT_CHANNEL=1      # Include point channel in global tokens (与主脚本保持一致)
+SHARE_LOCAL_GLOBAL_CNN=1        # Share CNN conv layers (与主脚本保持一致)
+SHARE_LOCAL_GLOBAL_MLP=0        # Share MLP layers (与主脚本保持一致)
 
 #-----------------------------------------------------------------------------
 # Basemap Gate (门控机制) - BASELINE: 禁用
@@ -181,12 +188,49 @@ GLOBAL_USE_POINT_CHANNEL=0      # Include point channel in global tokens (0=off,
 USE_BASEMAP_GATE=0              # Disable gate mechanism
 
 #-----------------------------------------------------------------------------
-# Common basemap parameters - BASELINE: 默认值
+# Common basemap parameters - 与主脚本保持一致
 #-----------------------------------------------------------------------------
 BASEMAP_CHANNEL_START=1         # Channel index where basemap starts
 BASEMAP_DROPOUT_P=0.0           # Dropout probability
-BASEMAP_SMOOTH_KERNEL=3         # Smoothing kernel for local ROI
-GLOBAL_SMOOTH_KERNEL=3          # Smoothing kernel for global tokens
+BASEMAP_SMOOTH_KERNEL=1         # Smoothing disabled (与主脚本保持一致: 1=no smoothing)
+GLOBAL_SMOOTH_KERNEL=1          # Smoothing disabled for global tokens (与主脚本保持一致)
+
+#-----------------------------------------------------------------------------
+# Enhanced Image-Graph Fusion - BASELINE: 全部禁用
+#-----------------------------------------------------------------------------
+LOCAL_USE_POINT_CHANNEL=1       # Local ROI includes point channel (与主脚本保持一致)
+USE_IMG_LAYERS_WHEN_NODE_BASEMAP=1  # Run img transformer layers (与主脚本保持一致)
+
+# Local ROI as img tokens - BASELINE: 禁用
+LOCAL_ROI_AS_IMG_TOKENS=0       # local ROI 不参与融合
+LOCAL_ROI_IN_FUSION=0           # 0=edge-only
+LOCAL_ROI_ADD_POS=1             # Add position embedding (与主脚本保持一致)
+LOCAL_ROI_ADD_TYPE=1            # Add type embedding (与主脚本保持一致)
+
+# ROI-Node Fusion - BASELINE: 禁用
+ROI_NODE_FUSION_MODE="none"     # BASELINE: 禁用 ('none' instead of 'concat_linear_residual')
+ROI_NODE_FUSION_ALPHA_INIT=0.1  # Initial alpha (与主脚本保持一致)
+ROI_NODE_FUSION_USE_REFINED=0   # Use refined ROI (与主脚本保持一致)
+
+#-----------------------------------------------------------------------------
+# Ablation parameters - 与主脚本保持一致
+#-----------------------------------------------------------------------------
+ENCODER_DROP_IMG_TOKENS=0       # Drop img tokens from encoder output
+USE_MEAN_POOL_GLOBAL_CONTEXT=0  # Use mean pooling as global context
+USE_SATDINO_GLOBAL=0            # Use precomputed SatDINO cls_token
+
+# Legacy injection parameters
+USE_INITIAL_FUSION=0            # 初始融合: 禁用
+ROI_INJECT_EACH_LAYER=0         # 每层ROI注入: 禁用
+ROI_INJECT_INIT=0.10            # 初始alpha值
+
+#-----------------------------------------------------------------------------
+# Multi-token ROI Mode - 当前版本不支持
+#-----------------------------------------------------------------------------
+BASEMAP_ROI_MULTI_TOKENS=0      # 必须设为0
+USE_ROI_SCALE_EMBED=0           # 当前版本不支持
+ROI_READ_TWICE=0                # 当前版本不支持
+BASEMAP_ROI_TOKEN_GRID=3        # 当前版本不支持
 
 #=============================================================================
 # Debug mode check
@@ -293,12 +337,16 @@ CMD="python train_motsp_n20_single_obj.py \
     --pixel_density $PIXEL_DENSITY \
     --use_edge_head $USE_EDGE_HEAD \
     --use_edge_bias $USE_EDGE_BIAS \
+    --edge_head_use_roi $EDGE_HEAD_USE_ROI \
     --edge_pretrain_enable $EDGE_PRETRAIN_ENABLE \
     --edge_pretrain_epochs $EDGE_PRETRAIN_EPOCHS \
     --edge_sup_enable $EDGE_SUP_ENABLE \
     --edge_sup_weight $EDGE_SUP_WEIGHT \
     --edge_rank_enable $EDGE_RANK_ENABLE \
     --edge_rank_weight $EDGE_RANK_WEIGHT \
+    --edge_rank_multilevel $EDGE_RANK_MULTILEVEL \
+    --edge_rank_k_levels $EDGE_RANK_K_LEVELS \
+    --edge_rank_level_weights "$EDGE_RANK_LEVEL_WEIGHTS" \
     --use_node_basemap $USE_NODE_BASEMAP \
     --basemap_roi_embed $BASEMAP_ROI_EMBED \
     --basemap_roi_k $BASEMAP_ROI_K \
@@ -307,6 +355,7 @@ CMD="python train_motsp_n20_single_obj.py \
     --basemap_scales_fuse $BASEMAP_SCALES_FUSE \
     --basemap_roi_cnn_pool_size $BASEMAP_ROI_CNN_POOL_SIZE \
     --basemap_node_hidden_dim $BASEMAP_NODE_HIDDEN_DIM \
+    --basemap_roi_boundary_aware $BASEMAP_ROI_BOUNDARY_AWARE \
     --use_basemap_gate $USE_BASEMAP_GATE \
     --use_global_tokens $USE_GLOBAL_TOKENS \
     --global_pool_hw $GLOBAL_POOL_HW \
@@ -316,10 +365,31 @@ CMD="python train_motsp_n20_single_obj.py \
     --global_roi_embed $GLOBAL_ROI_EMBED \
     --global_roi_cnn_pool_size $GLOBAL_ROI_CNN_POOL_SIZE \
     --global_use_point_channel $GLOBAL_USE_POINT_CHANNEL \
+    --share_local_global_cnn $SHARE_LOCAL_GLOBAL_CNN \
+    --share_local_global_mlp $SHARE_LOCAL_GLOBAL_MLP \
     --basemap_channel_start $BASEMAP_CHANNEL_START \
     --basemap_dropout_p $BASEMAP_DROPOUT_P \
     --basemap_smooth_kernel $BASEMAP_SMOOTH_KERNEL \
     --global_smooth_kernel $GLOBAL_SMOOTH_KERNEL \
+    --local_use_point_channel $LOCAL_USE_POINT_CHANNEL \
+    --use_img_layers_when_node_basemap $USE_IMG_LAYERS_WHEN_NODE_BASEMAP \
+    --local_roi_as_img_tokens $LOCAL_ROI_AS_IMG_TOKENS \
+    --local_roi_in_fusion $LOCAL_ROI_IN_FUSION \
+    --local_roi_add_pos $LOCAL_ROI_ADD_POS \
+    --local_roi_add_type $LOCAL_ROI_ADD_TYPE \
+    --roi_node_fusion_mode $ROI_NODE_FUSION_MODE \
+    --roi_node_fusion_alpha_init $ROI_NODE_FUSION_ALPHA_INIT \
+    --roi_node_fusion_use_refined $ROI_NODE_FUSION_USE_REFINED \
+    --encoder_drop_img_tokens $ENCODER_DROP_IMG_TOKENS \
+    --use_mean_pool_global_context $USE_MEAN_POOL_GLOBAL_CONTEXT \
+    --use_satdino_global $USE_SATDINO_GLOBAL \
+    --use_initial_fusion $USE_INITIAL_FUSION \
+    --roi_inject_each_layer $ROI_INJECT_EACH_LAYER \
+    --roi_inject_init $ROI_INJECT_INIT \
+    --basemap_roi_multi_tokens $BASEMAP_ROI_MULTI_TOKENS \
+    --use_roi_scale_embed $USE_ROI_SCALE_EMBED \
+    --roi_read_twice $ROI_READ_TWICE \
+    --basemap_roi_token_grid $BASEMAP_ROI_TOKEN_GRID \
     --script_path \"$SCRIPT_PATH\" \
     $DEBUG_FLAG"
 
