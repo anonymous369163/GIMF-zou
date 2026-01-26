@@ -38,3 +38,4 @@ GIMF-P/MOTSP/POMO/train_motsp_n20_single_obj.py
 SatDINO/SatDINO-main/satdino_feats.npy
 SatDINO/SatDINO-main/satdino_labels.npy
 SatDINO/SatDINO-main/satdino_paths.txt
+SatDINO/SatDINO-main/dataset_stats_cache.json
