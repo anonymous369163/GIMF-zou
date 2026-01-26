@@ -17,7 +17,7 @@ parser.add_argument('--batch_size', type=int, default=64, help='Training batch s
 parser.add_argument('--lr', type=float, default=1e-4, help='Learning rate (default: 1e-4)')
 parser.add_argument('--seed', type=int, default=1234, help='Random seed (default: 1234)')
 parser.add_argument('--validation_interval', type=int, default=10, help='Validate every N epochs (default: 10, 0 to disable)')
-parser.add_argument('--early_stop_patience', type=int, default=5, help='Early stopping patience: stop if no improvement for N validations (default: 5, 0 to disable)')
+parser.add_argument('--early_stop_patience', type=int, default=0, help='Early stopping patience: stop if no improvement for N validations (default: 0=disabled, set >0 to enable)')
 parser.add_argument('--save_best_model', type=int, default=1, help='Save best model based on validation gap (default: 1)')
 
 # Dataset settings

@@ -511,10 +511,14 @@ class TSPTrainer:
                         self.tb_writer.add_scalar('Validation/Best_Gap_Percent', avg_gap, epoch)
                     else:
                         self.patience_counter += 1
-                        self.logger.info(f'  No improvement. Patience: {self.patience_counter}/{self.early_stop_patience} '
-                                       f'(best: {self.best_val_gap:.2f}% at epoch {self.best_epoch})')
+                        if self.early_stop_patience > 0:
+                            self.logger.info(f'  No improvement. Patience: {self.patience_counter}/{self.early_stop_patience} '
+                                           f'(best: {self.best_val_gap:.2f}% at epoch {self.best_epoch})')
+                        else:
+                            # Early stopping disabled, just report best model info
+                            self.logger.info(f'  No improvement. Best so far: {self.best_val_gap:.2f}% at epoch {self.best_epoch}')
                     
-                    # Early stopping check
+                    # Early stopping check (only if enabled)
                     if self.early_stop_patience > 0 and self.patience_counter >= self.early_stop_patience:
                         self.logger.info(f'  *** Early stopping triggered! No improvement for {self.early_stop_patience} validations. ***')
                         self.logger.info(f'  Best model: epoch {self.best_epoch} with gap {self.best_val_gap:.2f}%')
