@@ -235,10 +235,15 @@ def visualize_image_quality(save_path=None):
     basemap_scales = (1, 2)  # Scale 1 = full resolution (like global), Scale 2 = larger coverage
     smooth_kernel = 1  # Disabled smoothing (1 = no smoothing)
     
-    # Global token parameters - NEW: full resolution, 4x4 grid
-    global_pool_hw = (252, 252)  # Same as img_size, full resolution
+    # Global token parameters - low-frequency global via pooling (matches your new setting)
+    # This controls the effective resolution of the global basemap BEFORE grid split.
+    global_pool_hw = (128, 128)
     global_grid = (4, 4)  # 4x4 patches
-    global_smooth_kernel = 1  # Disabled smoothing
+    # NOTE:
+    # - In MOTSPModel, GLOBAL_SMOOTH_KERNEL only smooths basemap_raw for global tokens.
+    # - It does NOT affect local ROI (which uses basemap_smooth_kernel).
+    # Here we visualize a side-by-side comparison (kernel=1 vs kernel=5).
+    global_smooth_kernels = (1, 5)
     
     sparse_k = 10
     
@@ -260,6 +265,7 @@ def visualize_image_quality(save_path=None):
     print(f"  smooth_kernel: {smooth_kernel}")
     print(f"  global_pool_hw: {global_pool_hw}")
     print(f"  global_grid: {global_grid}")
+    print(f"  global_smooth_kernels: {global_smooth_kernels} (compare)")
     print(f"  basemap_path: {os.path.basename(real_basemap_path)}")
     
     # Generate data
@@ -456,34 +462,39 @@ def visualize_image_quality(save_path=None):
     global_h, global_w = global_pool_hw
     grid_h, grid_w = global_grid
     
-    # Smooth then pool to global size
-    basemap_for_global = apply_smoothing(basemap, global_smooth_kernel)
-    
-    # Adaptive pool to global_pool_hw
-    basemap_tensor = torch.from_numpy(basemap_for_global).unsqueeze(0).unsqueeze(0).float()
-    global_basemap = F.adaptive_avg_pool2d(basemap_tensor, output_size=global_pool_hw)
-    global_basemap = global_basemap[0, 0].numpy()
-    
-    # Also pool point channel
+    # Pool point channel once (global point channel is NOT smoothed in MOTSPModel)
     point_tensor = torch.from_numpy(point_channel).unsqueeze(0).unsqueeze(0).float()
-    global_point = F.adaptive_avg_pool2d(point_tensor, output_size=global_pool_hw)
-    global_point = global_point[0, 0].numpy()
-    
+    global_point = F.adaptive_avg_pool2d(point_tensor, output_size=global_pool_hw)[0, 0].numpy()
+
+    # Smooth (basemap only) then pool to global size, for multiple kernels
+    global_basemaps = {}  # k -> pooled global basemap (H,W)
+    for k in global_smooth_kernels:
+        basemap_for_global = apply_smoothing(basemap, k)
+        basemap_tensor = torch.from_numpy(basemap_for_global).unsqueeze(0).unsqueeze(0).float()
+        global_basemap = F.adaptive_avg_pool2d(basemap_tensor, output_size=global_pool_hw)[0, 0].numpy()
+        global_basemaps[int(k)] = global_basemap
+
+    # Select baseline and target kernels for display
+    k0 = int(global_smooth_kernels[0])
+    k1 = int(global_smooth_kernels[-1])
+    global_basemap_k0 = global_basemaps[k0]
+    global_basemap_k1 = global_basemaps[k1]
+
     ax13 = fig.add_subplot(gs[3, 0])
-    ax13.imshow(global_basemap, cmap='gray', vmin=0, vmax=1)
+    ax13.imshow(global_basemap_k0, cmap='gray', vmin=0, vmax=1)
     global_res_pct = global_h/img_size*100
     global_label = "Full Resolution" if global_res_pct >= 100 else f"{global_res_pct:.0f}% resolution"
-    ax13.set_title(f'Global Basemap\n{global_h}×{global_w} px ({global_label})', fontsize=10)
+    ax13.set_title(f'Global Basemap (kernel={k0})\n{global_h}×{global_w} px ({global_label})', fontsize=10)
     ax13.axis('off')
     
     ax14 = fig.add_subplot(gs[3, 1])
-    ax14.imshow(global_point, cmap='hot', vmin=0, vmax=1)
-    ax14.set_title(f'Global: Pooled Point Channel\n(Node distribution pattern)', fontsize=10)
+    ax14.imshow(global_basemap_k1, cmap='gray', vmin=0, vmax=1)
+    ax14.set_title(f'Global Basemap (kernel={k1})\n(Expected to be blurrier)', fontsize=10)
     ax14.axis('off')
     
-    # Show grid division
+    # Show grid division on the blurrier global basemap
     ax15 = fig.add_subplot(gs[3, 2])
-    ax15.imshow(global_basemap, cmap='gray', vmin=0, vmax=1)
+    ax15.imshow(global_basemap_k1, cmap='gray', vmin=0, vmax=1)
     patch_h = global_h // grid_h
     patch_w = global_w // grid_w
     for i in range(grid_h + 1):
@@ -496,18 +507,18 @@ def visualize_image_quality(save_path=None):
             ax15.text(j * patch_w + patch_w/2, i * patch_h + patch_h/2, 
                      f'{i*grid_w + j}', ha='center', va='center', 
                      fontsize=12, color='red', fontweight='bold')
-    ax15.set_title(f'Global: {grid_h}×{grid_w}={grid_h*grid_w} Patches\nEach {patch_h}×{patch_w} px', fontsize=10)
+    ax15.set_title(f'Global (kernel={k1}): {grid_h}×{grid_w}={grid_h*grid_w} Patches\nEach {patch_h}×{patch_w} px', fontsize=10)
     ax15.axis('off')
     
-    # Show one global patch (near center)
+    # Show difference heatmap: |kernel=k1 - kernel=k0|
     ax16 = fig.add_subplot(gs[3, 3])
-    # For 4x4 grid, center patches are 5, 6, 9, 10 (row 1-2, col 1-2)
-    patch_idx = grid_h // 2 * grid_w + grid_w // 2  # Center-ish patch
-    pi, pj = patch_idx // grid_w, patch_idx % grid_w
-    global_patch = global_basemap[pi*patch_h:(pi+1)*patch_h, pj*patch_w:(pj+1)*patch_w]
-    ax16.imshow(global_patch, cmap='gray', vmin=0, vmax=1)
-    ax16.set_title(f'Global Patch #{patch_idx}\n{patch_h}×{patch_w} px per patch', fontsize=10)
+    diff = np.abs(global_basemap_k1 - global_basemap_k0)
+    ax16.imshow(diff, cmap='magma')
+    ax16.set_title(f'|Global(k={k1}) - Global(k={k0})|\n(Higher = larger change)', fontsize=10)
     ax16.axis('off')
+
+    # Add an extra small overlay for point channel in Row 4 by reusing ax14's space is not possible
+    # in current GridSpec. We keep point channel view in Row 1/combined views already.
     
     # =========================================================================
     # Row 5: ROI Coverage Analysis - Can we see neighbors?
@@ -692,7 +703,7 @@ def visualize_image_quality(save_path=None):
 
 if __name__ == '__main__':
     output_dir = os.path.dirname(os.path.abspath(__file__))
-    save_path = os.path.join(output_dir, 'image_quality_visualization.png')
+    save_path = os.path.join(output_dir, 'image_quality_visualization_pool128.png')
     
     pct_s1, pct_s2 = visualize_image_quality(save_path)
     

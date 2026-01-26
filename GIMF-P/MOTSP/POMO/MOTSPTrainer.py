@@ -225,6 +225,13 @@ class TSPTrainer:
         self.validation_interval = trainer_params.get('validation_interval', 10)  # Validate every N epochs
         self.validation_batch_size = trainer_params.get('validation_batch_size', 64)
         
+        # Early stopping and best model saving
+        self.early_stop_patience = trainer_params.get('early_stop_patience', 5)  # 0 to disable
+        self.save_best_model = trainer_params.get('save_best_model', True)
+        self.best_val_gap = float('inf')  # Track best validation gap
+        self.patience_counter = 0  # Counter for early stopping
+        self.best_epoch = 0  # Track which epoch had the best performance
+        
         # Get validation datasets: prefer dedicated test set, fallback to training set
         validation_datasets = trainer_params.get('validation_datasets', None)
         if validation_datasets is None or len(validation_datasets) == 0:
@@ -483,6 +490,42 @@ class TSPTrainer:
                     self.tb_writer.add_scalar('Validation/Average_Gap_Percent', avg_gap, epoch)
                     self.logger.info(f'  Average Gap: {avg_gap:.2f}%')
                     self.tb_writer.add_scalar('Validation/Time_Sec', val_time, epoch)
+                    
+                    # Best model saving based on validation gap
+                    if self.save_best_model and avg_gap < self.best_val_gap:
+                        self.best_val_gap = avg_gap
+                        self.best_epoch = epoch
+                        self.patience_counter = 0
+                        
+                        # Save best model
+                        best_checkpoint_dict = {
+                            'epoch': epoch,
+                            'model_state_dict': self.model.state_dict(),
+                            'optimizer_state_dict': self.optimizer.state_dict(),
+                            'scheduler_state_dict': self.scheduler.state_dict(),
+                            'result_log': self.result_log.get_raw_data(),
+                            'best_val_gap': self.best_val_gap,
+                        }
+                        torch.save(best_checkpoint_dict, '{}/checkpoint_motsp_best.pt'.format(self.result_folder))
+                        self.logger.info(f'  *** New best model saved! Gap: {avg_gap:.2f}% (epoch {epoch}) ***')
+                        self.tb_writer.add_scalar('Validation/Best_Gap_Percent', avg_gap, epoch)
+                    else:
+                        self.patience_counter += 1
+                        self.logger.info(f'  No improvement. Patience: {self.patience_counter}/{self.early_stop_patience} '
+                                       f'(best: {self.best_val_gap:.2f}% at epoch {self.best_epoch})')
+                    
+                    # Early stopping check
+                    if self.early_stop_patience > 0 and self.patience_counter >= self.early_stop_patience:
+                        self.logger.info(f'  *** Early stopping triggered! No improvement for {self.early_stop_patience} validations. ***')
+                        self.logger.info(f'  Best model: epoch {self.best_epoch} with gap {self.best_val_gap:.2f}%')
+                        self.tb_writer.add_scalar('Training/Early_Stopped_Epoch', epoch, epoch)
+                        
+                        # Log final hyperparameters before early stop
+                        self._log_final_hparams(epoch, train_score_obj1, train_loss)
+                        self.tb_writer.close()
+                        self.logger.info("TensorBoard writer closed (early stop).")
+                        return  # Exit training loop
+                        
             model_save_interval = self.trainer_params['logging']['model_save_interval']
        
             if epoch == self.start_epoch or all_done or (epoch % model_save_interval) == 0:
@@ -498,6 +541,12 @@ class TSPTrainer:
 
             if all_done:
                 self.logger.info(" *** Training Done *** ")
+                
+                # Report best model info
+                if self.save_best_model and self.best_epoch > 0:
+                    self.logger.info(f" *** Best model: epoch {self.best_epoch} with validation gap {self.best_val_gap:.2f}% ***")
+                    self.logger.info(f" *** Best model saved at: {self.result_folder}/checkpoint_motsp_best.pt ***")
+                
                 self.logger.info("Now, printing log array...")
                 util_print_log_array(self.logger, self.result_log)
                 
@@ -628,10 +677,11 @@ class TSPTrainer:
         if self.use_custom_dataset:
             if hasattr(self, 'multi_dataset_loader') and self.multi_dataset_loader is not None:
                 # Multi-dataset mode: sample from multiple datasets with basemap
-                # Returns: problems, dist_matrix, euclid_dist, basemap_path, dataset_name
-                problems, dist_matrix, euclid_dist, basemap_path, dataset_name = self.multi_dataset_loader.sample_batch(batch_size)
+                # Returns: problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, dataset_name
+                problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, dataset_name = self.multi_dataset_loader.sample_batch(batch_size)
                 self.env.load_problems(batch_size, problems=problems, distance_matrix=dist_matrix, 
                                        euclid_distance_matrix=euclid_dist, basemap_path=basemap_path,
+                                       satdino_emb_path=satdino_emb_path,
                                        multimodal_augment=self.multimodal_augment)
             else:
                 # Legacy single dataset mode
@@ -690,15 +740,34 @@ class TSPTrainer:
                     eps=float(edge_sup_cfg.get('eps', 1e-6)),
                 )
             if edge_rank_enable and hasattr(self.model, 'compute_edge_hard_ranking_loss'):
-                loss_edge_rank = self.model.compute_edge_hard_ranking_loss(
-                    problems=reset_state.problems,
-                    distance_matrix=dist_mat,
-                    euclid_distance_matrix=euclid_dist_mat,  # Pass precomputed Euclidean distance
-                    euclid_topk=int(edge_rank_cfg.get('euclid_topk', 5)),
-                    margin=float(edge_rank_cfg.get('margin', 0.5)),
-                    unreachable_threshold=edge_rank_cfg.get('unreachable_threshold', edge_sup_cfg.get('unreachable_threshold', None)),
-                    eps=float(edge_rank_cfg.get('eps', 1e-6)),
-                )
+                # Check if multi-level ranking is enabled
+                use_multilevel = bool(edge_rank_cfg.get('multilevel', False))
+                k_levels = edge_rank_cfg.get('k_levels', [5, 10])
+                level_weights = edge_rank_cfg.get('level_weights', None)
+                
+                if use_multilevel and hasattr(self.model, 'compute_edge_multilevel_ranking_loss'):
+                    # Multi-level Hard Negative Mining
+                    loss_edge_rank = self.model.compute_edge_multilevel_ranking_loss(
+                        problems=reset_state.problems,
+                        distance_matrix=dist_mat,
+                        euclid_distance_matrix=euclid_dist_mat,
+                        k_levels=k_levels,
+                        level_weights=level_weights,
+                        margin=float(edge_rank_cfg.get('margin', 0.5)),
+                        unreachable_threshold=edge_rank_cfg.get('unreachable_threshold', edge_sup_cfg.get('unreachable_threshold', None)),
+                        eps=float(edge_rank_cfg.get('eps', 1e-6)),
+                    )
+                else:
+                    # Single-level (original implementation)
+                    loss_edge_rank = self.model.compute_edge_hard_ranking_loss(
+                        problems=reset_state.problems,
+                        distance_matrix=dist_mat,
+                        euclid_distance_matrix=euclid_dist_mat,
+                        euclid_topk=int(edge_rank_cfg.get('euclid_topk', 5)),
+                        margin=float(edge_rank_cfg.get('margin', 0.5)),
+                        unreachable_threshold=edge_rank_cfg.get('unreachable_threshold', edge_sup_cfg.get('unreachable_threshold', None)),
+                        eps=float(edge_rank_cfg.get('eps', 1e-6)),
+                    )
 
         # Optional pretrain stage: for first K epochs, train only edge losses (no RL rollout)
         pretrain_enable = bool(pretrain_cfg.get('enable', False))

@@ -260,6 +260,11 @@ class TSPModel(nn.Module):
         """
         self.encoded_nodes = self.encoder(reset_state.problems, reset_state.xy_img)
         self.decoder.set_kv(self.encoded_nodes, node_size=reset_state.problems.size(1))
+        
+        # Set SatDINO global context if available
+        satdino_emb = getattr(reset_state, 'satdino_emb', None)
+        if satdino_emb is not None:
+            self.decoder.set_satdino_context(satdino_emb)
 
         self.edge_pred = None
         self.edge_bias = None
@@ -469,6 +474,123 @@ class TSPModel(nn.Module):
 
         loss = F.relu(float(margin) + pred_pos - pred_neg)
         return loss.mean()
+
+    def compute_edge_multilevel_ranking_loss(
+        self,
+        problems: torch.Tensor,
+        distance_matrix: torch.Tensor,
+        euclid_distance_matrix: Optional[torch.Tensor] = None,
+        k_levels: list = [5, 10],
+        level_weights: list = None,
+        margin: float = 0.5,
+        unreachable_threshold: Optional[float] = None,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """Multi-level Hard-negative ranking loss.
+
+        For each node i, at each level k in k_levels:
+            - Among Euclidean top-k nearest candidates, pick:
+                pos = road-nearest, neg = road-farthest
+            - Enforce: pred(i,pos) + margin <= pred(i,neg)
+
+        This learns both fine-grained (small k) and coarse-grained (large k)
+        road structure patterns simultaneously.
+
+        Args:
+            problems: (B, N, 2*num_objectives) node coordinates
+            distance_matrix: (B, N, N) road network distance matrix
+            euclid_distance_matrix: (B, N, N) Euclidean distance matrix (optional)
+            k_levels: List of k values for multi-level mining, e.g., [5, 10]
+            level_weights: Weights for each level (default: equal weights)
+            margin: Ranking margin
+            unreachable_threshold: Threshold for unreachable edges
+            eps: Small epsilon for numerical stability
+
+        Returns:
+            Averaged ranking loss across all levels
+        """
+        if self.edge_pred is None:
+            return torch.zeros((), device=problems.device)
+
+        B, N, _ = distance_matrix.shape
+
+        # Default: equal weights
+        if level_weights is None:
+            level_weights = [1.0] * len(k_levels)
+
+        # Ensure k_levels is sorted and valid
+        k_levels = [min(max(1, k), N - 1) for k in sorted(k_levels)]
+        k_max = max(k_levels)
+
+        # Check sparse mode
+        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
+            # Sparse mode: use cached sparse indices
+            sparse_idx = self.sparse_topk_idx  # (B, N, k_sparse)
+            k_sparse = sparse_idx.size(-1)
+
+            total_loss = torch.zeros((), device=problems.device)
+
+            for i, k in enumerate(k_levels):
+                k_use = min(k, k_sparse)
+                topk_idx = sparse_idx[:, :, :k_use]
+                pred_sparse = self.edge_pred[:, :, :k_use]
+
+                d_road_cand = torch.gather(distance_matrix, 2, topk_idx)
+
+                if unreachable_threshold is not None:
+                    d_road_cand = d_road_cand.clone()
+                    d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
+
+                pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)
+                neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
+
+                pred_pos = torch.gather(pred_sparse, 2, pos_in_k).squeeze(-1)
+                pred_neg = torch.gather(pred_sparse, 2, neg_in_k).squeeze(-1)
+
+                loss_k = F.relu(float(margin) + pred_pos - pred_neg).mean()
+                total_loss = total_loss + level_weights[i] * loss_k
+
+            return total_loss / sum(level_weights)
+
+        else:
+            # Dense mode
+            if euclid_distance_matrix is not None:
+                d_e = euclid_distance_matrix
+            else:
+                d_e = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)
+
+            # Exclude self
+            d_e = d_e + torch.eye(N, device=d_e.device, dtype=d_e.dtype).unsqueeze(0) * 1e6
+
+            # Do topk once for the largest k
+            topk_idx_full = torch.topk(d_e, k=k_max, largest=False, dim=-1).indices  # (B, N, k_max)
+            d_road_full = torch.gather(distance_matrix, 2, topk_idx_full)  # (B, N, k_max)
+
+            if unreachable_threshold is not None:
+                d_road_full = d_road_full.clone()
+                d_road_full[d_road_full >= float(unreachable_threshold)] = 1e6
+
+            pred = self.edge_pred
+            total_loss = torch.zeros((), device=problems.device)
+
+            for i, k in enumerate(k_levels):
+                # Use first k neighbors
+                topk_idx = topk_idx_full[:, :, :k]
+                d_road_cand = d_road_full[:, :, :k]
+
+                pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)
+                neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
+
+                pos_j = torch.gather(topk_idx, 2, pos_in_k).squeeze(-1)
+                neg_j = torch.gather(topk_idx, 2, neg_in_k).squeeze(-1)
+
+                pred_pos = torch.gather(pred, 2, pos_j.unsqueeze(-1)).squeeze(-1)
+                pred_neg = torch.gather(pred, 2, neg_j.unsqueeze(-1)).squeeze(-1)
+
+                loss_k = F.relu(float(margin) + pred_pos - pred_neg).mean()
+                total_loss = total_loss + level_weights[i] * loss_k
+
+            return total_loss / sum(level_weights)
 
 
 def _get_encoding(encoded_nodes, node_index_to_pick):
@@ -835,12 +957,13 @@ class TSP_Encoder(nn.Module):
                 elif self.global_roi_embed == 'cnn':
                     # Check if we should share CNN with local ROI
                     self.share_local_global_cnn = bool(self.model_params.get('share_local_global_cnn', False))
+                    self.share_local_global_mlp = bool(self.model_params.get('share_local_global_mlp', False))
                     hcnn_g = int(self.model_params.get('global_roi_cnn_hidden', max(32, embedding_dim // 4)))
                     self.global_cnn_pool_size = int(self.model_params.get('global_roi_cnn_pool_size', 4))
                     pool_sz_g = self.global_cnn_pool_size
                     
-                    # Check if sharing is possible (same input channels and hidden dim)
-                    can_share = (
+                    # Check if sharing CNN is possible (same input channels and hidden dim)
+                    can_share_cnn = (
                         self.share_local_global_cnn and 
                         self.basemap_roi_embed == 'cnn' and
                         hasattr(self, '_c_local') and 
@@ -848,8 +971,15 @@ class TSP_Encoder(nn.Module):
                         hcnn_g == self._hcnn
                     )
                     
-                    if can_share:
-                        # Share the CNN conv layers with local ROI, only need separate FC
+                    # Check if sharing MLP is possible (same pool size and hidden dim)
+                    can_share_mlp = (
+                        self.share_local_global_mlp and
+                        can_share_cnn and  # MLP sharing requires CNN sharing
+                        pool_sz_g == self.roi_cnn_pool_size  # Same pool size
+                    )
+                    
+                    if can_share_cnn:
+                        # Share the CNN conv layers with local ROI
                         # Note: We share roi_cnn but use separate pool sizes via adaptive pooling
                         self.global_roi_cnn = None  # Will use self.roi_cnn instead
                         self._global_share_cnn = True
@@ -870,7 +1000,7 @@ class TSP_Encoder(nn.Module):
                             nn.ReLU(inplace=True),
                             nn.AdaptiveAvgPool2d((pool_sz_g, pool_sz_g)),
                         )
-                        if self.share_local_global_cnn and not can_share:
+                        if self.share_local_global_cnn and not can_share_cnn:
                             import warnings
                             warnings.warn(
                                 f"share_local_global_cnn=True but cannot share: "
@@ -879,12 +1009,27 @@ class TSP_Encoder(nn.Module):
                                 f"Using separate CNNs."
                             )
                     
-                    # FC layer is always separate (different tasks)
-                    self.global_roi_cnn_fc = nn.Sequential(
-                        nn.Flatten(),
-                        nn.Linear(hcnn_g * pool_sz_g * pool_sz_g, embedding_dim),
-                        nn.LayerNorm(embedding_dim),
-                    )
+                    # MLP (FC layer) sharing
+                    if can_share_mlp:
+                        # Share the MLP with local ROI
+                        self.global_roi_cnn_fc = None  # Will use self.roi_cnn_fc instead
+                        self._global_share_mlp = True
+                    else:
+                        # Separate MLP for global tokens
+                        self._global_share_mlp = False
+                        self.global_roi_cnn_fc = nn.Sequential(
+                            nn.Flatten(),
+                            nn.Linear(hcnn_g * pool_sz_g * pool_sz_g, embedding_dim),
+                            nn.LayerNorm(embedding_dim),
+                        )
+                        if self.share_local_global_mlp and not can_share_mlp:
+                            import warnings
+                            warnings.warn(
+                                f"share_local_global_mlp=True but cannot share: "
+                                f"can_share_cnn={can_share_cnn}, "
+                                f"pool_sz_local={getattr(self, 'roi_cnn_pool_size', 'N/A')}, pool_sz_global={pool_sz_g}. "
+                                f"Using separate MLPs."
+                            )
                 elif self.global_roi_embed == 'flat':
                     # Global uses flat mode: reuse or create separate flat projection
                     # We'll create a separate one for global to allow different patch sizes
@@ -1134,9 +1279,13 @@ class TSP_Encoder(nn.Module):
                     x = self.global_adaptive_pool(x)
                 else:
                     x = F.adaptive_avg_pool2d(x, (pool_sz_g, pool_sz_g))
-                tok = self.global_roi_cnn_fc(x)  # (B*G, E)
+                # Use shared MLP if available, otherwise use separate global MLP
+                if getattr(self, '_global_share_mlp', False):
+                    tok = self.roi_cnn_fc(x)  # (B*G, E) - shared MLP
+                else:
+                    tok = self.global_roi_cnn_fc(x)  # (B*G, E) - separate MLP
             else:
-                # Separate CNN mode
+                # Separate CNN mode (also uses separate MLP)
                 tok = self.global_roi_cnn_fc(self.global_roi_cnn(x))  # (B*G, E)
             
             tok = tok.view(B_g, G, -1)  # (B, G, E)
@@ -1553,7 +1702,6 @@ class TSP_Decoder(nn.Module):
         embedding_dim = self.model_params['embedding_dim']
         head_num = self.model_params['head_num']
         qkv_dim = self.model_params['qkv_dim']
-        num_objectives = self.model_params['num_objectives']
 
         # Track whether we're using node-level basemap (affects image token count)
         self.use_node_basemap = bool(self.model_params.get('use_node_basemap', False))
@@ -1561,60 +1709,56 @@ class TSP_Decoder(nn.Module):
         # Ablation: Use mean pooling of node embeddings as global context
         self.use_mean_pool_global_context = bool(self.model_params.get('use_mean_pool_global_context', False))
 
-        hyper_input_dim = num_objectives
-        hyper_hidden_embd_dim = self.model_params['hyper_hidden_dim']
-        self.embd_dim = max(2, num_objectives)
-        self.hyper_output_dim = 5 * self.embd_dim
-
-        self.hyper_fc1 = nn.Linear(hyper_input_dim, hyper_hidden_embd_dim, bias=True)
-        self.hyper_fc2 = nn.Linear(hyper_hidden_embd_dim, hyper_hidden_embd_dim, bias=True)
-        self.hyper_fc3 = nn.Linear(hyper_hidden_embd_dim, self.hyper_output_dim, bias=True)
-
-        self.hyper_Wq_first = nn.Linear(self.embd_dim, embedding_dim * head_num * qkv_dim, bias=False)
-        self.hyper_Wq_last = nn.Linear(self.embd_dim, embedding_dim * head_num * qkv_dim, bias=False)
-        self.hyper_Wk = nn.Linear(self.embd_dim, embedding_dim * head_num * qkv_dim, bias=False)
-        self.hyper_Wv = nn.Linear(self.embd_dim, embedding_dim * head_num * qkv_dim, bias=False)
-        self.hyper_multi_head_combine = nn.Linear(self.embd_dim, head_num * qkv_dim * embedding_dim, bias=False)
+        # ================================================================
+        # Fixed weight layers (replacing hypernetwork for single-objective)
+        # Standard attention projections with learnable parameters
+        # ================================================================
+        self.Wq_first = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wq_last = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wk = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wv = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.multi_head_combine = nn.Linear(head_num * qkv_dim, embedding_dim, bias=False)
         
-        # NEW: Hyper network for graph embedding projection (mean pooling global context)
+        # Optional: graph embedding projection for mean pooling global context
         if self.use_mean_pool_global_context:
-            self.hyper_Wq_graph = nn.Linear(self.embd_dim, embedding_dim * head_num * qkv_dim, bias=False)
+            self.Wq_graph = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
         else:
-            self.hyper_Wq_graph = None
+            self.Wq_graph = None
 
-        self.Wq_last_para = None
-        self.multi_head_combine_para = None
-        self.Wq_graph_para = None  # Will be set in assign() if use_mean_pool_global_context
+        # ================================================================
+        # SatDINO global context: precomputed cls_token embedding
+        # Provides scene-level semantic understanding from satellite imagery
+        # ================================================================
+        self.use_satdino_global = bool(self.model_params.get('use_satdino_global', False))
+        if self.use_satdino_global:
+            satdino_dim = 384  # SatDINO vit_small cls_token dimension
+            # MLP projection: 384 -> embedding_dim
+            self.satdino_proj = nn.Sequential(
+                nn.Linear(satdino_dim, embedding_dim),
+                nn.ReLU(),
+                nn.Linear(embedding_dim, embedding_dim)
+            )
+            # Query projection (similar to Wq_graph)
+            self.Wq_satdino = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        else:
+            self.satdino_proj = None
+            self.Wq_satdino = None
 
         self.k = None
         self.v = None
         self.single_head_key = None
         self.q_first = None
         self.graph_q = None  # Graph embedding projected to query space
+        self.satdino_q = None  # SatDINO global context projected to query space
 
         # Edge bias (B,N,N) injected into logits
         self.edge_bias: Optional[torch.Tensor] = None
 
     def assign(self, pref):
-        embedding_dim = self.model_params['embedding_dim']
-        head_num = self.model_params['head_num']
-        qkv_dim = self.model_params['qkv_dim']
-
-        hyper_embd = self.hyper_fc1(pref)
-        hyper_embd = self.hyper_fc2(hyper_embd)
-        mid_embd = self.hyper_fc3(hyper_embd)
-
-        self.Wq_first_para = self.hyper_Wq_first(mid_embd[:self.embd_dim]).reshape(embedding_dim, head_num * qkv_dim)
-        self.Wq_last_para = self.hyper_Wq_last(mid_embd[self.embd_dim:2 * self.embd_dim]).reshape(embedding_dim, head_num * qkv_dim)
-        self.Wk_para = self.hyper_Wk(mid_embd[2 * self.embd_dim: 3 * self.embd_dim]).reshape(embedding_dim, head_num * qkv_dim)
-        self.Wv_para = self.hyper_Wv(mid_embd[3 * self.embd_dim: 4 * self.embd_dim]).reshape(embedding_dim, head_num * qkv_dim)
-        self.multi_head_combine_para = self.hyper_multi_head_combine(mid_embd[4 * self.embd_dim: 5 * self.embd_dim]).reshape(head_num * qkv_dim, embedding_dim)
-        
-        # NEW: Compute Wq_graph_para for mean pooling global context
-        if self.use_mean_pool_global_context and self.hyper_Wq_graph is not None:
-            self.Wq_graph_para = self.hyper_Wq_graph(mid_embd[:self.embd_dim]).reshape(embedding_dim, head_num * qkv_dim)
-        else:
-            self.Wq_graph_para = None
+        """Legacy method for compatibility. No-op in single-objective mode."""
+        # In single-objective mode, we use fixed weights, so this is a no-op.
+        # Kept for API compatibility with existing training/testing code.
+        pass
 
     def set_kv(self, encoded_nodes, node_size: Optional[int] = None):
         """Cache K/V for decoder attention.
@@ -1642,31 +1786,57 @@ class TSP_Decoder(nn.Module):
         if self.use_mean_pool_global_context:
             # Ablation mode: only use node tokens as K/V
             node_tokens = encoded_nodes[:, :self.node_size, :]  # (B, N, E)
-            self.k = reshape_by_heads(F.linear(node_tokens, self.Wk_para), head_num=head_num)
-            self.v = reshape_by_heads(F.linear(node_tokens, self.Wv_para), head_num=head_num)
+            self.k = reshape_by_heads(self.Wk(node_tokens), head_num=head_num)
+            self.v = reshape_by_heads(self.Wv(node_tokens), head_num=head_num)
             
             # Compute graph embedding (mean of node tokens) and project to query space
             graph_emb = node_tokens.mean(dim=1, keepdim=True)  # (B, 1, E)
             self.graph_q = reshape_by_heads(
-                F.linear(graph_emb, self.Wq_graph_para), head_num=head_num
+                self.Wq_graph(graph_emb), head_num=head_num
             )  # (B, head_num, 1, qkv_dim)
             
             # Set num_img_tokens to 0 since we don't use img tokens
             self.num_img_tokens = 0
         else:
             # Normal mode: use all tokens (node + img)
-            self.k = reshape_by_heads(F.linear(encoded_nodes, self.Wk_para), head_num=head_num)
-            self.v = reshape_by_heads(F.linear(encoded_nodes, self.Wv_para), head_num=head_num)
+            self.k = reshape_by_heads(self.Wk(encoded_nodes), head_num=head_num)
+            self.v = reshape_by_heads(self.Wv(encoded_nodes), head_num=head_num)
             self.graph_q = None
 
         self.single_head_key = encoded_nodes[:, :self.node_size].transpose(1, 2)
 
     def set_q1(self, encoded_q1):
         head_num = self.model_params['head_num']
-        self.q_first = reshape_by_heads(F.linear(encoded_q1, self.Wq_first_para), head_num=head_num)
+        self.q_first = reshape_by_heads(self.Wq_first(encoded_q1), head_num=head_num)
 
     def set_edge_bias(self, edge_bias: Optional[torch.Tensor]):
         self.edge_bias = edge_bias
+
+    def set_satdino_context(self, satdino_emb):
+        """Cache SatDINO global context.
+        
+        Projects precomputed cls_token embedding through MLP and query projection,
+        then caches for use in forward pass.
+        
+        Args:
+            satdino_emb: [B, 384] or [384] precomputed SatDINO cls_token embedding
+        """
+        if satdino_emb is not None and self.use_satdino_global:
+            # Ensure batch dimension
+            if satdino_emb.dim() == 1:
+                satdino_emb = satdino_emb.unsqueeze(0)  # [1, 384]
+            
+            # MLP projection: [B, 384] -> [B, E]
+            projected = self.satdino_proj(satdino_emb)  # [B, E]
+            projected = projected.unsqueeze(1)  # [B, 1, E]
+            
+            # Query projection
+            head_num = self.model_params['head_num']
+            self.satdino_q = reshape_by_heads(
+                self.Wq_satdino(projected), head_num=head_num
+            )  # [B, head_num, 1, qkv_dim]
+        else:
+            self.satdino_q = None
 
     def forward(self, encoded_last_node, ninf_mask, current_node: Optional[torch.Tensor] = None):
         # encoded_last_node: (B,P,E)
@@ -1674,14 +1844,20 @@ class TSP_Decoder(nn.Module):
 
         head_num = self.model_params['head_num']
 
-        q_last = reshape_by_heads(F.linear(encoded_last_node, self.Wq_last_para), head_num=head_num)
+        q_last = reshape_by_heads(self.Wq_last(encoded_last_node), head_num=head_num)
         q = self.q_first + q_last
         
-        # NEW: Add graph embedding as global context (POMO classic strategy)
+        # Add graph embedding as global context (POMO classic strategy)
         if self.use_mean_pool_global_context and self.graph_q is not None:
             # graph_q: (B, head_num, 1, qkv_dim) -> expand to (B, head_num, pomo_size, qkv_dim)
             pomo_size = q.size(2)
             q = q + self.graph_q.expand(-1, -1, pomo_size, -1)
+
+        # Add SatDINO global context (scene-level semantic understanding)
+        if self.use_satdino_global and self.satdino_q is not None:
+            # satdino_q: (B, head_num, 1, qkv_dim) -> expand to (B, head_num, pomo_size, qkv_dim)
+            pomo_size = q.size(2)
+            q = q + self.satdino_q.expand(-1, -1, pomo_size, -1)
 
         # Number of non-node tokens appended after nodes (patch tokens / node ROIs / global tokens)
         # Note: num_img_tokens=0 is valid when use_mean_pool_global_context=True (no img tokens in K/V)
@@ -1699,7 +1875,7 @@ class TSP_Decoder(nn.Module):
             device=ninf_mask.device, dtype=ninf_mask.dtype
         )
         out_concat = multi_head_attention(q, self.k, self.v, rank3_ninf_mask=torch.cat((ninf_mask, zeros), dim=-1))
-        mh_atten_out = F.linear(out_concat, self.multi_head_combine_para)
+        mh_atten_out = self.multi_head_combine(out_concat)
 
         score = torch.matmul(mh_atten_out, self.single_head_key)
 

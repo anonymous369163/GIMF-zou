@@ -54,10 +54,13 @@ class MultiDatasetLoader:
                 'dist_matrix': data['undirected_dist_norm'],
                 'euclid_dist': euclid_dist_norm,  # 新增：归一化的欧式距离矩阵
                 'basemap_path': ds['basemap_path'],
+                'satdino_emb_path': ds.get('satdino_emb_path', None),  # SatDINO global context embedding
                 'total_instances': data['matched_node_norm'].shape[0],
                 'current_idx': 0,
             }
             print(f"  Loaded {self.data_cache[i]['total_instances']} instances")
+            if self.data_cache[i]['satdino_emb_path'] is not None:
+                print(f"  [OK] Found SatDINO embedding")
         
         print(f"All {self.num_datasets} datasets loaded successfully!")
         print(f"Dataset switch interval: {switch_interval} batches")
@@ -77,6 +80,7 @@ class MultiDatasetLoader:
             dist_matrix: torch.Tensor (batch_size, problem_size, problem_size) - road distance
             euclid_dist: torch.Tensor or None (batch_size, problem_size, problem_size) - Euclidean distance
             basemap_path: str (path to the corresponding basemap)
+            satdino_emb_path: str or None (path to the SatDINO embedding, for global context)
             dataset_name: str (name of the selected dataset)
         """
         if strategy == 'random':
@@ -122,6 +126,7 @@ class MultiDatasetLoader:
             torch.tensor(dist_matrix, dtype=torch.float32),
             euclid_dist,
             ds['basemap_path'],
+            ds['satdino_emb_path'],  # SatDINO global context embedding path
             ds['name']
         )
     

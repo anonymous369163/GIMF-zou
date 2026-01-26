@@ -18,6 +18,7 @@ class Reset_State:
     # shape: (batch, problem, 2)
     xy_img: torch.Tensor = None
     euclid_distance_matrix: torch.Tensor = None  # (batch, problem, problem) - precomputed Euclidean distance
+    satdino_emb: torch.Tensor = None  # [384] - precomputed SatDINO cls_token embedding for global context
 
 @dataclass
 class Step_State:
@@ -113,8 +114,15 @@ class TSPEnv:
         self.basemap_normalize = env_params.get('basemap_normalize', 'none')
         self.basemap_norm_clip = env_params.get('basemap_norm_clip', None)
 
+        # SatDINO global context configuration
+        ####################################
+        self.use_satdino_global = env_params.get('use_satdino_global', False)
+        self.satdino_emb_cache = {}  # Cache for SatDINO embeddings: {path: tensor}
+        self.current_satdino_emb = None  # [384] Current SatDINO cls_token embedding
+
     def load_problems(self, batch_size, aug_factor=1, problems=None, distance_matrix=None, 
-                      euclid_distance_matrix=None, basemap_path=None, multimodal_augment=False):
+                      euclid_distance_matrix=None, basemap_path=None, satdino_emb_path=None,
+                      multimodal_augment=False):
         """
         Load problems with basemap support
 
@@ -126,6 +134,7 @@ class TSPEnv:
             euclid_distance_matrix: Pre-computed Euclidean distance matrix (optional), shape (batch, problem, problem)
                                    Should use the same normalization as distance_matrix for correct detour calculation
             basemap_path: Path to the basemap file (optional, for multi-dataset support)
+            satdino_emb_path: Path to the precomputed SatDINO embedding (optional, for global context)
             multimodal_augment: If True, apply synchronized random transformation to both 
                                node coordinates and basemap (requires use_basemap=True)
         """
@@ -223,6 +232,25 @@ class TSPEnv:
                 cache_key = (self.current_basemap_path, self.img_size, self.basemap_normalize, self.basemap_norm_clip)
                 self.basemap_cache[cache_key] = self.basemap_resized
 
+        # Load SatDINO embedding for global context
+        if self.use_satdino_global and satdino_emb_path is not None:
+            if satdino_emb_path in self.satdino_emb_cache:
+                self.current_satdino_emb = self.satdino_emb_cache[satdino_emb_path]
+            else:
+                import numpy as np
+                emb = np.load(satdino_emb_path)  # [384]
+                self.current_satdino_emb = torch.from_numpy(emb).float()
+                self.satdino_emb_cache[satdino_emb_path] = self.current_satdino_emb
+            
+            # Move to correct device if needed
+            if self.current_satdino_emb.device != device:
+                self.current_satdino_emb = self.current_satdino_emb.to(device)
+                # Update cache with device-correct tensor
+                self.satdino_emb_cache[satdino_emb_path] = self.current_satdino_emb
+        elif self.use_satdino_global and satdino_emb_path is None:
+            # No embedding available for this dataset
+            self.current_satdino_emb = None
+
         # Multimodal synchronized augmentation
         # Apply the same random geometric transformation to both coordinates and basemap
         # IMPORTANT: Use a local variable for the transformed basemap to avoid accumulating
@@ -319,7 +347,7 @@ class TSPEnv:
 
         reward = None
         done = False
-        return Reset_State(self.problems, self.xy_img, self.euclid_distance_matrix), reward, done
+        return Reset_State(self.problems, self.xy_img, self.euclid_distance_matrix, self.current_satdino_emb), reward, done
 
     def pre_step(self):
         reward = None

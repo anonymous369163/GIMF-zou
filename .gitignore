@@ -34,3 +34,4 @@ profiler_logs/
 /GIMF-P/MOTSP/POMO/test_results
 /GIMF-P/MOTSP/POMO/figures
 MMDataset/Gen_dataset.zip
+GIMF-P/MOTSP/POMO/train_motsp_n20_single_obj.py

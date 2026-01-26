@@ -17,6 +17,8 @@ parser.add_argument('--batch_size', type=int, default=64, help='Training batch s
 parser.add_argument('--lr', type=float, default=1e-4, help='Learning rate (default: 1e-4)')
 parser.add_argument('--seed', type=int, default=1234, help='Random seed (default: 1234)')
 parser.add_argument('--validation_interval', type=int, default=10, help='Validate every N epochs (default: 10, 0 to disable)')
+parser.add_argument('--early_stop_patience', type=int, default=5, help='Early stopping patience: stop if no improvement for N validations (default: 5, 0 to disable)')
+parser.add_argument('--save_best_model', type=int, default=1, help='Save best model based on validation gap (default: 1)')
 
 # Dataset settings
 parser.add_argument('--dataset_root', type=str, default='../../../MMDataset/Gen_dataset',
@@ -72,6 +74,9 @@ parser.add_argument('--edge_sup_enable', type=int, default=0, help='Enable edge 
 parser.add_argument('--edge_sup_weight', type=float, default=1.0, help='Edge supervised loss weight (default: 1.0)')
 parser.add_argument('--edge_rank_enable', type=int, default=1, help='Enable edge ranking loss (default: 1)')
 parser.add_argument('--edge_rank_weight', type=float, default=1.0, help='Edge ranking loss weight (default: 1.0, 消融实验显示较高权重更好)')
+parser.add_argument('--edge_rank_multilevel', type=int, default=0, help='Enable multi-level Hard Negative Mining (default: 0)')
+parser.add_argument('--edge_rank_k_levels', type=str, default='5,10', help='Comma-separated k values for multi-level ranking (default: "5,10")')
+parser.add_argument('--edge_rank_level_weights', type=str, default='', nargs='?', const='', help='Comma-separated weights for each level (default: empty=equal weights)')
 
 # Node Basemap (方案A) - 为每个节点提取ROI特征
 parser.add_argument('--use_node_basemap', type=int, default=1, help='Enable node basemap ROI features (方案A, default: 1)')
@@ -109,7 +114,9 @@ parser.add_argument('--global_roi_embed', type=str, default='cnn', choices=['fla
 parser.add_argument('--global_roi_cnn_pool_size', type=int, default=4,
                     help='AdaptiveAvgPool size for global CNN encoder (default: 4)')
 parser.add_argument('--share_local_global_cnn', type=int, default=1,
-                    help='Share CNN conv layers between local ROI and global tokens (0=separate, 1=share, default: 0)')
+                    help='Share CNN conv layers between local ROI and global tokens (0=separate, 1=share, default: 1)')
+parser.add_argument('--share_local_global_mlp', type=int, default=1,
+                    help='Share MLP (FC layers) after CNN between local ROI and global tokens (0=separate, 1=share, default: 1)')
 parser.add_argument('--global_use_point_channel', type=int, default=1,
                     help='Include point channel in global tokens to see node distribution (0=off, 1=on, default: 1)')
 
@@ -157,6 +164,10 @@ parser.add_argument('--encoder_drop_img_tokens', type=int, default=0,
                     help='Drop img tokens from encoder output, only return node tokens (0=keep, 1=drop, default: 0)')
 parser.add_argument('--use_mean_pool_global_context', type=int, default=0,
                     help='Use mean pooling of node embeddings as global context in decoder (0=off, 1=on, default: 0)')
+
+# SatDINO Global Context: precomputed cls_token embedding from satellite imagery
+parser.add_argument('--use_satdino_global', type=int, default=0,
+                    help='Use precomputed SatDINO cls_token as global context in decoder (0=off, 1=on, default: 0)')
 
 # Multi-token ROI mode: represent each node's ROI as multiple spatial tokens for richer information
 parser.add_argument('--basemap_roi_multi_tokens', type=int, default=0,
@@ -273,6 +284,9 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
                 print(f"Warning: Missing files in {subfolder}")
                 continue
             
+            # Find SatDINO embedding file (optional, for global context)
+            satdino_emb_files = glob.glob(os.path.join(subfolder, 'satdino_emb_*.npy'))
+            
             # Extract location info from folder name for dataset name
             parts = folder_name.split('_')
             if len(parts) >= 3:
@@ -288,6 +302,7 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
                 'name': f'{region_name}_{loc_name}',
                 'npz_path': npz_files[0],
                 'basemap_path': basemap_files[0],
+                'satdino_emb_path': satdino_emb_files[0] if satdino_emb_files else None,
                 'region': region_coord,
             })
     
@@ -346,6 +361,9 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None):
             if not npz_files or not basemap_files:
                 continue
             
+            # Find SatDINO embedding file (optional, for global context)
+            satdino_emb_files = glob.glob(os.path.join(subfolder, 'satdino_emb_*.npy'))
+            
             parts = folder_name.split('_')
             if len(parts) >= 3:
                 lat, lon = parts[1], parts[2]
@@ -358,6 +376,7 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None):
                 'name': f'{region_name}_{loc_name}',
                 'npz_path': npz_files[0],
                 'basemap_path': basemap_files[0],
+                'satdino_emb_path': satdino_emb_files[0] if satdino_emb_files else None,
                 'region': region_coord,
             })
         
@@ -498,6 +517,9 @@ env_params = {
     'basemap_dir': 'data',
     'basemap_pattern': 'basemap_{id}.tif',
     'default_basemap_id': '0',
+    
+    # SatDINO global context: precomputed cls_token embedding from satellite imagery
+    'use_satdino_global': bool(args.use_satdino_global),
 }
 
 model_params = {
@@ -532,14 +554,18 @@ model_params = {
     'edge_sparse_threshold': args.edge_sparse_threshold,  # Use sparse when N > threshold (0 to disable)
     'edge_sparse_k': args.edge_sparse_k,                  # Number of neighbors in sparse mode
     
-    # SatDINO pretrained model (如果需要使用 SatDINO)
-    'pretrained_satdino': False,  # 设置为 True 启用 SatDINO
+    # SatDINO pretrained model (如果需要使用 SatDINO 作为 PatchEmbedding)
+    'pretrained_satdino': False,  # 设置为 True 启用 SatDINO 替代 PatchEmbedding
     # 启用 SatDINO 时需要提供以下参数：
     'satdino_ckpt_path': '../../../SatDINO/SatDINO-main/checkpoints/satdino-vit_small-16.pth',  # 相对于训练脚本的路径
     'satdino_layer_idx': -1,          # 使用最后一层特征，也可以用 -4/-6 做更通用的中间层
     'satdino_freeze': True,           # 先冻结，验证 OK 后再考虑解冻最后K层微调
     'satdino_mean': (0.4289243221282959, 0.436435729265213, 0.33658021688461304),  # 数据集统计的均值
     'satdino_std': (0.18790578842163086, 0.15177381038665771, 0.15511956810951233),  # 数据集统计的标准差
+    
+    # SatDINO global context: precomputed cls_token embedding from satellite imagery
+    # 使用离线预计算的 SatDINO cls_token 作为全局上下文注入 decoder
+    'use_satdino_global': bool(args.use_satdino_global),
 }
 
 # Calculate img_size and patch_size based on adaptive mode
@@ -606,6 +632,7 @@ model_params.update({
     "global_roi_cnn_pool_size": args.global_roi_cnn_pool_size,  # CNN pool size for global
     "global_use_point_channel": bool(args.global_use_point_channel),  # Include point channel in global tokens
     "share_local_global_cnn": bool(args.share_local_global_cnn),  # Share CNN conv layers
+    "share_local_global_mlp": bool(args.share_local_global_mlp),  # Share MLP (FC layers) after CNN
 
     # Common basemap parameters
     "basemap_channel_start": args.basemap_channel_start,
@@ -692,6 +719,10 @@ trainer_params = {
     'validation_batch_size': 64,  # Batch size for validation
     'validation_datasets': TEST_DATASETS,  # Use held-out test locations for validation (unseen satellite images)
     
+    # Early stopping and best model saving
+    'early_stop_patience': args.early_stop_patience,  # Stop if no improvement for N validations (0 to disable)
+    'save_best_model': bool(args.save_best_model),  # Save best model based on validation gap
+    
     # Edge-aware multi-task training (roadnet supervision)
     'edge_pretrain': {
         'enable': bool(args.edge_pretrain_enable),
@@ -710,6 +741,10 @@ trainer_params = {
         'margin': 0.5,
         'unreachable_threshold': None,
         'eps': 1e-6,
+        # Multi-level Hard Negative Mining
+        'multilevel': bool(args.edge_rank_multilevel),
+        'k_levels': [int(k) for k in args.edge_rank_k_levels.split(',')],
+        'level_weights': [float(w) for w in args.edge_rank_level_weights.split(',') if w.strip()] if (args.edge_rank_level_weights and args.edge_rank_level_weights.strip()) else None,
     },
 
     'logging': {

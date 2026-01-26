@@ -161,6 +161,9 @@ EDGE_SUP_ENABLE=0               # Disable edge supervised loss (消融实验显�
 EDGE_SUP_WEIGHT=1.0             # Edge supervised loss weight
 EDGE_RANK_ENABLE=1              # Enable edge ranking loss
 EDGE_RANK_WEIGHT=1.0            # Edge ranking loss weight (消融实验显示较高权重更好)
+EDGE_RANK_MULTILEVEL=1          # Enable multi-level Hard Negative Mining (0=off, 1=on)
+EDGE_RANK_K_LEVELS="5,10"       # K values for multi-level ranking (comma-separated)
+EDGE_RANK_LEVEL_WEIGHTS=""      # Weights for each level (empty=equal weights, e.g., "0.5,1.0")
 
 #-----------------------------------------------------------------------------
 # Node Basemap (方案A) - 为每个节点提取ROI特征
@@ -196,6 +199,7 @@ GLOBAL_ROI_EMBED="cnn"          # Global embedding: "flat", "cnn", or "stats" - 
 GLOBAL_ROI_CNN_POOL_SIZE=4      # AdaptiveAvgPool size for global CNN encoder
 GLOBAL_USE_POINT_CHANNEL=1      # Include point channel in global tokens (0=off, 1=on) - 让global tokens看到节点分布
 SHARE_LOCAL_GLOBAL_CNN=1        # NEW: Share CNN conv layers between local ROI and global (1=share, 0=separate)
+SHARE_LOCAL_GLOBAL_MLP=1        # NEW: Share MLP (FC layers) after CNN between local ROI and global (1=share, 0=separate)
 
 #-----------------------------------------------------------------------------
 # Basemap Alpha (标量注入) - 当前版本支持的两种融合方式
@@ -251,6 +255,13 @@ ROI_NODE_FUSION_USE_REFINED=0                  # NEW: Use refined ROI (out_img[:
 #-----------------------------------------------------------------------------
 ENCODER_DROP_IMG_TOKENS=0                      # NEW: Drop img tokens from encoder output (0=keep, 1=drop)
 USE_MEAN_POOL_GLOBAL_CONTEXT=0                 # NEW: Use mean pooling of node embeddings as global context in decoder (0=off, 1=on)
+
+#-----------------------------------------------------------------------------
+# SatDINO Global Context (场景级语义理解)
+# 使用预计算的 SatDINO cls_token 作为全局上下文注入 decoder
+# 需要先运行 precompute_satdino_embeddings.py 生成 satdino_emb_*.npy 文件
+#-----------------------------------------------------------------------------
+USE_SATDINO_GLOBAL=0                           # NEW: Use precomputed SatDINO cls_token as global context (0=off, 1=on)
 
 # Legacy injection parameters (only used when LOCAL_ROI_AS_IMG_TOKENS=0)
 USE_INITIAL_FUSION=0            # 初始融合: 0=关闭, 1=开启 (仅在Injection模式下生效)
@@ -326,6 +337,7 @@ echo "Edge-aware Auxiliary Losses:"
 echo "  - edge_pretrain: enable=$EDGE_PRETRAIN_ENABLE, epochs=$EDGE_PRETRAIN_EPOCHS"
 echo "  - edge_supervised: enable=$EDGE_SUP_ENABLE, weight=$EDGE_SUP_WEIGHT"
 echo "  - edge_ranking: enable=$EDGE_RANK_ENABLE, weight=$EDGE_RANK_WEIGHT"
+echo "  - edge_rank_multilevel: $EDGE_RANK_MULTILEVEL (k_levels=$EDGE_RANK_K_LEVELS)"
 echo ""
 echo "Node Basemap (方案A) - Local ROI:"
 echo "  - use_node_basemap: $USE_NODE_BASEMAP"
@@ -347,6 +359,7 @@ echo "  - global_roi_embed: $GLOBAL_ROI_EMBED"
 echo "  - global_roi_cnn_pool_size: $GLOBAL_ROI_CNN_POOL_SIZE"
 echo "  - global_use_point_channel: $GLOBAL_USE_POINT_CHANNEL"
 echo "  - share_local_global_cnn: $SHARE_LOCAL_GLOBAL_CNN"
+echo "  - share_local_global_mlp: $SHARE_LOCAL_GLOBAL_MLP"
 echo ""
 echo "Common Basemap Parameters:"
 echo "  - basemap_channel_start: $BASEMAP_CHANNEL_START"
@@ -434,6 +447,9 @@ CMD="python train_motsp_n20_single_obj.py \
     --edge_sup_weight $EDGE_SUP_WEIGHT \
     --edge_rank_enable $EDGE_RANK_ENABLE \
     --edge_rank_weight $EDGE_RANK_WEIGHT \
+    --edge_rank_multilevel $EDGE_RANK_MULTILEVEL \
+    --edge_rank_k_levels $EDGE_RANK_K_LEVELS \
+    --edge_rank_level_weights "$EDGE_RANK_LEVEL_WEIGHTS" \
     --use_node_basemap $USE_NODE_BASEMAP \
     --basemap_roi_embed $BASEMAP_ROI_EMBED \
     --basemap_roi_k $BASEMAP_ROI_K \
@@ -453,6 +469,7 @@ CMD="python train_motsp_n20_single_obj.py \
     --global_roi_cnn_pool_size $GLOBAL_ROI_CNN_POOL_SIZE \
     --global_use_point_channel $GLOBAL_USE_POINT_CHANNEL \
     --share_local_global_cnn $SHARE_LOCAL_GLOBAL_CNN \
+    --share_local_global_mlp $SHARE_LOCAL_GLOBAL_MLP \
     --basemap_channel_start $BASEMAP_CHANNEL_START \
     --basemap_dropout_p $BASEMAP_DROPOUT_P \
     --basemap_smooth_kernel $BASEMAP_SMOOTH_KERNEL \
@@ -468,6 +485,7 @@ CMD="python train_motsp_n20_single_obj.py \
     --roi_node_fusion_use_refined $ROI_NODE_FUSION_USE_REFINED \
     --encoder_drop_img_tokens $ENCODER_DROP_IMG_TOKENS \
     --use_mean_pool_global_context $USE_MEAN_POOL_GLOBAL_CONTEXT \
+    --use_satdino_global $USE_SATDINO_GLOBAL \
     --use_initial_fusion $USE_INITIAL_FUSION \
     --roi_inject_each_layer $ROI_INJECT_EACH_LAYER \
     --roi_inject_init $ROI_INJECT_INIT \
