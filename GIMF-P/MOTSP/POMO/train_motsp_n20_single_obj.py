@@ -23,6 +23,10 @@ parser.add_argument('--save_best_model', type=int, default=1, help='Save best mo
 # Dataset settings
 parser.add_argument('--dataset_root', type=str, default='../../../MMDataset/Gen_dataset',
                     help='Root directory of dataset (default: ../../../MMDataset/Gen_dataset)')
+parser.add_argument('--problem_size', type=int, default=20,
+                    help='Problem size (number of nodes), e.g., 20 or 50 (default: 20)')
+parser.add_argument('--npz_suffix', type=str, default='p20',
+                    help='NPZ file suffix to match, e.g., "p20" or "p50" (default: p20)')
 parser.add_argument('--regions', type=str, default='hangzhou',
                     help='Comma-separated list of regions to use. Options: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all (default: hangzhou)')
 parser.add_argument('--train_folders', type=str, default='04-15',
@@ -239,7 +243,7 @@ def get_selected_regions(regions_arg):
     
     return selected
 
-def build_datasets_from_regions(dataset_root, regions, folder_indices):
+def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffix='p20'):
     """
     Build DATASETS list by scanning specified regions and folders.
     
@@ -247,6 +251,7 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
         dataset_root: Root directory of the dataset (e.g., ../../../MMDataset/Gen_dataset)
         regions: List of region coordinate strings (e.g., ['30.256330_120.159448'])
         folder_indices: List of folder indices to include (e.g., [4, 5, 6, ...])
+        npz_suffix: NPZ file suffix to match, e.g., 'p20' or 'p50' (default: 'p20')
     
     Returns:
         List of dataset configurations
@@ -276,12 +281,12 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
             if folder_idx not in folder_indices:
                 continue
             
-            # Find npz and basemap files
-            npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            # Find npz and basemap files (use npz_suffix to match correct file)
+            npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:
-                print(f"Warning: Missing files in {subfolder}")
+                print(f"Warning: Missing files in {subfolder} (looking for *_{npz_suffix}.npz)")
                 continue
             
             # Find SatDINO embedding file (optional, for global context)
@@ -309,7 +314,7 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
     return datasets
 
 
-def build_datasets_with_random_split(dataset_root, regions, split_seed=None):
+def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz_suffix='p20'):
     """
     Build train and test datasets with random split per city.
     Each city independently and randomly selects 1 location as test, rest as train.
@@ -318,6 +323,7 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None):
         dataset_root: Root directory of the dataset
         regions: List of region coordinate strings
         split_seed: Random seed for reproducibility (None for random)
+        npz_suffix: NPZ file suffix to match, e.g., 'p20' or 'p50' (default: 'p20')
     
     Returns:
         train_datasets: List of training dataset configurations
@@ -355,7 +361,7 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None):
             except (ValueError, IndexError):
                 continue
             
-            npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
+            npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:
@@ -454,12 +460,16 @@ print(f"  Selected regions: {args.regions}")
 print(f"  Regions resolved: {[COORD_TO_NAME.get(r, r) for r in selected_regions]}")
 print(f"  Split strategy: {args.split_strategy}")
 
+print(f"  Problem size: {args.problem_size}")
+print(f"  NPZ suffix: {args.npz_suffix}")
+
 if args.split_strategy == 'random_per_city':
     # Each city independently and randomly selects 1 location as test
     DATASETS, TEST_DATASETS, split_info = build_datasets_with_random_split(
         dataset_root=args.dataset_root,
         regions=selected_regions,
-        split_seed=args.split_seed
+        split_seed=args.split_seed,
+        npz_suffix=args.npz_suffix
     )
     print(f"  Split seed: {args.split_seed if args.split_seed is not None else 'random'}")
     print(f"  Random split per city:")
@@ -474,13 +484,15 @@ else:
     DATASETS = build_datasets_from_regions(
         dataset_root=args.dataset_root,
         regions=selected_regions,
-        folder_indices=train_folder_indices
+        folder_indices=train_folder_indices,
+        npz_suffix=args.npz_suffix
     )
     # Build TEST_DATASETS from test_folders for validation on unseen locations
     TEST_DATASETS = build_datasets_from_regions(
         dataset_root=args.dataset_root,
         regions=selected_regions,
-        folder_indices=test_folder_indices
+        folder_indices=test_folder_indices,
+        npz_suffix=args.npz_suffix
     )
     print(f"  Training folders: {args.train_folders} -> {train_folder_indices}")
     print(f"  Test folders: {args.test_folders} -> {test_folder_indices}")
@@ -493,8 +505,8 @@ print(f"{'='*60}\n")
 
 
 env_params = {
-    'problem_size': 20,
-    'pomo_size': 20,
+    'problem_size': args.problem_size,
+    'pomo_size': args.problem_size,  # POMO size equals problem size
     'num_objectives': 1,
     'use_basemap': bool(args.use_basemap),  # Enable basemap as additional channel
     

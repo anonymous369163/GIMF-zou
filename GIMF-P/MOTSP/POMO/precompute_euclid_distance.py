@@ -61,7 +61,7 @@ def process_npz_file(npz_path, overwrite=False):
     
     # 获取坐标和归一化参考值
     coords_3857 = data['matched_node_xy_3857']  # (N, n, 2)
-    distance_ref_m = float(data['meta_distance_ref_m'])
+    distance_ref_m = float(data['meta_distance_ref_m'].item() if hasattr(data['meta_distance_ref_m'], 'item') else data['meta_distance_ref_m'])
     
     print(f"  Coordinates shape: {coords_3857.shape}")
     print(f"  Distance reference: {distance_ref_m:.2f} m")
