@@ -85,15 +85,25 @@ class OptimalSolutionValidator:
                 continue
             
             # Load Euclidean distance matrix if available
+            # IMPORTANT: Prefer 'euclid_dist_norm' (from precompute_euclid_distance.py) over 'euclidean_dist_norm' (from data generation)
+            # because euclid_dist_norm uses the same normalization as road distance (meta_distance_ref_m),
+            # while euclidean_dist_norm may use a different normalization (meta_distance_ref_3857).
             euclid_dist_norm = None
             if 'euclid_dist_norm' in src_data.files:
                 euclid_dist_norm = src_data['euclid_dist_norm'][sample_indices]
+            elif 'euclidean_dist_norm' in src_data.files:
+                euclid_dist_norm = src_data['euclidean_dist_norm'][sample_indices]
+                self.logger.warning(f"Using euclidean_dist_norm for {name} (may have different normalization)")
+            
+            # Get satdino_fmap_path if available (for corridor sampling and three-branch fusion)
+            satdino_fmap_path = ds_config.get('satdino_fmap_path', None)
             
             self.source_data[name] = {
                 'matched_node_norm': src_data['matched_node_norm'][sample_indices],  # (num_samples, problem_size, 2)
                 'undirected_dist_norm': src_data['undirected_dist_norm'][sample_indices],  # (num_samples, problem_size, problem_size)
                 'euclid_dist_norm': euclid_dist_norm,  # (num_samples, problem_size, problem_size) or None
                 'basemap_path': os.path.normpath(os.path.join(script_dir, basemap_path)) if basemap_path else None,
+                'satdino_fmap_path': os.path.normpath(os.path.join(script_dir, satdino_fmap_path)) if satdino_fmap_path else None,
             }
         
         self.dataset_names = list(self.optimal_data.keys())
@@ -113,6 +123,7 @@ class OptimalSolutionValidator:
             euclid_distance_matrix: (batch_size, problem_size, problem_size) or None
             optimal_distances: (batch_size,)
             basemap_path: Path to basemap file or None
+            satdino_fmap_path: Path to precomputed SatDINO feature map or None
         """
         src = self.source_data[dataset_name]
         opt = self.optimal_data[dataset_name]
@@ -127,8 +138,9 @@ class OptimalSolutionValidator:
         
         optimal_distances = opt['optimal_distances_norm'][batch_indices]
         basemap_path = src['basemap_path']
+        satdino_fmap_path = src.get('satdino_fmap_path', None)
         
-        return problems, distance_matrix, euclid_distance_matrix, optimal_distances, basemap_path
+        return problems, distance_matrix, euclid_distance_matrix, optimal_distances, basemap_path, satdino_fmap_path
     
     def get_num_samples(self, dataset_name):
         """Get number of samples for a dataset."""
@@ -451,6 +463,10 @@ class TSPTrainer:
                 self.tb_writer.add_scalar('Train/Edge_Supervised_Loss', epoch_metrics['edge_sup_loss_avg'], epoch)
             if 'edge_rank_loss_avg' in epoch_metrics:
                 self.tb_writer.add_scalar('Train/Edge_Ranking_Loss', epoch_metrics['edge_rank_loss_avg'], epoch)
+            if 'edge_sym_loss_avg' in epoch_metrics:
+                self.tb_writer.add_scalar('Train/Edge_Symmetry_Loss', epoch_metrics['edge_sym_loss_avg'], epoch)
+            if 'edge_huber_loss_avg' in epoch_metrics:
+                self.tb_writer.add_scalar('Train/Edge_Huber_Loss', epoch_metrics['edge_huber_loss_avg'], epoch)
             if epoch_metrics.get('in_pretrain', False):
                 self.tb_writer.add_scalar('Train/In_Pretrain', 1.0, epoch)
             else:
@@ -580,6 +596,8 @@ class TSPTrainer:
         # Edge-aware auxiliary loss metrics
         edge_sup_loss_AM = AverageMeter()
         edge_rank_loss_AM = AverageMeter()
+        edge_sym_loss_AM = AverageMeter()
+        edge_huber_loss_AM = AverageMeter()
         in_pretrain_count = 0
         
         # Gate statistics for monitoring basemap injection
@@ -614,6 +632,10 @@ class TSPTrainer:
                 edge_sup_loss_AM.update(batch_metrics['edge_sup_loss'], batch_size)
             if 'edge_rank_loss' in batch_metrics:
                 edge_rank_loss_AM.update(batch_metrics['edge_rank_loss'], batch_size)
+            if 'edge_sym_loss' in batch_metrics:
+                edge_sym_loss_AM.update(batch_metrics['edge_sym_loss'], batch_size)
+            if 'edge_huber_loss' in batch_metrics:
+                edge_huber_loss_AM.update(batch_metrics['edge_huber_loss'], batch_size)
             if batch_metrics.get('in_pretrain', 0) > 0:
                 in_pretrain_count += 1
             
@@ -637,6 +659,10 @@ class TSPTrainer:
                     self.tb_writer.add_scalar('Batch/Edge_Supervised_Loss', batch_metrics['edge_sup_loss'], self.global_step)
                 if 'edge_rank_loss' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Edge_Ranking_Loss', batch_metrics['edge_rank_loss'], self.global_step)
+                if 'edge_sym_loss' in batch_metrics:
+                    self.tb_writer.add_scalar('Batch/Edge_Symmetry_Loss', batch_metrics['edge_sym_loss'], self.global_step)
+                if 'edge_huber_loss' in batch_metrics:
+                    self.tb_writer.add_scalar('Batch/Edge_Huber_Loss', batch_metrics['edge_huber_loss'], self.global_step)
                 # Gate statistics for monitoring basemap injection
                 if 'gate_mean' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Gate_Mean', batch_metrics['gate_mean'], self.global_step)
@@ -666,6 +692,8 @@ class TSPTrainer:
             # Edge-aware auxiliary losses
             'edge_sup_loss_avg': edge_sup_loss_AM.avg if edge_sup_loss_AM.count > 0 else 0.0,
             'edge_rank_loss_avg': edge_rank_loss_AM.avg if edge_rank_loss_AM.count > 0 else 0.0,
+            'edge_sym_loss_avg': edge_sym_loss_AM.avg if edge_sym_loss_AM.count > 0 else 0.0,
+            'edge_huber_loss_avg': edge_huber_loss_AM.avg if edge_huber_loss_AM.count > 0 else 0.0,
             'in_pretrain': in_pretrain_count > 0,
             # Gate statistics for monitoring basemap injection
             'gate_mean_avg': gate_mean_AM.avg if gate_mean_AM.count > 0 else None,
@@ -684,11 +712,12 @@ class TSPTrainer:
         if self.use_custom_dataset:
             if hasattr(self, 'multi_dataset_loader') and self.multi_dataset_loader is not None:
                 # Multi-dataset mode: sample from multiple datasets with basemap
-                # Returns: problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, dataset_name
-                problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, dataset_name = self.multi_dataset_loader.sample_batch(batch_size)
+                # Returns: problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, satdino_fmap_path, dataset_name
+                problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, satdino_fmap_path, dataset_name = self.multi_dataset_loader.sample_batch(batch_size)
                 self.env.load_problems(batch_size, problems=problems, distance_matrix=dist_matrix, 
                                        euclid_distance_matrix=euclid_dist, basemap_path=basemap_path,
                                        satdino_emb_path=satdino_emb_path,
+                                       satdino_fmap_path=satdino_fmap_path,
                                        multimodal_augment=self.multimodal_augment)
             else:
                 # Legacy single dataset mode
@@ -733,8 +762,16 @@ class TSPTrainer:
         # Compute edge losses only if we have a distance matrix (roadnet supervision)
         loss_edge_sup = torch.tensor(0.0, device=reset_state.problems.device)
         loss_edge_rank = torch.tensor(0.0, device=reset_state.problems.device)
+        loss_edge_sym = torch.tensor(0.0, device=reset_state.problems.device)
+        loss_edge_huber = torch.tensor(0.0, device=reset_state.problems.device)
+        
+        # Get symmetry and huber loss config
+        edge_sym_cfg = self.trainer_params.get('edge_sym_loss', {})
+        edge_huber_cfg = self.trainer_params.get('edge_huber_loss', {})
+        edge_sym_enable = bool(edge_sym_cfg.get('enable', False))
+        edge_huber_enable = bool(edge_huber_cfg.get('enable', False))
 
-        if (edge_sup_enable or edge_rank_enable) and getattr(self.env, 'distance_matrix', None) is not None:
+        if (edge_sup_enable or edge_rank_enable or edge_sym_enable or edge_huber_enable) and getattr(self.env, 'distance_matrix', None) is not None:
             dist_mat = self.env.distance_matrix
             euclid_dist_mat = getattr(self.env, 'euclid_distance_matrix', None)  # Precomputed Euclidean distance
             
@@ -775,6 +812,22 @@ class TSPTrainer:
                         unreachable_threshold=edge_rank_cfg.get('unreachable_threshold', edge_sup_cfg.get('unreachable_threshold', None)),
                         eps=float(edge_rank_cfg.get('eps', 1e-6)),
                     )
+            
+            # Compute symmetry loss
+            if edge_sym_enable and hasattr(self.model, 'compute_edge_symmetry_loss'):
+                loss_edge_sym = self.model.compute_edge_symmetry_loss(
+                    reduction=edge_sym_cfg.get('reduction', 'mean'),
+                )
+            
+            # Compute huber loss
+            if edge_huber_enable and hasattr(self.model, 'compute_edge_huber_loss'):
+                loss_edge_huber = self.model.compute_edge_huber_loss(
+                    distance_matrix=dist_mat,
+                    euclid_distance_matrix=euclid_dist_mat,
+                    problems=reset_state.problems,
+                    delta=float(edge_huber_cfg.get('delta', 1.0)),
+                    eps=float(edge_huber_cfg.get('eps', 1e-6)),
+                )
 
         # Optional pretrain stage: for first K epochs, train only edge losses (no RL rollout)
         pretrain_enable = bool(pretrain_cfg.get('enable', False))
@@ -784,7 +837,9 @@ class TSPTrainer:
         if in_pretrain:
             lam_sup = float(edge_sup_cfg.get('weight', 1.0))
             lam_rank = float(edge_rank_cfg.get('weight', 0.1))
-            loss_mean = lam_sup * loss_edge_sup + lam_rank * loss_edge_rank
+            lam_sym = float(edge_sym_cfg.get('weight', 0.1))
+            lam_huber = float(edge_huber_cfg.get('weight', 0.1))
+            loss_mean = lam_sup * loss_edge_sup + lam_rank * loss_edge_rank + lam_sym * loss_edge_sym + lam_huber * loss_edge_huber
 
             # Backward & step
             self.model.zero_grad()
@@ -805,6 +860,8 @@ class TSPTrainer:
                 'advantage_mean': 0.0,
                 'edge_sup_loss': float(loss_edge_sup.item()),
                 'edge_rank_loss': float(loss_edge_rank.item()),
+                'edge_sym_loss': float(loss_edge_sym.item()),
+                'edge_huber_loss': float(loss_edge_huber.item()),
                 'in_pretrain': 1.0,
             }
 
@@ -830,7 +887,7 @@ class TSPTrainer:
         if self.trainer_params['dec_method'] == "WS":
             tch_reward = (pref * reward).sum(dim=2)
         elif self.trainer_params['dec_method'] == "TCH":
-            z = torch.ones(reward.shape).cuda() * 0.0
+            z = torch.zeros_like(reward)  # Device-agnostic: automatically uses same device as reward
             tch_reward = pref * (reward - z)
             tch_reward, _ = tch_reward.max(dim=2)
         else:
@@ -851,10 +908,12 @@ class TSPTrainer:
         loss_mean = tch_loss.mean()
 
         # Add edge-aware auxiliary losses (multi-task)
-        if (edge_sup_enable or edge_rank_enable):
+        if (edge_sup_enable or edge_rank_enable or edge_sym_enable or edge_huber_enable):
             lam_sup = float(edge_sup_cfg.get('weight', 0.0))
             lam_rank = float(edge_rank_cfg.get('weight', 0.0))
-            loss_mean = loss_mean + lam_sup * loss_edge_sup + lam_rank * loss_edge_rank
+            lam_sym = float(edge_sym_cfg.get('weight', 0.0))
+            lam_huber = float(edge_huber_cfg.get('weight', 0.0))
+            loss_mean = loss_mean + lam_sup * loss_edge_sup + lam_rank * loss_edge_rank + lam_sym * loss_edge_sym + lam_huber * loss_edge_huber
         
         # Collect advantage statistics for TensorBoard
         advantage_std = tch_advantage.std().item()
@@ -899,6 +958,8 @@ class TSPTrainer:
             'advantage_mean': advantage_mean,
             'edge_sup_loss': float(loss_edge_sup.item()),
             'edge_rank_loss': float(loss_edge_rank.item()),
+            'edge_sym_loss': float(loss_edge_sym.item()),
+            'edge_huber_loss': float(loss_edge_huber.item()),
             'in_pretrain': 0.0,
         }
         
@@ -937,7 +998,7 @@ class TSPTrainer:
                     actual_batch_size = len(batch_indices)
                     
                     # Get validation batch
-                    problems, dist_matrix, euclid_dist, opt_dist, basemap_path = \
+                    problems, dist_matrix, euclid_dist, opt_dist, basemap_path, satdino_fmap_path = \
                         self.optimal_validator.get_validation_batch(dataset_name, batch_indices)
                     
                     # Load problems into environment
@@ -946,7 +1007,8 @@ class TSPTrainer:
                         problems=problems, 
                         distance_matrix=dist_matrix,
                         euclid_distance_matrix=euclid_dist,
-                        basemap_path=basemap_path
+                        basemap_path=basemap_path,
+                        satdino_fmap_path=satdino_fmap_path
                     )
                     
                     # Generate preference vector (single objective)

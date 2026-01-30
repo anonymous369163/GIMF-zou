@@ -18,7 +18,8 @@ class Reset_State:
     # shape: (batch, problem, 2)
     xy_img: torch.Tensor = None
     euclid_distance_matrix: torch.Tensor = None  # (batch, problem, problem) - precomputed Euclidean distance
-    satdino_emb: torch.Tensor = None  # [384] - precomputed SatDINO cls_token embedding for global context
+    satdino_emb: torch.Tensor = None   # [384] - precomputed SatDINO cls_token for global context
+    satdino_fmap: torch.Tensor = None  # [384, 14, 14] - precomputed SatDINO spatial feature map for corridor sampling
 
 @dataclass
 class Step_State:
@@ -113,16 +114,26 @@ class TSPEnv:
         # - 'zscore': per-basemap z-score normalization (improves cross-city robustness)
         self.basemap_normalize = env_params.get('basemap_normalize', 'none')
         self.basemap_norm_clip = env_params.get('basemap_norm_clip', None)
+        
+        # Soft binary enhancement (optional)
+        # Applies sigmoid((x - threshold) * sharpness) to enhance road contrast
+        # Useful at low resolutions (e.g., 64x64) where roads may become blurry
+        self.use_soft_binary = env_params.get('use_soft_binary', False)
+        self.soft_binary_threshold = env_params.get('soft_binary_threshold', 0.5)
+        self.soft_binary_sharpness = env_params.get('soft_binary_sharpness', 10.0)
 
         # SatDINO global context configuration
         ####################################
         self.use_satdino_global = env_params.get('use_satdino_global', False)
-        self.satdino_emb_cache = {}  # Cache for SatDINO embeddings: {path: tensor}
-        self.current_satdino_emb = None  # [384] Current SatDINO cls_token embedding
+        self.use_precomputed_satdino = env_params.get('use_precomputed_satdino', False)
+        self.satdino_emb_cache = {}   # Cache for SatDINO cls_token: {path: tensor}
+        self.satdino_fmap_cache = {}  # Cache for SatDINO spatial feature map: {path: tensor}
+        self.current_satdino_emb = None   # [384] Current SatDINO cls_token embedding
+        self.current_satdino_fmap = None  # [384, 14, 14] Current SatDINO spatial feature map
 
     def load_problems(self, batch_size, aug_factor=1, problems=None, distance_matrix=None, 
                       euclid_distance_matrix=None, basemap_path=None, satdino_emb_path=None,
-                      multimodal_augment=False):
+                      satdino_fmap_path=None, multimodal_augment=False):
         """
         Load problems with basemap support
 
@@ -134,7 +145,8 @@ class TSPEnv:
             euclid_distance_matrix: Pre-computed Euclidean distance matrix (optional), shape (batch, problem, problem)
                                    Should use the same normalization as distance_matrix for correct detour calculation
             basemap_path: Path to the basemap file (optional, for multi-dataset support)
-            satdino_emb_path: Path to the precomputed SatDINO embedding (optional, for global context)
+            satdino_emb_path: Path to precomputed SatDINO cls_token [384] (optional, for global context)
+            satdino_fmap_path: Path to precomputed SatDINO spatial feature map [384, 14, 14] (optional, for corridor sampling)
             multimodal_augment: If True, apply synchronized random transformation to both 
                                node coordinates and basemap (requires use_basemap=True)
         """
@@ -190,8 +202,10 @@ class TSPEnv:
                 self.basemap_resized is None or 
                 self.basemap_resized.shape[0] != self.img_size):
                 
-                # Try to get from cache first
-                cache_key = (actual_basemap_path, self.img_size, self.basemap_normalize, self.basemap_norm_clip)
+                # Try to get from cache first (include soft_binary params in cache key)
+                cache_key = (actual_basemap_path, self.img_size, self.basemap_normalize, 
+                            self.basemap_norm_clip, self.use_soft_binary, 
+                            self.soft_binary_threshold, self.soft_binary_sharpness)
                 if cache_key in self.basemap_cache:
                     self.basemap_resized = self.basemap_cache[cache_key]
                 else:
@@ -201,6 +215,31 @@ class TSPEnv:
                         resolution=self.img_size,
                         downscale_method='AREA'
                     )
+                    
+                    # Apply soft binary enhancement BEFORE normalization
+                    # This improves road contrast at low resolutions (e.g., 64x64)
+                    # Uses adaptive threshold based on image statistics to preserve road details
+                    if self.use_soft_binary:
+                        bm = self.basemap_resized
+                        # Ensure values are in [0, 1] range first
+                        bm = torch.clamp(bm, 0.0, 1.0)
+                        
+                        # Threshold options:
+                        # - 'mean': use image mean (strong contrast, recommended)
+                        # - 'adaptive': use mean + 0.5*std (mild, preserves more detail)
+                        # - float: fixed threshold value
+                        if self.soft_binary_threshold == 'mean':
+                            # Strong contrast: background -> 0, roads -> 1
+                            threshold = bm.mean()
+                        elif self.soft_binary_threshold == 'adaptive':
+                            # Mild: preserves more road details
+                            threshold = bm.mean() + 0.5 * bm.std()
+                        else:
+                            threshold = float(self.soft_binary_threshold)
+                        
+                        # Apply soft binary: sigmoid((x - threshold) * sharpness)
+                        bm = torch.sigmoid((bm - threshold) * self.soft_binary_sharpness)
+                        self.basemap_resized = bm
 
                     # Optional normalization for improved generalization
                     if self.basemap_normalize == 'zscore':
@@ -229,10 +268,12 @@ class TSPEnv:
             self.basemap_resized = self.basemap_resized.to(device)
             # Update cache with device-correct tensor
             if self.current_basemap_path is not None:
-                cache_key = (self.current_basemap_path, self.img_size, self.basemap_normalize, self.basemap_norm_clip)
+                cache_key = (self.current_basemap_path, self.img_size, self.basemap_normalize, 
+                            self.basemap_norm_clip, self.use_soft_binary,
+                            self.soft_binary_threshold, self.soft_binary_sharpness)
                 self.basemap_cache[cache_key] = self.basemap_resized
 
-        # Load SatDINO embedding for global context
+        # Load SatDINO cls_token for global context
         if self.use_satdino_global and satdino_emb_path is not None:
             if satdino_emb_path in self.satdino_emb_cache:
                 self.current_satdino_emb = self.satdino_emb_cache[satdino_emb_path]
@@ -250,6 +291,25 @@ class TSPEnv:
         elif self.use_satdino_global and satdino_emb_path is None:
             # No embedding available for this dataset
             self.current_satdino_emb = None
+        
+        # Load SatDINO spatial feature map for corridor sampling and three-branch fusion
+        if self.use_precomputed_satdino and satdino_fmap_path is not None:
+            if satdino_fmap_path in self.satdino_fmap_cache:
+                self.current_satdino_fmap = self.satdino_fmap_cache[satdino_fmap_path]
+            else:
+                import numpy as np
+                fmap = np.load(satdino_fmap_path)  # [384, 14, 14]
+                self.current_satdino_fmap = torch.from_numpy(fmap).float()
+                self.satdino_fmap_cache[satdino_fmap_path] = self.current_satdino_fmap
+            
+            # Move to correct device if needed
+            if self.current_satdino_fmap.device != device:
+                self.current_satdino_fmap = self.current_satdino_fmap.to(device)
+                # Update cache with device-correct tensor
+                self.satdino_fmap_cache[satdino_fmap_path] = self.current_satdino_fmap
+        elif self.use_precomputed_satdino and satdino_fmap_path is None:
+            # No spatial feature map available for this dataset
+            self.current_satdino_fmap = None
 
         # Multimodal synchronized augmentation
         # Apply the same random geometric transformation to both coordinates and basemap
@@ -347,7 +407,13 @@ class TSPEnv:
 
         reward = None
         done = False
-        return Reset_State(self.problems, self.xy_img, self.euclid_distance_matrix, self.current_satdino_emb), reward, done
+        return Reset_State(
+            self.problems, 
+            self.xy_img, 
+            self.euclid_distance_matrix, 
+            self.current_satdino_emb,
+            self.current_satdino_fmap
+        ), reward, done
 
     def pre_step(self):
         reward = None

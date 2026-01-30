@@ -82,6 +82,31 @@ parser.add_argument('--edge_rank_multilevel', type=int, default=0, help='Enable 
 parser.add_argument('--edge_rank_k_levels', type=str, default='5,10', help='Comma-separated k values for multi-level ranking (default: "5,10")')
 parser.add_argument('--edge_rank_level_weights', type=str, default='', nargs='?', const='', help='Comma-separated weights for each level (default: empty=equal weights)')
 
+# NEW: Symmetry and Huber losses
+parser.add_argument('--edge_sym_enable', type=int, default=0, help='Enable symmetry consistency loss (default: 0)')
+parser.add_argument('--edge_sym_weight', type=float, default=0.1, help='Symmetry loss weight (default: 0.1)')
+parser.add_argument('--edge_huber_enable', type=int, default=0, help='Enable Huber regression loss (default: 0)')
+parser.add_argument('--edge_huber_weight', type=float, default=0.1, help='Huber loss weight (default: 0.1)')
+parser.add_argument('--edge_huber_delta', type=float, default=1.0, help='Huber loss delta parameter (default: 1.0)')
+
+# NEW: Corridor Sampling for Edge Prediction
+parser.add_argument('--edge_head_use_corridor', type=int, default=0, help='Enable corridor sampling in edge head (default: 0)')
+parser.add_argument('--edge_head_corridor_dim', type=int, default=128, help='Corridor embedding dimension (default: 128)')
+parser.add_argument('--edge_head_corridor_samples', type=int, default=8, help='Number of sample points along each edge (default: 8)')
+parser.add_argument('--edge_head_corridor_use_attention', type=int, default=1, help='Use attention pooling (1) or mean pooling (0) (default: 1)')
+
+# NEW: Three-Branch Fusion Architecture
+parser.add_argument('--use_three_branch_fusion', type=int, default=0, help='Enable three-branch fusion (default: 0)')
+parser.add_argument('--three_branch_road_channels', type=int, default=1, help='Road segmentation input channels (default: 1)')
+parser.add_argument('--three_branch_node_channels', type=int, default=1, help='Node heatmap input channels (default: 1)')
+parser.add_argument('--three_branch_dim', type=int, default=64, help='CNN branch hidden dimension (default: 64)')
+parser.add_argument('--three_branch_fusion_dim', type=int, default=128, help='Fused feature map dimension (default: 128)')
+parser.add_argument('--three_branch_fusion_resolution', type=int, default=56, 
+                    help='Intermediate spatial resolution for fusion (default: 56, memory optimization)')
+parser.add_argument('--use_film_fusion', type=int, default=0, help='Use FiLM modulation instead of concat fusion (default: 0)')
+parser.add_argument('--use_node_branch', type=int, default=1, 
+                    help='Enable node branch in three-branch fusion (default: 1, set 0 to disable)')
+
 # Node Basemap (方案A) - 为每个节点提取ROI特征
 parser.add_argument('--use_node_basemap', type=int, default=1, help='Enable node basemap ROI features (方案A, default: 1)')
 parser.add_argument('--basemap_roi_embed', type=str, default='cnn', choices=['flat', 'cnn'],   # default: cnn
@@ -173,6 +198,20 @@ parser.add_argument('--use_mean_pool_global_context', type=int, default=0,
 parser.add_argument('--use_satdino_global', type=int, default=0,
                     help='Use precomputed SatDINO cls_token as global context in decoder (0=off, 1=on, default: 0)')
 
+# SatDINO Precomputed Features (推荐): 使用离线预计算的 SatDINO 特征
+# 需要先运行 precompute_satdino_embeddings.py 生成 satdino_emb_*.npy 和 satdino_fmap_*.npy
+parser.add_argument('--use_precomputed_satdino', type=int, default=0,
+                    help='Use precomputed SatDINO spatial feature map [384, 14, 14] for corridor sampling and three-branch fusion '
+                         '(0=off, 1=on, default: 0). Requires running precompute_satdino_embeddings.py first.')
+
+# SatDINO Backbone (实时): 运行 SatDINO backbone 实时提取特征 (需要更多显存)
+parser.add_argument('--pretrained_satdino', type=int, default=0,
+                    help='Use pretrained SatDINO backbone for real-time image encoding (0=off, 1=on, default: 0). '
+                         'NOT recommended - use --use_precomputed_satdino instead for efficiency.')
+parser.add_argument('--satdino_ckpt_path', type=str, 
+                    default='../../../SatDINO/SatDINO-main/checkpoints/satdino-vit_small-16.pth',
+                    help='Path to SatDINO checkpoint (only used when pretrained_satdino=1)')
+
 # Multi-token ROI mode: represent each node's ROI as multiple spatial tokens for richer information
 parser.add_argument('--basemap_roi_multi_tokens', type=int, default=0,
                     help='Enable multi-token ROI mode: each node ROI becomes multiple spatial tokens (0=off, 1=on, default: 0)')
@@ -200,19 +239,58 @@ args.global_grid_parsed = parse_int_tuple(args.global_grid)
 
 ##########################################################################################
 # Region name to coordinate mapping
+# 2024-01 更新: 支持 Gen_dataset_V1 (29个城市)
+# 注意: 使用 "all" 会自动扫描数据集目录，推荐使用 "all" 而不是手动指定城市名
 REGION_MAPPING = {
-    'hangzhou': '30.256330_120.159448',    # 杭州
-    'shanghai': '31.240186_121.496062',    # 上海
+    # Gen_dataset_V1 中的 29 个城市 (按纬度从南到北排序)
+    'haikou': '19.940688_110.276704',      # 海口
+    'nanning': '22.823258_108.374618',     # 南宁
+    'guangzhou': '23.203150_113.352068',   # 广州
+    'kunming': '24.984335_102.683337',     # 昆明
+    'fuzhou': '26.062311_119.304663',      # 福州
+    'guiyang': '26.592264_106.671947',     # 贵阳
+    'changsha': '28.196750_112.977367',    # 长沙
     'chongqing': '29.558731_106.522964',   # 重庆
-    'chengdu': '30.657398_104.065859',     # 成都
     'lasa': '29.657377_91.117333',         # 拉萨
+    'hangzhou': '30.256330_120.159448',    # 杭州
+    'wuhan': '30.596069_114.297691',       # 武汉
+    'chengdu': '30.657398_104.065859',     # 成都
+    'shanghai': '31.240186_121.496062',    # 上海
+    'hefei': '31.844155_117.280057',       # 合肥
     'xian': '34.269888_108.947180',        # 西安
+    'zhengzhou': '34.746600_113.625300',   # 郑州
+    'lanzhou': '36.085171_103.709368',     # 兰州
+    'xining': '36.628353_101.765799',      # 西宁
+    'jinan': '36.675109_117.022236',       # 济南
+    'taiyuan': '37.849791_112.548392',     # 太原
+    'shijiazhuang': '38.042805_114.514893', # 石家庄
+    'yinchuan': '38.484236_106.226103',    # 银川
+    'tianjin': '39.132612_117.199202',     # 天津
+    'beijing': '39.906357_116.391299',     # 北京
+    'hohhot': '40.801862_111.680011',      # 呼和浩特
     'shenyang': '41.796906_123.410659',    # 沈阳
-    'hegang': '47.332394_130.278898',      # 鹤岗
+    'urumqi': '43.858585_87.577676',       # 乌鲁木齐
+    'changchun': '43.887200_125.320755',   # 长春
+    'harbin': '45.750000_126.633331',      # 哈尔滨
+    
+    # 注意: hegang (鹤岗) 只在旧数据集 Gen_dataset 中存在，新数据集中没有
+    # 'hegang': '47.332394_130.278898',    # 鹤岗 (仅旧数据集)
 }
 
 # Reverse mapping for display
 COORD_TO_NAME = {v: k for k, v in REGION_MAPPING.items()}
+
+def get_all_regions_from_dataset(dataset_root):
+    """Scan dataset directory to get all available region coordinates."""
+    if not os.path.exists(dataset_root):
+        return []
+    regions = []
+    for item in os.listdir(dataset_root):
+        item_path = os.path.join(dataset_root, item)
+        # Check if it's a directory and looks like a coordinate (contains underscore and numbers)
+        if os.path.isdir(item_path) and '_' in item and item.replace('.', '').replace('_', '').replace('-', '').isdigit():
+            regions.append(item)
+    return sorted(regions)
 
 def parse_folder_range(range_str):
     """Parse folder range string like '04-15' to list of folder indices"""
@@ -223,11 +301,27 @@ def parse_folder_range(range_str):
         # Single folder or comma-separated list
         return [int(x) for x in range_str.split(',')]
 
-def get_selected_regions(regions_arg):
-    """Parse regions argument and return list of region coordinates"""
+def get_selected_regions(regions_arg, dataset_root=None):
+    """Parse regions argument and return list of region coordinates.
+    
+    Args:
+        regions_arg: Comma-separated region names, coordinates, or 'all'
+        dataset_root: Dataset root directory (required when using 'all' to auto-scan)
+    
+    Returns:
+        List of region coordinate strings
+    """
     regions_arg = regions_arg.lower().strip()
     
     if regions_arg == 'all':
+        # Auto-scan dataset directory for all available regions
+        if dataset_root and os.path.exists(dataset_root):
+            scanned = get_all_regions_from_dataset(dataset_root)
+            if scanned:
+                print(f"[INFO] Auto-scanned {len(scanned)} regions from dataset directory")
+                return scanned
+        # Fallback to REGION_MAPPING if scan fails
+        print(f"[INFO] Using REGION_MAPPING ({len(REGION_MAPPING)} regions)")
         return list(REGION_MAPPING.values())
     
     selected = []
@@ -235,11 +329,11 @@ def get_selected_regions(regions_arg):
         region = region.strip()
         if region in REGION_MAPPING:
             selected.append(REGION_MAPPING[region])
-        elif region in REGION_MAPPING.values():
-            # Already a coordinate string
+        elif '_' in region and region.replace('.', '').replace('_', '').replace('-', '').isdigit():
+            # Looks like a coordinate string (e.g., "30.256330_120.159448")
             selected.append(region)
         else:
-            raise ValueError(f"Unknown region: {region}. Available: {list(REGION_MAPPING.keys())} or 'all'")
+            raise ValueError(f"Unknown region: {region}. Available: {list(REGION_MAPPING.keys())} or 'all' or coordinate strings")
     
     return selected
 
@@ -292,8 +386,11 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
                 print(f"Warning: Missing files in {subfolder} (looking for *_{npz_suffix}.npz)")
                 continue
             
-            # Find SatDINO embedding file (optional, for global context)
+            # Find SatDINO embedding files (optional, for precomputed features)
+            # - satdino_emb_*.npy: cls_token [384] - global context
+            # - satdino_fmap_*.npy: spatial feature map [384, 14, 14] - corridor sampling
             satdino_emb_files = glob.glob(os.path.join(subfolder, 'satdino_emb_*.npy'))
+            satdino_fmap_files = glob.glob(os.path.join(subfolder, 'satdino_fmap_*.npy'))
             
             # Extract location info from folder name for dataset name
             parts = folder_name.split('_')
@@ -311,6 +408,7 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
                 'npz_path': npz_files[0],
                 'basemap_path': basemap_files[0],
                 'satdino_emb_path': satdino_emb_files[0] if satdino_emb_files else None,
+                'satdino_fmap_path': satdino_fmap_files[0] if satdino_fmap_files else None,
                 'region': region_coord,
             })
     
@@ -373,8 +471,9 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
             if not npz_files or not basemap_files:
                 continue
             
-            # Find SatDINO embedding file (optional, for global context)
+            # Find SatDINO embedding files (optional, for precomputed features)
             satdino_emb_files = glob.glob(os.path.join(subfolder, 'satdino_emb_*.npy'))
+            satdino_fmap_files = glob.glob(os.path.join(subfolder, 'satdino_fmap_*.npy'))
             
             parts = folder_name.split('_')
             if len(parts) >= 3:
@@ -389,6 +488,7 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
                 'npz_path': npz_files[0],
                 'basemap_path': basemap_files[0],
                 'satdino_emb_path': satdino_emb_files[0] if satdino_emb_files else None,
+                'satdino_fmap_path': satdino_fmap_files[0] if satdino_fmap_files else None,
                 'region': region_coord,
             })
         
@@ -411,7 +511,10 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
     return train_datasets, test_datasets, split_info
 
 DEBUG_MODE = args.debug
-USE_CUDA = not DEBUG_MODE
+# Note: Always use CUDA if available, even in debug mode
+# Debug mode only affects epochs/batch_size, not GPU usage
+import torch
+USE_CUDA = torch.cuda.is_available()
 CUDA_DEVICE_NUM = args.gpu
 
 ##########################################################################################
@@ -439,24 +542,20 @@ from MOTSPTrainer import TSPTrainer as Trainer
 
 # Multi-dataset configuration
 # Each dataset entry contains: name, npz_path, basemap_path
-# Dataset structure: MMDataset/Gen_dataset/{region_coord}/xx_lat_lon_radius/distance_dataset_train_*.npz
+# Dataset structure: MMDataset/Gen_dataset_V1/Gen_dataset/{region_coord}/xx_lat_lon_radius/distance_dataset_*.npz
 # 
-# Available regions:
-#   hangzhou  (30.256330_120.159448) - 杭州
-#   shanghai  (31.240186_121.496062) - 上海
-#   chongqing (29.558731_106.522964) - 重庆
-#   chengdu   (30.657398_104.065859) - 成都
-#   lasa      (29.657377_91.117333)  - 拉萨
-#   xian      (34.269888_108.947180) - 西安
-#   shenyang  (41.796906_123.410659) - 沈阳
-#   hegang    (47.332394_130.278898) - 鹤岗
+# Gen_dataset_V1 包含 29 个城市，推荐使用 regions="all" 自动扫描目录
+# 可用城市: haikou, nanning, guangzhou, kunming, fuzhou, guiyang, changsha, chongqing,
+#           lasa, hangzhou, wuhan, chengdu, shanghai, hefei, xian, zhengzhou, lanzhou,
+#           xining, jinan, taiyuan, shijiazhuang, yinchuan, tianjin, beijing, hohhot,
+#           shenyang, urumqi, changchun, harbin
 #
-# Each region has 16 subfolders (00-15), typically:
-#   Training set: folders 04-15 (12 locations, 75%)
-#   Test set: folders 00-03 (4 locations, 25%)
+# Each region has multiple subfolders (00-15), split strategy:
+#   - random_per_city: 每个城市随机选1个位置作为测试集 (推荐)
+#   - fixed: 使用固定的 train/test_folders 划分
 
-# Parse selected regions
-selected_regions = get_selected_regions(args.regions)
+# Parse selected regions (pass dataset_root for auto-scan when using 'all')
+selected_regions = get_selected_regions(args.regions, dataset_root=args.dataset_root)
 
 # Build datasets based on split strategy
 print(f"\n{'='*60}")
@@ -538,6 +637,9 @@ env_params = {
     
     # SatDINO global context: precomputed cls_token embedding from satellite imagery
     'use_satdino_global': bool(args.use_satdino_global),
+    
+    # SatDINO precomputed features: use offline satdino_fmap [384, 14, 14] for corridor/three-branch
+    'use_precomputed_satdino': bool(args.use_precomputed_satdino),
 }
 
 model_params = {
@@ -568,18 +670,41 @@ model_params = {
     'edge_bias_alpha': 1.0,
     'edge_bias_clip': 5.0,
     
+    # NEW: Corridor sampling for edge prediction (captures intermediate road structure)
+    'edge_head_use_corridor': bool(args.edge_head_use_corridor),
+    'edge_head_corridor_dim': args.edge_head_corridor_dim,
+    'edge_head_corridor_samples': args.edge_head_corridor_samples,
+    'edge_head_corridor_use_attention': bool(args.edge_head_corridor_use_attention),
+    
     # Sparse mode for large-scale problems (N > threshold uses O(N*k) instead of O(N²))
     'edge_sparse_threshold': args.edge_sparse_threshold,  # Use sparse when N > threshold (0 to disable)
     'edge_sparse_k': args.edge_sparse_k,                  # Number of neighbors in sparse mode
     
-    # SatDINO pretrained model (如果需要使用 SatDINO 作为 PatchEmbedding)
-    'pretrained_satdino': False,  # 设置为 True 启用 SatDINO 替代 PatchEmbedding
-    # 启用 SatDINO 时需要提供以下参数：
-    'satdino_ckpt_path': '../../../SatDINO/SatDINO-main/checkpoints/satdino-vit_small-16.pth',  # 相对于训练脚本的路径
-    'satdino_layer_idx': -1,          # 使用最后一层特征，也可以用 -4/-6 做更通用的中间层
-    'satdino_freeze': True,           # 先冻结，验证 OK 后再考虑解冻最后K层微调
-    'satdino_mean': (0.4289243221282959, 0.436435729265213, 0.33658021688461304),  # 数据集统计的均值
-    'satdino_std': (0.18790578842163086, 0.15177381038665771, 0.15511956810951233),  # 数据集统计的标准差
+    # NEW: Three-branch fusion architecture
+    'use_three_branch_fusion': bool(args.use_three_branch_fusion),
+    'road_channels': args.three_branch_road_channels,
+    'node_channels': args.three_branch_node_channels,
+    'branch_dim': args.three_branch_dim,
+    'fusion_dim': args.three_branch_fusion_dim,
+    'three_branch_fusion_resolution': args.three_branch_fusion_resolution,  # Memory optimization (default 56)
+    'use_film_fusion': bool(args.use_film_fusion),
+    'use_node_branch': bool(args.use_node_branch),  # Disable to ablate node branch
+    'satdino_dim': 384,  # SatDINO vit_small feature dimension
+    
+    # SatDINO precomputed features (推荐)
+    # 使用离线预计算的 satdino_fmap [384, 14, 14] 用于 corridor sampling 和 three-branch fusion
+    # 需要先运行 precompute_satdino_embeddings.py
+    'use_precomputed_satdino': bool(args.use_precomputed_satdino),
+    
+    # SatDINO pretrained model (实时计算，不推荐)
+    # 运行 SatDINO backbone 实时提取特征，需要更多显存
+    'pretrained_satdino': bool(args.pretrained_satdino),  # 通过命令行参数控制
+    'satdino_ckpt_path': args.satdino_ckpt_path,          # checkpoint 路径
+    'satdino_layer_idx': -1,          # 使用最后一层特征
+    'satdino_freeze': True,           # 冻结 backbone
+    # 2024-01 更新: 基于 Gen_dataset_V1 (29城市, 396张tif) 重新统计
+    'satdino_mean': (0.4193955361843109, 0.4326305687427521, 0.33712220191955566),
+    'satdino_std': (0.183920755982399, 0.1494770348072052, 0.15480844676494598),
     
     # SatDINO global context: precomputed cls_token embedding from satellite imagery
     # 使用离线预计算的 SatDINO cls_token 作为全局上下文注入 decoder
@@ -763,6 +888,19 @@ trainer_params = {
         'multilevel': bool(args.edge_rank_multilevel),
         'k_levels': [int(k) for k in args.edge_rank_k_levels.split(',')],
         'level_weights': [float(w) for w in args.edge_rank_level_weights.split(',') if w.strip()] if (args.edge_rank_level_weights and args.edge_rank_level_weights.strip()) else None,
+    },
+    # NEW: Symmetry consistency loss
+    'edge_sym_loss': {
+        'enable': bool(args.edge_sym_enable),
+        'weight': args.edge_sym_weight,
+        'reduction': 'mean',
+    },
+    # NEW: Huber regression loss
+    'edge_huber_loss': {
+        'enable': bool(args.edge_huber_enable),
+        'weight': args.edge_huber_weight,
+        'delta': args.edge_huber_delta,
+        'eps': 1e-6,
     },
 
     'logging': {

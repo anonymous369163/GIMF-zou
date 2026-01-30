@@ -41,12 +41,18 @@ class MultiDatasetLoader:
             data = np.load(ds['npz_path'], allow_pickle=True)
             
             # Load Euclidean distance matrix if available (for correct detour calculation)
+            # IMPORTANT: Prefer 'euclid_dist_norm' (from precompute_euclid_distance.py) over 'euclidean_dist_norm' (from data generation)
+            # because euclid_dist_norm uses the same normalization as road distance (meta_distance_ref_m),
+            # while euclidean_dist_norm may use a different normalization (meta_distance_ref_3857).
             euclid_dist_norm = None
             if 'euclid_dist_norm' in data.files:
                 euclid_dist_norm = data['euclid_dist_norm']
-                print(f"  [OK] Loaded precomputed euclid_dist_norm")
+                print(f"  [OK] Loaded euclid_dist_norm (correctly normalized)")
+            elif 'euclidean_dist_norm' in data.files:
+                euclid_dist_norm = data['euclidean_dist_norm']
+                print(f"  [WARN] Using euclidean_dist_norm (may have different normalization). Run precompute_euclid_distance.py for correct normalization!")
             else:
-                print(f"  [WARN] euclid_dist_norm not found. Run precompute_euclid_distance.py first!")
+                print(f"  [WARN] No Euclidean distance matrix found. Run precompute_euclid_distance.py first!")
             
             self.data_cache[i] = {
                 'name': ds['name'],
@@ -54,13 +60,16 @@ class MultiDatasetLoader:
                 'dist_matrix': data['undirected_dist_norm'],
                 'euclid_dist': euclid_dist_norm,  # 新增：归一化的欧式距离矩阵
                 'basemap_path': ds['basemap_path'],
-                'satdino_emb_path': ds.get('satdino_emb_path', None),  # SatDINO global context embedding
+                'satdino_emb_path': ds.get('satdino_emb_path', None),   # SatDINO cls_token [384]
+                'satdino_fmap_path': ds.get('satdino_fmap_path', None), # SatDINO 空间特征图 [384, 14, 14]
                 'total_instances': data['matched_node_norm'].shape[0],
                 'current_idx': 0,
             }
             print(f"  Loaded {self.data_cache[i]['total_instances']} instances")
             if self.data_cache[i]['satdino_emb_path'] is not None:
-                print(f"  [OK] Found SatDINO embedding")
+                print(f"  [OK] Found SatDINO cls_token embedding")
+            if self.data_cache[i]['satdino_fmap_path'] is not None:
+                print(f"  [OK] Found SatDINO spatial feature map")
         
         print(f"All {self.num_datasets} datasets loaded successfully!")
         print(f"Dataset switch interval: {switch_interval} batches")
@@ -80,7 +89,8 @@ class MultiDatasetLoader:
             dist_matrix: torch.Tensor (batch_size, problem_size, problem_size) - road distance
             euclid_dist: torch.Tensor or None (batch_size, problem_size, problem_size) - Euclidean distance
             basemap_path: str (path to the corresponding basemap)
-            satdino_emb_path: str or None (path to the SatDINO embedding, for global context)
+            satdino_emb_path: str or None (path to SatDINO cls_token embedding [384])
+            satdino_fmap_path: str or None (path to SatDINO spatial feature map [384, 14, 14])
             dataset_name: str (name of the selected dataset)
         """
         if strategy == 'random':
@@ -126,7 +136,8 @@ class MultiDatasetLoader:
             torch.tensor(dist_matrix, dtype=torch.float32),
             euclid_dist,
             ds['basemap_path'],
-            ds['satdino_emb_path'],  # SatDINO global context embedding path
+            ds['satdino_emb_path'],   # SatDINO cls_token [384]
+            ds['satdino_fmap_path'],  # SatDINO spatial feature map [384, 14, 14]
             ds['name']
         )
     

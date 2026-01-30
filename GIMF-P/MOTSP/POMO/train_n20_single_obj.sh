@@ -23,9 +23,12 @@ SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 # - Fusion: 通过 EncoderFusionLayer 的 cross-attention 双向交互
 # - 优点: 模态分离，模型通过attention选择性读取视觉信息
 #
-# Available regions:
-#   hangzhou (杭州), shanghai (上海), chongqing (重庆), chengdu (成都),
-#   lasa (拉萨), xian (西安), shenyang (沈阳), hegang (鹤岗), all
+# Available regions (Gen_dataset_V1 - 29个城市):
+#   haikou, nanning, guangzhou, kunming, fuzhou, guiyang, changsha, chongqing,
+#   lasa, hangzhou, wuhan, chengdu, shanghai, hefei, xian, zhengzhou, lanzhou,
+#   xining, jinan, taiyuan, shijiazhuang, yinchuan, tianjin, beijing, hohhot,
+#   shenyang, urumqi, changchun, harbin, all
+# 注意: hegang (鹤岗) 仅在旧数据集 Gen_dataset 中可用
 #
 # Usage:
 #   ./train_n20_single_obj.sh           # Use default GPU 0
@@ -39,13 +42,13 @@ SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 # 激活 conda 环境 torch_cuda
 if [ -f "$(conda info --base)/etc/profile.d/conda.sh" ]; then
     source "$(conda info --base)/etc/profile.d/conda.sh"
-    conda activate torch_cuda
-    echo "Activated conda environment: torch_cuda"
+    conda activate satdino
+    echo "Activated conda environment: satdino"
 else
     echo "Warning: conda.sh not found. Trying direct activation..."
-    conda activate torch_cuda || {
-        echo "Error: Failed to activate torch_cuda environment"
-        echo "Please ensure conda is initialized and torch_cuda environment exists"
+    conda activate satdino || {
+        echo "Error: Failed to activate satdino environment"
+        echo "Please ensure conda is initialized and satdino environment exists"
         exit 1
     }
 fi
@@ -72,9 +75,15 @@ GPU=${1:-0}                     # GPU device number
 DATASET_ROOT="../../../MMDataset/Gen_dataset_V1/Gen_dataset"
 
 # Dataset settings - 选择训练地区
-# Available: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang, all
-# Default: 6个城市 (排除拉萨和鹤岗，因为路网结构差异较大)
-REGIONS="hangzhou,shanghai,chongqing,chengdu,xian,shenyang"
+# 2024-01 更新: 使用新数据集的所有 29 个城市
+# Available options:
+#   - "all": 自动扫描数据集目录，使用所有城市 (推荐)
+#   - 城市名: hangzhou, shanghai, chongqing, chengdu, lasa, xian, shenyang, hegang,
+#            haikou, nanning, guangzhou, kunming, fuzhou, guiyang, changsha, wuhan,
+#            hefei, zhengzhou, lanzhou, xining, jinan, taiyuan, shijiazhuang,
+#            yinchuan, tianjin, beijing, hohhot, urumqi, changchun, harbin
+#   - 坐标: 直接使用坐标字符串如 "30.256330_120.159448"
+REGIONS="all"
 
 #=============================================================================
 # Train/Test Split Strategy (划分策略)
@@ -134,7 +143,7 @@ else
     exit 1
 fi
 # Training settings
-EPOCHS=50                      # Number of training epochs
+EPOCHS=200                      # Number of training epochs
 BATCH_SIZE=128                   # Training batch size
 LEARNING_RATE=1e-4              # Learning rate
 RANDOM_SEED=1234                # Random seed for reproducibility
@@ -160,15 +169,61 @@ USE_EDGE_BIAS=0                 # Enable edge bias in decoder (0=不影响路径
 EDGE_HEAD_USE_ROI=0             # NEW: Use node ROI embedding in edge head (0=不使用local ROI辅助边预测)
 
 # Auxiliary loss settings
-EDGE_PRETRAIN_ENABLE=0          # Enable pretrain stage (0=无预训练)
-EDGE_PRETRAIN_EPOCHS=5          # Pretrain epochs (only used if EDGE_PRETRAIN_ENABLE=1)
-EDGE_SUP_ENABLE=0               # Disable edge supervised loss (消融实验显示禁用更好)
-EDGE_SUP_WEIGHT=1.0             # Edge supervised loss weight
+# 2024-01 更新: 启用多种辅助损失以提升训练效果
+EDGE_PRETRAIN_ENABLE=1          # Enable pretrain stage (0=无预训练)
+EDGE_PRETRAIN_EPOCHS=20          # Pretrain epochs (only used if EDGE_PRETRAIN_ENABLE=1)
+EDGE_SUP_ENABLE=1               # Edge supervised loss ✓启用 (直接监督log-detour回归)
+EDGE_SUP_WEIGHT=0.1             # Edge supervised loss weight (适中权重，与ranking配合)
 EDGE_RANK_ENABLE=1              # Enable edge ranking loss
-EDGE_RANK_WEIGHT=1.0            # Edge ranking loss weight (消融实验显示较高权重更好)
+EDGE_RANK_WEIGHT=0.2            # Edge ranking loss weight (消融实验显示较高权重更好)
 EDGE_RANK_MULTILEVEL=1          # Enable multi-level Hard Negative Mining (0=off, 1=on)
 EDGE_RANK_K_LEVELS="10"       # K values for multi-level ranking (comma-separated)
 EDGE_RANK_LEVEL_WEIGHTS=""      # Weights for each level (empty=equal weights, e.g., "0.5,1.0")
+
+# NEW: Symmetry and Huber losses (建议配置)
+# 2024-01 更新: 启用对称性损失和Huber损失以提升边预测质量
+EDGE_SYM_ENABLE=1               # Enable symmetry consistency loss (0=off, 1=on) ✓启用
+EDGE_SYM_WEIGHT=0.1             # Symmetry loss weight (推荐0.1，让pred(i,j)≈pred(j,i))
+EDGE_HUBER_ENABLE=1             # Enable Huber regression loss (0=off, 1=on) ✓启用
+EDGE_HUBER_WEIGHT=0.1           # Huber loss weight (推荐0.1，直接监督log-detour)
+EDGE_HUBER_DELTA=1.0            # Huber loss delta parameter
+
+#-----------------------------------------------------------------------------
+# NEW: Corridor Sampling for Edge Prediction (路径走廊采样)
+# 在边(i,j)连线上采样K个点的特征，帮助理解两点之间的道路结构
+# 
+# 依赖条件: 需要 use_precomputed_satdino=1 或 pretrained_satdino=1 提供空间特征图
+# 推荐: 先运行 precompute_satdino_embeddings.py 生成预计算特征
+#-----------------------------------------------------------------------------
+EDGE_HEAD_USE_CORRIDOR=0        # Enable corridor sampling in edge head (0=off, 1=on) ✓启用
+EDGE_HEAD_CORRIDOR_DIM=128      # Corridor embedding dimension (should match fusion_dim)
+EDGE_HEAD_CORRIDOR_SAMPLES=8    # Number of sample points along each edge
+EDGE_HEAD_CORRIDOR_USE_ATTENTION=1  # Use attention pooling (1) or mean pooling (0)
+
+#-----------------------------------------------------------------------------
+# NEW: Three-Branch Fusion Architecture (三分支融合架构)
+# 结合 SatDINO 语义特征 + 道路分割CNN + 节点位置CNN
+# 
+# 依赖条件: 需要 use_precomputed_satdino=1 或 pretrained_satdino=1 提供空间特征图
+# 通道布局:
+#   - SatDINO: 预计算的 satdino_fmap [384, 14, 14]
+#   - Road branch: img[:, basemap_channel_start:] 道路分割概率图
+#   - Node branch: img[:, :basemap_channel_start] 节点位置热图
+#
+# 显存优化 (2024-01 更新):
+#   - FUSION_RESOLUTION 控制中间特征图分辨率 (默认 56x56)
+#   - 避免将 SatDINO (14x14) 上采样到全分辨率 (252x252)
+#   - 显存从 ~40GB 降到 ~3GB (batch_size=128)
+#   - 56x56 对 Corridor Sampling 的空间精度足够
+#-----------------------------------------------------------------------------
+USE_THREE_BRANCH_FUSION=1       # Enable three-branch fusion (0=off, 1=on) ✓启用
+THREE_BRANCH_ROAD_CHANNELS=1    # Road segmentation input channels
+THREE_BRANCH_NODE_CHANNELS=1    # Node heatmap input channels  
+THREE_BRANCH_DIM=64             # CNN branch hidden dimension
+THREE_BRANCH_FUSION_DIM=128     # Fused feature map dimension
+THREE_BRANCH_FUSION_RESOLUTION=56  # Intermediate resolution for fusion (memory optimization)
+USE_FILM_FUSION=0               # Use FiLM modulation instead of concat fusion (0=concat, 1=FiLM)
+USE_NODE_BRANCH=0               # Enable node branch in fusion (0=off, 1=on) 设为0禁用NodeBranch
 
 #-----------------------------------------------------------------------------
 # Node Basemap (方案A) - 为每个节点提取ROI特征
@@ -266,7 +321,32 @@ USE_MEAN_POOL_GLOBAL_CONTEXT=0                 # NEW: Use mean pooling of node e
 # 使用预计算的 SatDINO cls_token 作为全局上下文注入 decoder
 # 需要先运行 precompute_satdino_embeddings.py 生成 satdino_emb_*.npy 文件
 #-----------------------------------------------------------------------------
-USE_SATDINO_GLOBAL=0                           # NEW: Use precomputed SatDINO cls_token as global context (0=off, 1=on)
+USE_SATDINO_GLOBAL=1                           # Use precomputed SatDINO cls_token as global context ✓启用
+
+#-----------------------------------------------------------------------------
+# SatDINO 预计算特征 (推荐方式)
+# 
+# 使用离线预计算的 SatDINO 特征，避免训练时实时计算
+# 需要先运行: python precompute_satdino_embeddings.py --dataset_root $DATASET_ROOT --use_hf
+#
+# 输出文件:
+#   - satdino_emb_*.npy: [384] cls_token (全局上下文)
+#   - satdino_fmap_*.npy: [384, 14, 14] 空间特征图 (corridor sampling)
+#
+# 优点:
+#   - 不占用 GPU 显存运行 SatDINO backbone
+#   - 训练速度更快
+#   - 特征一致性好 (预计算时 backbone 固定在 eval 模式)
+#-----------------------------------------------------------------------------
+USE_PRECOMPUTED_SATDINO=1                      # Use precomputed SatDINO features (推荐)
+
+#-----------------------------------------------------------------------------
+# SatDINO Backbone 实时计算 (不推荐)
+# 训练时实时运行 SatDINO，需要更多显存
+# 建议使用上方的预计算方式
+#-----------------------------------------------------------------------------
+PRETRAINED_SATDINO=0                           # Use SatDINO backbone for real-time encoding (不推荐)
+SATDINO_CKPT_PATH="../../../SatDINO/SatDINO-main/checkpoints/satdino-vit_small-16.pth"
 
 # Legacy injection parameters (only used when LOCAL_ROI_AS_IMG_TOKENS=0)
 USE_INITIAL_FUSION=0            # 初始融合: 0=关闭, 1=开启 (仅在Injection模式下生效)
@@ -344,6 +424,49 @@ echo "  - edge_pretrain: enable=$EDGE_PRETRAIN_ENABLE, epochs=$EDGE_PRETRAIN_EPO
 echo "  - edge_supervised: enable=$EDGE_SUP_ENABLE, weight=$EDGE_SUP_WEIGHT"
 echo "  - edge_ranking: enable=$EDGE_RANK_ENABLE, weight=$EDGE_RANK_WEIGHT"
 echo "  - edge_rank_multilevel: $EDGE_RANK_MULTILEVEL (k_levels=$EDGE_RANK_K_LEVELS)"
+echo "  - edge_symmetry: enable=$EDGE_SYM_ENABLE, weight=$EDGE_SYM_WEIGHT"
+echo "  - edge_huber: enable=$EDGE_HUBER_ENABLE, weight=$EDGE_HUBER_WEIGHT, delta=$EDGE_HUBER_DELTA"
+echo ""
+echo "Corridor Sampling (Edge Head):"
+echo "  - use_corridor: $EDGE_HEAD_USE_CORRIDOR"
+echo "  - corridor_dim: $EDGE_HEAD_CORRIDOR_DIM"
+echo "  - corridor_samples: $EDGE_HEAD_CORRIDOR_SAMPLES"
+echo ""
+echo "Three-Branch Fusion:"
+echo "  - enable: $USE_THREE_BRANCH_FUSION"
+echo "  - branch_dim: $THREE_BRANCH_DIM"
+echo "  - fusion_dim: $THREE_BRANCH_FUSION_DIM"
+echo "  - fusion_resolution: ${THREE_BRANCH_FUSION_RESOLUTION}x${THREE_BRANCH_FUSION_RESOLUTION} (显存优化)"
+echo "  - use_film: $USE_FILM_FUSION"
+echo ""
+echo "SatDINO 特征配置:"
+echo "  - use_precomputed_satdino: $USE_PRECOMPUTED_SATDINO (离线预计算特征, 推荐)"
+echo "  - pretrained_satdino: $PRETRAINED_SATDINO (实时计算, 需要更多显存)"
+if [ "$USE_PRECOMPUTED_SATDINO" -eq 1 ]; then
+    echo "    >>> 使用预计算的 SatDINO 特征 (satdino_fmap_*.npy)"
+    if [ "$EDGE_HEAD_USE_CORRIDOR" -eq 1 ]; then
+        echo "    >>> Corridor Sampling 可用"
+    fi
+    if [ "$USE_THREE_BRANCH_FUSION" -eq 1 ]; then
+        echo "    >>> Three-Branch Fusion 可用"
+    fi
+elif [ "$PRETRAINED_SATDINO" -eq 1 ]; then
+    echo "    >>> 使用实时 SatDINO backbone"
+    echo "    - checkpoint: $SATDINO_CKPT_PATH"
+    if [ "$EDGE_HEAD_USE_CORRIDOR" -eq 1 ]; then
+        echo "    >>> Corridor Sampling 可用"
+    fi
+    if [ "$USE_THREE_BRANCH_FUSION" -eq 1 ]; then
+        echo "    >>> Three-Branch Fusion 可用"
+    fi
+else
+    echo "    >>> SatDINO 未启用"
+    if [ "$EDGE_HEAD_USE_CORRIDOR" -eq 1 ] || [ "$USE_THREE_BRANCH_FUSION" -eq 1 ]; then
+        echo "    ⚠️ 警告: Corridor Sampling 和 Three-Branch Fusion 需要 SatDINO 特征"
+        echo "    建议: 运行 precompute_satdino_embeddings.py 并设置 USE_PRECOMPUTED_SATDINO=1"
+    fi
+fi
+echo "  - use_satdino_global: $USE_SATDINO_GLOBAL (预计算的全局上下文)"
 echo ""
 echo "Node Basemap (方案A) - Local ROI:"
 echo "  - use_node_basemap: $USE_NODE_BASEMAP"
@@ -457,6 +580,23 @@ CMD="python train_motsp_n20_single_obj.py \
     --edge_rank_multilevel $EDGE_RANK_MULTILEVEL \
     --edge_rank_k_levels $EDGE_RANK_K_LEVELS \
     --edge_rank_level_weights "$EDGE_RANK_LEVEL_WEIGHTS" \
+    --edge_sym_enable $EDGE_SYM_ENABLE \
+    --edge_sym_weight $EDGE_SYM_WEIGHT \
+    --edge_huber_enable $EDGE_HUBER_ENABLE \
+    --edge_huber_weight $EDGE_HUBER_WEIGHT \
+    --edge_huber_delta $EDGE_HUBER_DELTA \
+    --edge_head_use_corridor $EDGE_HEAD_USE_CORRIDOR \
+    --edge_head_corridor_dim $EDGE_HEAD_CORRIDOR_DIM \
+    --edge_head_corridor_samples $EDGE_HEAD_CORRIDOR_SAMPLES \
+    --edge_head_corridor_use_attention $EDGE_HEAD_CORRIDOR_USE_ATTENTION \
+    --use_three_branch_fusion $USE_THREE_BRANCH_FUSION \
+    --three_branch_road_channels $THREE_BRANCH_ROAD_CHANNELS \
+    --three_branch_node_channels $THREE_BRANCH_NODE_CHANNELS \
+    --three_branch_dim $THREE_BRANCH_DIM \
+    --three_branch_fusion_dim $THREE_BRANCH_FUSION_DIM \
+    --three_branch_fusion_resolution $THREE_BRANCH_FUSION_RESOLUTION \
+    --use_film_fusion $USE_FILM_FUSION \
+    --use_node_branch $USE_NODE_BRANCH \
     --use_node_basemap $USE_NODE_BASEMAP \
     --basemap_roi_embed $BASEMAP_ROI_EMBED \
     --basemap_roi_k $BASEMAP_ROI_K \
@@ -493,6 +633,9 @@ CMD="python train_motsp_n20_single_obj.py \
     --encoder_drop_img_tokens $ENCODER_DROP_IMG_TOKENS \
     --use_mean_pool_global_context $USE_MEAN_POOL_GLOBAL_CONTEXT \
     --use_satdino_global $USE_SATDINO_GLOBAL \
+    --use_precomputed_satdino $USE_PRECOMPUTED_SATDINO \
+    --pretrained_satdino $PRETRAINED_SATDINO \
+    --satdino_ckpt_path "$SATDINO_CKPT_PATH" \
     --use_initial_fusion $USE_INITIAL_FUSION \
     --roi_inject_each_layer $ROI_INJECT_EACH_LAYER \
     --roi_inject_init $ROI_INJECT_INIT \

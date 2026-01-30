@@ -101,3 +101,7 @@ MMDataset/Gen_dataset_n20_50/Gen_dataset/41.796906_123.410659/14_41.716007_123.4
 MMDataset/Gen_dataset_n20_50/Gen_dataset/41.796906_123.410659/15_41.716007_123.519106_3000.0/satdino_emb_41.716007_123.519106_3000.0_z16.npy
 MMDataset/Gen_dataset_n20_50/Gen_dataset/41.796906_123.410659/15_41.716007_123.519106_3000.0/satdino_patch_41.716007_123.519106_3000.0_z16.npy
 MMDataset/Gen_dataset_V1.zip
+MMDataset
+SatDINO
+GIMF-P/MOTSP/POMO/runs_albef_edge
+GIMF-P/ideas/模型结构.md

@@ -1,7 +1,224 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional
+from typing import Optional, Tuple
+
+
+
+
+# ================================================================
+# Corridor Sampling Module
+# ================================================================
+
+class CorridorSampler(nn.Module):
+    """Sample features along edge corridors to capture intermediate road structure.
+    
+    For each edge (i, j), samples K points along the line connecting i and j,
+    extracts features from a spatial feature map at those points, and aggregates
+    them into a single corridor embedding.
+    
+    This helps the edge predictor understand whether there are obstacles
+    (rivers, buildings, disconnected roads) between two nodes that would
+    cause a detour.
+    
+    With direction encoding enabled, also incorporates geometric information
+    about the edge direction (angle, length) to provide stronger inductive bias.
+    
+    TUBE MODE (recommended): Instead of sampling only along the center line,
+    also samples at perpendicular offsets (±offset) to capture obstacles that
+    are slightly off the direct path. This significantly improves detection of
+    "looks close but actually requires detour" edges.
+    """
+    
+    def __init__(self, embed_dim: int, num_samples: int = 8, use_attention: bool = True,
+                 use_direction: bool = True, use_tube: bool = True, tube_width: float = 0.02):
+        """
+        Args:
+            embed_dim: Dimension of the feature map channels
+            num_samples: Number of points to sample along each edge (K)
+            use_attention: If True, use attention pooling; if False, use mean pooling
+            use_direction: If True, add direction encoding (angle, length, normalized delta)
+            use_tube: If True, sample 3 points per position (center + 2 perpendicular offsets)
+                     This captures obstacles slightly off the direct path.
+            tube_width: Perpendicular offset in normalized coordinates [0,1].
+                       Default 0.02 ≈ 2 pixels on a 100-pixel feature map.
+                       For 252x252 basemap, 0.02 ≈ 5 pixels.
+        """
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_samples = num_samples
+        self.use_attention = use_attention
+        self.use_direction = use_direction
+        self.use_tube = use_tube
+        self.tube_width = tube_width
+        
+        # Number of samples per edge position: 1 (line) or 3 (tube)
+        self.samples_per_point = 3 if use_tube else 1
+        total_samples = num_samples * self.samples_per_point
+        
+        if use_attention:
+            # Small attention module to aggregate sampled features
+            self.attn_pool = nn.MultiheadAttention(embed_dim, num_heads=4, batch_first=True)
+            self.query = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
+        
+        # Position encoding for sample points along the edge (K positions)
+        # For tube mode, we share pos_enc across the 3 samples at each position
+        self.pos_enc = nn.Parameter(torch.randn(1, num_samples, embed_dim) * 0.02)
+        
+        # Tube offset encoding: distinguish center vs left vs right samples
+        if use_tube:
+            # Learnable embedding for [center, +offset, -offset]
+            self.tube_offset_enc = nn.Parameter(torch.randn(1, 3, embed_dim) * 0.02)
+        
+        # Direction encoding: [cos(angle), sin(angle), length, dx_norm, dy_norm]
+        if use_direction:
+            self.direction_proj = nn.Linear(5, embed_dim)
+        
+    def forward(
+        self, 
+        fmap: torch.Tensor, 
+        coords_i: torch.Tensor, 
+        coords_j: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Sample corridor features for edges.
+        
+        Args:
+            fmap: [B, C, H, W] Spatial feature map (C should equal embed_dim)
+            coords_i: [B, E, 2] Normalized coordinates of edge start nodes (in [0,1])
+                     where coords[..., 0] = H (row), coords[..., 1] = W (col)
+            coords_j: [B, E, 2] Normalized coordinates of edge end nodes (in [0,1])
+            
+        Returns:
+            [B, E, C] Corridor embeddings for each edge
+        """
+        B, C, H, W = fmap.shape
+        E = coords_i.shape[1]
+        K = self.num_samples
+        device = fmap.device
+        
+        # Generate sample points along each edge: t in [0, 1]
+        # Use endpoints included to capture node context too
+        t = torch.linspace(0, 1, K, device=device).view(1, 1, K, 1)  # [1, 1, K, 1]
+        
+        # Interpolate coordinates: center_coords[b, e, k, :] = (1-t)*coords_i + t*coords_j
+        # coords_i: [B, E, 2] -> [B, E, 1, 2]
+        # coords_j: [B, E, 2] -> [B, E, 1, 2]
+        center_coords = coords_i.unsqueeze(2) * (1 - t) + coords_j.unsqueeze(2) * t  # [B, E, K, 2]
+        
+        if self.use_tube:
+            # TUBE MODE: sample center + perpendicular offsets
+            # Compute edge direction and perpendicular (normal) vector
+            delta = coords_j - coords_i  # [B, E, 2] in (H, W) format
+            length = delta.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, E, 1]
+            
+            # Normalized direction: (dh, dw)
+            dir_norm = delta / length  # [B, E, 2]
+            
+            # Perpendicular vector (rotate 90 degrees): (dh, dw) -> (-dw, dh)
+            # This is the normal to the edge direction
+            perp = torch.stack([-dir_norm[..., 1], dir_norm[..., 0]], dim=-1)  # [B, E, 2]
+            
+            # Expand perpendicular for each sample point: [B, E, K, 2]
+            perp_expanded = perp.unsqueeze(2).expand(B, E, K, 2)
+            
+            # Generate 3 sample coordinates per point: center, +offset, -offset
+            offset = self.tube_width
+            coords_center = center_coords  # [B, E, K, 2]
+            coords_plus = center_coords + offset * perp_expanded  # [B, E, K, 2]
+            coords_minus = center_coords - offset * perp_expanded  # [B, E, K, 2]
+            
+            # Stack all coordinates: [B, E, K, 3, 2] -> [B, E, K*3, 2]
+            # Order: for each k, we have [center_k, plus_k, minus_k]
+            sample_coords = torch.stack([coords_center, coords_plus, coords_minus], dim=3)  # [B, E, K, 3, 2]
+            sample_coords = sample_coords.view(B, E, K * 3, 2)  # [B, E, K*3, 2]
+            total_samples = K * 3
+        else:
+            # LINE MODE: only sample along center line
+            sample_coords = center_coords  # [B, E, K, 2]
+            total_samples = K
+        
+        # Convert from [0, 1] to [-1, 1] for grid_sample
+        # CRITICAL: grid_sample expects last dim as (x, y) = (W, H)
+        # Our coords are (H, W) format (consistent with sample_basemap_roi), so we must swap!
+        # coords[..., 0] -> H (row) -> y
+        # coords[..., 1] -> W (col) -> x
+        gx = sample_coords[..., 1] * 2 - 1  # W -> x
+        gy = sample_coords[..., 0] * 2 - 1  # H -> y
+        grid = torch.stack([gx, gy], dim=-1)  # [B, E, total_samples, 2] in (x, y) order
+        
+        # grid_sample expects grid of shape [B, H_out, W_out, 2]
+        # We treat E*total_samples as spatial dimension: [B, E*total_samples, 1, 2]
+        grid = grid.view(B, E * total_samples, 1, 2)
+        
+        # Sample from feature map
+        # fmap: [B, C, H, W]
+        # grid: [B, E*total_samples, 1, 2]
+        # output: [B, C, E*total_samples, 1]
+        # Use align_corners=False to be consistent with sample_basemap_roi behavior
+        sampled = F.grid_sample(fmap, grid, mode='bilinear', align_corners=False, padding_mode='border')
+        
+        # Reshape sampled features
+        sampled = sampled.squeeze(-1)  # [B, C, E*total_samples]
+        
+        if self.use_tube:
+            # Reshape: [B, C, E*K*3] -> [B, E, K, 3, C]
+            sampled = sampled.view(B, C, E, K, 3)  # [B, C, E, K, 3]
+            sampled = sampled.permute(0, 2, 3, 4, 1)  # [B, E, K, 3, C]
+            
+            # Add position encoding (shared across 3 tube samples)
+            # pos_enc: [1, K, C] -> [1, 1, K, 1, C]
+            sampled = sampled + self.pos_enc.view(1, 1, K, 1, C)  # [B, E, K, 3, C]
+            
+            # Add tube offset encoding to distinguish center/left/right
+            # tube_offset_enc: [1, 3, C] -> [1, 1, 1, 3, C]
+            sampled = sampled + self.tube_offset_enc.view(1, 1, 1, 3, C)  # [B, E, K, 3, C]
+            
+            # Flatten tube samples: [B, E, K, 3, C] -> [B, E, K*3, C]
+            sampled = sampled.view(B, E, K * 3, C)
+        else:
+            # Reshape: [B, C, E*K] -> [B, E, K, C]
+            sampled = sampled.view(B, C, E, K)  # [B, C, E, K]
+            sampled = sampled.permute(0, 2, 3, 1)  # [B, E, K, C]
+            
+            # Add positional encoding for sample points
+            sampled = sampled + self.pos_enc  # [B, E, K, C]
+        
+        # Aggregate samples into corridor embedding
+        num_samples_to_pool = sampled.shape[2]  # K or K*3
+        
+        if self.use_attention:
+            # Attention pooling: aggregate samples into single embedding
+            # Reshape for attention: [B*E, num_samples_to_pool, C]
+            sampled_flat = sampled.reshape(B * E, num_samples_to_pool, C)
+            query = self.query.expand(B * E, -1, -1)  # [B*E, 1, C]
+            
+            corridor_emb, _ = self.attn_pool(query, sampled_flat, sampled_flat)  # [B*E, 1, C]
+            corridor_emb = corridor_emb.view(B, E, C)  # [B, E, C]
+        else:
+            # Simple mean pooling
+            corridor_emb = sampled.mean(dim=2)  # [B, E, C]
+        
+        # Add direction encoding: geometric information about edge direction
+        # This provides stronger inductive bias for understanding road structure
+        if self.use_direction:
+            # Compute edge direction features
+            delta = coords_j - coords_i  # [B, E, 2]
+            length = delta.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, E, 1]
+            angle = torch.atan2(delta[..., 1:2], delta[..., 0:1])  # [B, E, 1]
+            
+            # Direction features: [cos(angle), sin(angle), length, dx_norm, dy_norm]
+            direction_feat = torch.cat([
+                torch.cos(angle),           # [B, E, 1]
+                torch.sin(angle),           # [B, E, 1]
+                length,                     # [B, E, 1] - edge length
+                delta / length,             # [B, E, 2] - normalized direction
+            ], dim=-1)  # [B, E, 5]
+            
+            direction_emb = self.direction_proj(direction_feat)  # [B, E, C]
+            corridor_emb = corridor_emb + direction_emb
+        
+        return corridor_emb
 
 
 # ================================================================
@@ -27,6 +244,7 @@ class EdgeDetourHead(nn.Module):
         - For correct detour calculation, use precomputed euclid_distance_matrix 
           that uses the same normalization as road distance_matrix.
         - We symmetrize predictions by default (most road distance matrices are symmetric).
+        - With corridor sampling enabled, captures intermediate road structure between nodes.
     """
 
     def __init__(
@@ -36,18 +254,50 @@ class EdgeDetourHead(nn.Module):
         use_euclid: bool = True,
         use_roi: bool = False,
         roi_dim: Optional[int] = None,
+        # Corridor sampling parameters
+        use_corridor: bool = False,
+        corridor_dim: Optional[int] = None,
+        corridor_samples: int = 8,
+        corridor_use_attention: bool = True,
+        corridor_use_direction: bool = True,
+        corridor_use_tube: bool = True,  # Tube sampling for better obstacle detection
+        corridor_tube_width: float = 0.02,  # Perpendicular offset in normalized coords
+        # Output parameterization
+        use_softplus: bool = False,
     ):
         super().__init__()
+        self.embedding_dim = embedding_dim
         self.use_euclid = use_euclid
         self.use_roi = bool(use_roi)
         self.roi_dim = int(roi_dim) if roi_dim is not None else int(embedding_dim)
+        self.use_softplus = use_softplus  # Apply softplus to ensure non-negative output
+        
+        # Corridor sampling for capturing intermediate road structure
+        self.use_corridor = bool(use_corridor)
+        self.corridor_dim = int(corridor_dim) if corridor_dim is not None else int(embedding_dim)
+        
+        if self.use_corridor:
+            self.corridor_sampler = CorridorSampler(
+                embed_dim=self.corridor_dim,
+                num_samples=corridor_samples,
+                use_attention=corridor_use_attention,
+                use_direction=corridor_use_direction,
+                use_tube=corridor_use_tube,
+                tube_width=corridor_tube_width,
+            )
+        else:
+            self.corridor_sampler = None
 
         # Input:
         # - base: hi, hj, |hi-hj|, (optional) euclid_dist
         # - optional ROI: ri, rj, |ri-rj|
+        # - optional corridor: c_ij (corridor embedding)
         in_dim = embedding_dim * 3 + (1 if use_euclid else 0)
         if self.use_roi:
             in_dim += self.roi_dim * 3
+        if self.use_corridor:
+            in_dim += self.corridor_dim
+            
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.ReLU(inplace=True),
@@ -83,9 +333,10 @@ class EdgeDetourHead(nn.Module):
         self,
         node_embed: torch.Tensor,
         problems: torch.Tensor,
-                euclid_distance_matrix: Optional[torch.Tensor] = None,
+        euclid_distance_matrix: Optional[torch.Tensor] = None,
         sparse_idx: Optional[torch.Tensor] = None,
         roi_embed: Optional[torch.Tensor] = None,
+        corridor_fmap: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Forward pass with optional sparse mode for large-scale problems.
@@ -99,6 +350,8 @@ class EdgeDetourHead(nn.Module):
                         If None, compute full N×N predictions (backward compatible)
             roi_embed: (B, N, E_roi) - node-aligned ROI embeddings (optional).
                       If self.use_roi=True and roi_embed is None, will use zeros.
+            corridor_fmap: (B, C, H, W) - spatial feature map for corridor sampling (optional).
+                          If self.use_corridor=True and corridor_fmap is None, corridor features are zeros.
         
         Returns:
             If sparse_idx is None: (B, N, N) - full predicted log-detour matrix
@@ -123,6 +376,9 @@ class EdgeDetourHead(nn.Module):
                         pad = torch.zeros((B, N, self.roi_dim - Er), device=roi_embed.device, dtype=roi_embed.dtype)
                         roi_embed = torch.cat([roi_embed, pad], dim=-1)
 
+        # Extract coordinates for corridor sampling (normalized to [0, 1])
+        coords = problems[..., 0:2]  # (B, N, 2)
+
         if sparse_idx is None:
             # ============ Original dense mode (backward compatible) ============
             hi = node_embed[:, :, None, :].expand(B, N, N, E)
@@ -144,9 +400,33 @@ class EdgeDetourHead(nn.Module):
                     # Fallback: compute from coordinates (may have scale mismatch!)
                     d_e = self.compute_euclid_from_coords(problems).unsqueeze(-1)  # (B, N, N, 1)
                 feats.append(d_e)
+            
+            # Corridor sampling: capture intermediate road structure between nodes
+            if self.use_corridor and self.corridor_sampler is not None:
+                if corridor_fmap is not None:
+                    # Generate all N*N edge coordinates for corridor sampling
+                    # coords_i: (B, N, 2) -> (B, N, 1, 2) -> (B, N, N, 2) -> (B, N*N, 2)
+                    # coords_j: (B, N, 2) -> (B, 1, N, 2) -> (B, N, N, 2) -> (B, N*N, 2)
+                    coords_i = coords.unsqueeze(2).expand(B, N, N, 2).reshape(B, N * N, 2)
+                    coords_j = coords.unsqueeze(1).expand(B, N, N, 2).reshape(B, N * N, 2)
+                    
+                    # Sample corridor features: (B, N*N, corridor_dim)
+                    corridor_emb = self.corridor_sampler(corridor_fmap, coords_i, coords_j)
+                    corridor_emb = corridor_emb.view(B, N, N, self.corridor_dim)  # (B, N, N, C)
+                else:
+                    # No feature map provided, use zeros
+                    corridor_emb = torch.zeros(
+                        (B, N, N, self.corridor_dim), 
+                        device=node_embed.device, dtype=node_embed.dtype
+                    )
+                feats.append(corridor_emb)
 
             x = torch.cat(feats, dim=-1)
             pred = self.mlp(x).squeeze(-1)  # (B, N, N)
+
+            # Apply softplus for residual parameterization (ensures pred >= 0)
+            if self.use_softplus:
+                pred = F.softplus(pred)
 
             # Encourage symmetry
             pred = 0.5 * (pred + pred.transpose(1, 2))
@@ -183,9 +463,9 @@ class EdgeDetourHead(nn.Module):
             if self.use_roi and roi_embed is not None:
                 Er = self.roi_dim
                 ri = roi_embed.unsqueeze(2).expand(B, N, K, Er)  # (B,N,K,Er)
-                idx_flat = sparse_idx.long().reshape(B, N * K)  # (B, N*K)
+                idx_flat_roi = sparse_idx.long().reshape(B, N * K)  # (B, N*K)
                 rj = roi_embed.gather(
-                    1, idx_flat.unsqueeze(-1).expand(-1, -1, Er)
+                    1, idx_flat_roi.unsqueeze(-1).expand(-1, -1, Er)
                 ).reshape(B, N, K, Er)
                 rabs = (ri - rj).abs()
                 feats.extend([ri, rj, rabs])
@@ -204,8 +484,40 @@ class EdgeDetourHead(nn.Module):
                     ).unsqueeze(-1)  # (B, N, K, 1)
                 feats.append(d_e_sparse)
             
-            x = torch.cat(feats, dim=-1)  # (B, N, K, 3E+1)
+            # Corridor sampling in sparse mode
+            if self.use_corridor and self.corridor_sampler is not None:
+                if corridor_fmap is not None:
+                    # coords_i: each node's coordinates, repeated K times
+                    # (B, N, 2) -> (B, N, K, 2) -> (B, N*K, 2)
+                    coords_i = coords.unsqueeze(2).expand(B, N, K, 2).reshape(B, N * K, 2)
+                    
+                    # coords_j: gather K neighbors' coordinates
+                    # (B, N, 2) -> gather by sparse_idx -> (B, N, K, 2) -> (B, N*K, 2)
+                    coords_j = coords.gather(
+                        1, sparse_idx.long().unsqueeze(-1).expand(-1, -1, -1, 2).reshape(B, N * K, 2)
+                    )
+                    # Actually need to reshape sparse_idx properly
+                    idx_for_coords = sparse_idx.long().reshape(B, N * K)  # (B, N*K)
+                    coords_j = coords.gather(
+                        1, idx_for_coords.unsqueeze(-1).expand(-1, -1, 2)
+                    )  # (B, N*K, 2)
+                    
+                    # Sample corridor features: (B, N*K, corridor_dim)
+                    corridor_emb = self.corridor_sampler(corridor_fmap, coords_i, coords_j)
+                    corridor_emb = corridor_emb.view(B, N, K, self.corridor_dim)  # (B, N, K, C)
+                else:
+                    corridor_emb = torch.zeros(
+                        (B, N, K, self.corridor_dim),
+                        device=node_embed.device, dtype=node_embed.dtype
+                    )
+                feats.append(corridor_emb)
+            
+            x = torch.cat(feats, dim=-1)  # (B, N, K, 3E+1+corridor_dim)
             pred = self.mlp(x).squeeze(-1)  # (B, N, K)
+            
+            # Apply softplus for residual parameterization (ensures pred >= 0)
+            if self.use_softplus:
+                pred = F.softplus(pred)
             
             # Note: In sparse mode, we don't symmetrize or zero diagonal
             # because we only have K neighbors, not the full matrix
@@ -235,13 +547,35 @@ class TSPModel(nn.Module):
         if self.use_edge_head:
             use_roi = bool(model_params.get('edge_head_use_roi', False))
             roi_dim = model_params.get('edge_head_roi_dim', None)
+            # Corridor sampling parameters
+            use_corridor = bool(model_params.get('edge_head_use_corridor', False))
+            corridor_dim = model_params.get('edge_head_corridor_dim', None)
+            corridor_samples = int(model_params.get('edge_head_corridor_samples', 8))
+            corridor_use_attention = bool(model_params.get('edge_head_corridor_use_attention', True))
+            corridor_use_direction = bool(model_params.get('edge_head_corridor_use_direction', True))
+            corridor_use_tube = bool(model_params.get('edge_head_corridor_use_tube', True))
+            corridor_tube_width = float(model_params.get('edge_head_corridor_tube_width', 0.02))
+            
+            use_softplus = bool(model_params.get('edge_head_use_softplus', False))
+            
             self.edge_head = EdgeDetourHead(
                 embedding_dim=int(model_params['embedding_dim']),
                 hidden_dim=int(model_params.get('edge_head_hidden_dim', 256)),
                 use_euclid=bool(model_params.get('edge_head_use_euclid', True)),
                 use_roi=use_roi,
                 roi_dim=roi_dim,
+                use_corridor=use_corridor,
+                corridor_dim=corridor_dim,
+                corridor_samples=corridor_samples,
+                corridor_use_attention=corridor_use_attention,
+                corridor_use_direction=corridor_use_direction,
+                corridor_use_tube=corridor_use_tube,
+                corridor_tube_width=corridor_tube_width,
+                use_softplus=use_softplus,
             )
+        
+        # Cache for corridor feature map (set by encoder when use_corridor=True)
+        self.corridor_fmap: Optional[torch.Tensor] = None
 
         # Cached tensors for a loaded batch
         self.encoded_nodes: Optional[torch.Tensor] = None   # (B, N+patches, E)
@@ -258,13 +592,9 @@ class TSPModel(nn.Module):
         For large-scale problems (N > edge_sparse_threshold), uses sparse mode
         to only compute edge predictions for top-k Euclidean neighbors.
         """
+        # Encode nodes
         self.encoded_nodes = self.encoder(reset_state.problems, reset_state.xy_img)
         self.decoder.set_kv(self.encoded_nodes, node_size=reset_state.problems.size(1))
-        
-        # Set SatDINO global context if available
-        satdino_emb = getattr(reset_state, 'satdino_emb', None)
-        if satdino_emb is not None:
-            self.decoder.set_satdino_context(satdino_emb)
 
         self.edge_pred = None
         self.edge_bias = None
@@ -284,6 +614,10 @@ class TSPModel(nn.Module):
                 roi_tokens = getattr(self.encoder, 'cached_node_roi', None)
             # Pass precomputed Euclidean distance matrix if available (for correct detour calculation)
             euclid_dist = getattr(reset_state, 'euclid_distance_matrix', None)
+            
+            # Get corridor feature map from encoder (if available)
+            # This is the fused spatial feature map used for corridor sampling
+            self.corridor_fmap = getattr(self.encoder, 'cached_corridor_fmap', None)
             
             # ============ Sparse mode decision ============
             # Use sparse mode for large-scale problems to reduce O(N²) to O(N*k)
@@ -312,6 +646,7 @@ class TSPModel(nn.Module):
                     node_tokens, reset_state.problems, euclid_dist,
                     sparse_idx=self.sparse_topk_idx,
                     roi_embed=roi_tokens,
+                    corridor_fmap=self.corridor_fmap,
                 )  # (B, N, k)
             else:
                 # Original dense mode
@@ -323,6 +658,7 @@ class TSPModel(nn.Module):
                     node_tokens, reset_state.problems, euclid_dist,
                     sparse_idx=None,
                     roi_embed=roi_tokens,
+                    corridor_fmap=self.corridor_fmap,
                 )  # (B, N, N)
 
             # Detour is theoretically >= 1, hence log-detour >= 0.
@@ -380,6 +716,77 @@ class TSPModel(nn.Module):
 
     def get_edge_prediction(self) -> Optional[torch.Tensor]:
         return self.edge_pred
+
+    def compute_edge_supervised_loss(
+        self,
+        problems: torch.Tensor,
+        distance_matrix: torch.Tensor,
+        euclid_distance_matrix: Optional[torch.Tensor] = None,
+        unreachable_threshold: Optional[float] = None,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """Supervised regression loss for edge prediction.
+        
+        Target is true log-detour: log(d_road / (d_euclid + eps)), clamped >= 0.
+        Uses Smooth L1 (Huber) loss for robustness to outliers.
+        Supports both dense and sparse mode.
+        
+        This method provides backward compatibility with trainer configs that
+        enable 'edge_supervised' loss.
+        
+        Args:
+            problems: (B, N, 2*num_objectives) node coordinates
+            distance_matrix: (B, N, N) road network distance matrix
+            euclid_distance_matrix: (B, N, N) Euclidean distance matrix (optional)
+            unreachable_threshold: Threshold for unreachable edges (optional)
+            eps: Small epsilon for numerical stability
+            
+        Returns:
+            Supervised loss value
+        """
+        if self.edge_pred is None:
+            return torch.zeros((), device=distance_matrix.device)
+        
+        B, N, _ = distance_matrix.shape
+        
+        # Compute Euclidean distance if not provided
+        if euclid_distance_matrix is not None:
+            d_e = euclid_distance_matrix
+        else:
+            d_e = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)
+        
+        # Compute true log-detour target
+        detour_ratio = distance_matrix / (d_e + eps)
+        target = torch.log(detour_ratio.clamp(min=1.0))  # (B, N, N)
+        
+        # Build valid mask (off-diagonal, reachable edges)
+        valid = torch.ones_like(target, dtype=target.dtype)
+        # Exclude diagonal (self-loops)
+        valid = valid * (1.0 - torch.eye(N, device=target.device, dtype=target.dtype).unsqueeze(0))
+        # Exclude unreachable edges if threshold is set
+        if unreachable_threshold is not None:
+            valid = valid * (distance_matrix < float(unreachable_threshold)).to(target.dtype)
+        
+        # Handle sparse vs dense mode
+        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
+            # Sparse mode: only compute loss for sparse edges
+            sparse_idx = self.sparse_topk_idx  # (B, N, K)
+            pred = self.edge_pred  # (B, N, K)
+            
+            # Gather target and valid mask for sparse edges
+            target_sparse = torch.gather(target, 2, sparse_idx)
+            valid_sparse = torch.gather(valid, 2, sparse_idx)
+            
+            # Smooth L1 loss
+            loss_elem = F.smooth_l1_loss(pred, target_sparse, reduction='none')
+            return (loss_elem * valid_sparse).sum() / (valid_sparse.sum() + 1e-8)
+        else:
+            # Dense mode
+            pred = self.edge_pred  # (B, N, N)
+            
+            # Smooth L1 loss
+            loss_elem = F.smooth_l1_loss(pred, target, reduction='none')
+            return (loss_elem * valid).sum() / (valid.sum() + 1e-8)
 
     def compute_edge_hard_ranking_loss(
         self,
@@ -592,6 +999,128 @@ class TSPModel(nn.Module):
 
             return total_loss / sum(level_weights)
 
+    def compute_edge_symmetry_loss(
+        self,
+        reduction: str = 'mean',
+    ) -> torch.Tensor:
+        """Symmetry consistency loss: pred(i,j) should approximately equal pred(j,i).
+        
+        This encourages the model to learn symmetric edge predictions, which is
+        appropriate for undirected road networks where travel cost from A to B
+        is similar to B to A.
+        
+        Args:
+            reduction: 'mean' or 'sum'
+            
+        Returns:
+            Symmetry loss (L1 distance between pred[i,j] and pred[j,i])
+        """
+        if self.edge_pred is None:
+            return torch.zeros((), device=next(self.parameters()).device)
+        
+        # Only works in dense mode (sparse mode predictions are not symmetric by design)
+        if getattr(self, 'edge_sparse_mode', False):
+            # In sparse mode, we can compute symmetry for the edges we have
+            # by comparing pred[i,j] with pred[j,i] where both exist
+            if self.sparse_topk_idx is not None:
+                B, N, K = self.sparse_topk_idx.shape
+                pred = self.edge_pred  # (B, N, K)
+                sparse_idx = self.sparse_topk_idx  # (B, N, K)
+                
+                # For each edge (i, neighbor_k), find if the reverse edge (neighbor_k, i) exists
+                # This is computationally expensive for large K, so we sample
+                # For simplicity, we skip sparse mode symmetry loss
+                return torch.zeros((), device=pred.device)
+        
+        pred = self.edge_pred  # (B, N, N)
+        pred_t = pred.transpose(1, 2)  # (B, N, N)
+        
+        # L1 symmetry loss
+        sym_diff = (pred - pred_t).abs()
+        
+        # Exclude diagonal (self-loops should be 0 anyway)
+        N = pred.size(1)
+        mask = 1.0 - torch.eye(N, device=pred.device, dtype=pred.dtype).unsqueeze(0)
+        sym_diff = sym_diff * mask
+        
+        if reduction == 'mean':
+            # Mean over all off-diagonal entries
+            return sym_diff.sum() / (mask.sum() * pred.size(0) + 1e-8)
+        else:
+            return sym_diff.sum()
+    
+    def compute_edge_huber_loss(
+        self,
+        distance_matrix: torch.Tensor,
+        euclid_distance_matrix: Optional[torch.Tensor] = None,
+        problems: Optional[torch.Tensor] = None,
+        delta: float = 1.0,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """Huber (smooth L1) loss for edge prediction supervision.
+        
+        Computes loss between predicted log-detour and true log-detour.
+        Huber loss is more robust to outliers than L2 loss.
+        
+        Args:
+            distance_matrix: (B, N, N) road network distance matrix
+            euclid_distance_matrix: (B, N, N) Euclidean distance matrix (optional)
+            problems: (B, N, 2*num_objectives) node coordinates (for computing euclid if not provided)
+            delta: Huber loss delta parameter
+            eps: Small epsilon for numerical stability
+            
+        Returns:
+            Huber loss value
+        """
+        if self.edge_pred is None:
+            return torch.zeros((), device=distance_matrix.device)
+        
+        B, N, _ = distance_matrix.shape
+        
+        # Compute Euclidean distance if not provided
+        if euclid_distance_matrix is not None:
+            d_euclid = euclid_distance_matrix
+        elif problems is not None:
+            d_euclid = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)
+        else:
+            # Cannot compute detour without Euclidean distance
+            return torch.zeros((), device=distance_matrix.device)
+        
+        # Compute true log-detour: log(d_road / (d_euclid + eps))
+        # Detour ratio = d_road / d_euclid, should be >= 1
+        detour_ratio = distance_matrix / (d_euclid + eps)
+        log_detour_true = torch.log(detour_ratio.clamp(min=1.0))
+        
+        # Handle sparse vs dense mode
+        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
+            # Sparse mode: only compute loss for sparse edges
+            sparse_idx = self.sparse_topk_idx  # (B, N, K)
+            pred = self.edge_pred  # (B, N, K)
+            
+            # Gather true log-detour for sparse edges
+            log_detour_sparse = torch.gather(log_detour_true, 2, sparse_idx)
+            
+            # Huber loss
+            loss = F.smooth_l1_loss(pred, log_detour_sparse, beta=delta)
+        else:
+            # Dense mode
+            pred = self.edge_pred  # (B, N, N)
+            
+            # Exclude diagonal
+            mask = 1.0 - torch.eye(N, device=pred.device, dtype=pred.dtype).unsqueeze(0)
+            
+            # Huber loss with mask
+            diff = pred - log_detour_true
+            abs_diff = diff.abs()
+            quadratic = torch.clamp(abs_diff, max=delta)
+            linear = abs_diff - quadratic
+            huber = 0.5 * quadratic ** 2 + delta * linear
+            
+            # Apply mask and compute mean
+            loss = (huber * mask).sum() / (mask.sum() * B + 1e-8)
+        
+        return loss
+
 
 def _get_encoding(encoded_nodes, node_index_to_pick):
     # encoded_nodes.shape: (batch, problem, embedding)
@@ -707,11 +1236,12 @@ class TSP_Encoder(nn.Module):
 
         coord_dim = 2 * num_objectives
         self.embedding = nn.Linear(coord_dim, embedding_dim)
-        self.pretrained_satdino = bool(model_params.get('pretrained_satdino', False))
-        if self.pretrained_satdino:
-            self.embedding_patch = SatDINOPatchEmbedding(**model_params)   # 这块是将预训练Dino用来处理卫星图，得到表征信息 目前不打算使用，备用
-        else:
-            self.embedding_patch = PatchEmbedding(**model_params)
+        
+        # Patch embedding for image branch
+        self.embedding_patch = PatchEmbedding(**model_params)
+        
+        # Cache for corridor feature map (used by edge head for corridor sampling)
+        self.cached_corridor_fmap: Optional[torch.Tensor] = None
         
         # ================================================================
         # Scheme A: basemap -> node-level semantic feature injection
@@ -1332,8 +1862,9 @@ class TSP_Encoder(nn.Module):
             - Skip PatchEmbedding and layers_img
         """
         embedded_input = self.embedding(data)
-        # Clear cached ROI token each forward to avoid stale tensors
+        # Clear cached ROI token and corridor feature map each forward to avoid stale tensors
         self.cached_node_roi = None
+        self.cached_corridor_fmap = None
 
         # ------------------------------------------------------------
         # Build img-branch tokens
@@ -1725,31 +2256,11 @@ class TSP_Decoder(nn.Module):
         else:
             self.Wq_graph = None
 
-        # ================================================================
-        # SatDINO global context: precomputed cls_token embedding
-        # Provides scene-level semantic understanding from satellite imagery
-        # ================================================================
-        self.use_satdino_global = bool(self.model_params.get('use_satdino_global', False))
-        if self.use_satdino_global:
-            satdino_dim = 384  # SatDINO vit_small cls_token dimension
-            # MLP projection: 384 -> embedding_dim
-            self.satdino_proj = nn.Sequential(
-                nn.Linear(satdino_dim, embedding_dim),
-                nn.ReLU(),
-                nn.Linear(embedding_dim, embedding_dim)
-            )
-            # Query projection (similar to Wq_graph)
-            self.Wq_satdino = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
-        else:
-            self.satdino_proj = None
-            self.Wq_satdino = None
-
         self.k = None
         self.v = None
         self.single_head_key = None
         self.q_first = None
         self.graph_q = None  # Graph embedding projected to query space
-        self.satdino_q = None  # SatDINO global context projected to query space
 
         # Edge bias (B,N,N) injected into logits
         self.edge_bias: Optional[torch.Tensor] = None
@@ -1812,32 +2323,6 @@ class TSP_Decoder(nn.Module):
     def set_edge_bias(self, edge_bias: Optional[torch.Tensor]):
         self.edge_bias = edge_bias
 
-    def set_satdino_context(self, satdino_emb):
-        """Cache SatDINO global context.
-        
-        Projects precomputed cls_token embedding through MLP and query projection,
-        then caches for use in forward pass.
-        
-        Args:
-            satdino_emb: [B, 384] or [384] precomputed SatDINO cls_token embedding
-        """
-        if satdino_emb is not None and self.use_satdino_global:
-            # Ensure batch dimension
-            if satdino_emb.dim() == 1:
-                satdino_emb = satdino_emb.unsqueeze(0)  # [1, 384]
-            
-            # MLP projection: [B, 384] -> [B, E]
-            projected = self.satdino_proj(satdino_emb)  # [B, E]
-            projected = projected.unsqueeze(1)  # [B, 1, E]
-            
-            # Query projection
-            head_num = self.model_params['head_num']
-            self.satdino_q = reshape_by_heads(
-                self.Wq_satdino(projected), head_num=head_num
-            )  # [B, head_num, 1, qkv_dim]
-        else:
-            self.satdino_q = None
-
     def forward(self, encoded_last_node, ninf_mask, current_node: Optional[torch.Tensor] = None):
         # encoded_last_node: (B,P,E)
         # ninf_mask: (B,P,N)
@@ -1852,12 +2337,6 @@ class TSP_Decoder(nn.Module):
             # graph_q: (B, head_num, 1, qkv_dim) -> expand to (B, head_num, pomo_size, qkv_dim)
             pomo_size = q.size(2)
             q = q + self.graph_q.expand(-1, -1, pomo_size, -1)
-
-        # Add SatDINO global context (scene-level semantic understanding)
-        if self.use_satdino_global and self.satdino_q is not None:
-            # satdino_q: (B, head_num, 1, qkv_dim) -> expand to (B, head_num, pomo_size, qkv_dim)
-            pomo_size = q.size(2)
-            q = q + self.satdino_q.expand(-1, -1, pomo_size, -1)
 
         # Number of non-node tokens appended after nodes (patch tokens / node ROIs / global tokens)
         # Note: num_img_tokens=0 is valid when use_mean_pool_global_context=True (no img tokens in K/V)
@@ -1957,162 +2436,3 @@ class Feed_Forward_Module(nn.Module):
 
     def forward(self, input1):
         return self.W2(F.relu(self.W1(input1)))
-
- 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import sys
-import os
-
-# Add SatDINO parent directory to path so 'satdino' module can be found
-satdino_parent_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../SatDINO/SatDINO-main"))
-if satdino_parent_path not in sys.path:
-    sys.path.insert(0, satdino_parent_path)
-try:
-    from satdino.vision_transformer_satdino import vit_small
-    SATDINO_AVAILABLE = True
-except ImportError:
-    SATDINO_AVAILABLE = False
-    vit_small = None  # Will raise error if used when not available
-
-class SatDINOBackboneHook(nn.Module):
-    """
-    用 hook 抓某个 transformer block 的 tokens 输出。
-    """
-    def __init__(self, ckpt_path: str, device: torch.device,
-                 layer_idx: int = -1, freeze: bool = True):
-        super().__init__()
-        if not SATDINO_AVAILABLE:
-            raise ImportError("SatDINO module not available. Please ensure SatDINO is properly installed.")
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        self.backbone = vit_small(patch_size=16)
-        self.backbone.load_state_dict(ckpt["teacher"], strict=True)
-
-        self.layer_idx = layer_idx if layer_idx >= 0 else (len(self.backbone.blocks) - 1)
-        self._cache = {}
-        self._hook = self.backbone.blocks[self.layer_idx].register_forward_hook(self._hook_fn)
-
-        if freeze:
-            for p in self.backbone.parameters():
-                p.requires_grad = False
-
-        self.backbone.to(device)
-
-    def _hook_fn(self, module, inp, out):
-        # out: [B, 1+N, C]
-        self._cache["tokens"] = out
-
-    def forward(self, x):
-        self._cache.clear()
-        _ = self.backbone(x)
-        return self._cache["tokens"]  # [B, 1+N, C]
-
-
-class SatDINOPatchEmbedding(nn.Module):
-    """
-    用 SatDINO 替代原 PatchEmbedding：
-    输出 (B, num_patches, embedding_dim) 以兼容你现有 layers_img / fusion / decoder。
-    """
-    def __init__(self, **model_params):
-        super().__init__()
-        self.model_params = model_params
-
-        self.img_size = int(model_params["img_size"])
-        self.patch_size = int(model_params["patch_size"])
-        self.embed_dim = int(model_params["embedding_dim"])
-
-        # 你 decoder 里用这个算 num_patches，因此这里也必须对齐
-        self.patches = self.img_size // self.patch_size  # p
-        self.num_patches = self.patches * self.patches
-
-        # --- SatDINO 配置 ---
-        ckpt_path = model_params.get("satdino_ckpt_path", None)
-        if ckpt_path is None:
-            raise ValueError("Please set model_params['satdino_ckpt_path'] to your satdino .pth checkpoint.")
-
-        layer_idx = int(model_params.get("satdino_layer_idx", -1))
-        freeze = bool(model_params.get("satdino_freeze", True))
-
-        # 归一化（建议你把你数据集统计的 mean/std 填进 model_params）
-        mean = model_params.get("satdino_mean", (0.485, 0.456, 0.406))
-        std = model_params.get("satdino_std", (0.229, 0.224, 0.225))
-        self.register_buffer("mean", torch.tensor(mean).view(1,3,1,1), persistent=False)
-        self.register_buffer("std", torch.tensor(std).view(1,3,1,1), persistent=False)
-
-        # 注意：这里不在 init 里拿 device，forward 时用输入的 device
-        self._ckpt_path = ckpt_path
-        self._layer_idx = layer_idx
-        self._freeze = freeze
-        self.sat = None  # lazy init
-
-        # SatDINO vit_small embed_dim=384
-        self.sat_dim = 384
-        self.proj = nn.Linear(self.sat_dim, self.embed_dim)
-
-        # 保留你原来的 position_proj（很推荐）
-        self.position_proj = nn.Sequential(
-            nn.Linear(2, self.embed_dim),
-            nn.ReLU(inplace=True),
-            nn.Linear(self.embed_dim, self.embed_dim)
-        )
-
-        # 用于把 SatDINO 的 patch 网格自适应到 (p,p)
-        self.pool = nn.AdaptiveAvgPool2d((self.patches, self.patches))
-
-    def _lazy_build(self, device):
-        if self.sat is None:
-            self.sat = SatDINOBackboneHook(
-                ckpt_path=self._ckpt_path,
-                device=device,
-                layer_idx=self._layer_idx,
-                freeze=self._freeze
-            )
-
-    def forward(self, x):
-        """
-        x: (B, C, H, W) 期望 C=3（若不是，建议你在数据侧/前处理先改成 3）
-        return: (B, p*p, embedding_dim)
-        """
-        self._lazy_build(x.device)
-
-        # 1) 可选：把输入 resize 到 SatDINO 更熟悉的尺度（你也可以在数据管道里做）
-        # 这里不强制 224，直接让 backbone 处理；若其内部不支持插值 pos embed，
-        # 你就把 img_size 设成 224 或在数据侧 resize 到 224。
-        # x = F.interpolate(x, size=(224,224), mode="bilinear", align_corners=False)
-
-        # 2) 归一化到 SatDINO 训练分布
-        x = (x - self.mean) / (self.std + 1e-6)
-
-        # 3) 取中间层 tokens: [B, 1+N, 384]
-        tokens = self.sat(x)
-
-        # 4) 去掉 CLS -> patch tokens [B, N, 384]
-        patch = tokens[:, 1:, :]
-
-        # 5) reshape 成 feature map [B, 384, Ht, Wt]
-        B, N, C = patch.shape
-        s = int(N ** 0.5)
-        if s * s != N:
-            raise ValueError(f"SatDINO patch tokens N={N} is not square; cannot reshape.")
-        fmap = patch.transpose(1, 2).contiguous().view(B, C, s, s)
-
-        # 6) 自适应池化到 (p,p)，确保 num_patches 对齐 decoder 的计算
-        fmap = self.pool(fmap)  # [B,384,p,p]
-
-        # 7) flatten 回 tokens [B, p*p, 384] -> proj -> [B, p*p, E]
-        patch2 = fmap.flatten(2).transpose(1, 2).contiguous()  # [B,p*p,384]
-        out = self.proj(patch2)  # [B,p*p,E]
-
-        # 8) 加回空间位置编码（与你原 PatchEmbedding 一致）
-        device = x.device
-        grid_x, grid_y = torch.meshgrid(
-            torch.arange(self.patches, device=device),
-            torch.arange(self.patches, device=device),
-            indexing='ij'
-        )
-        xy = torch.stack([grid_x, grid_y], dim=-1).reshape(1, -1, 2).float()
-        xy = xy / max(1, (self.patches - 1))
-        out = out + self.position_proj(xy)
-
-        return out
