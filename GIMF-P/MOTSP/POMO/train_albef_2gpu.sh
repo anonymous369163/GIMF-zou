@@ -9,7 +9,7 @@ source ~/miniconda3/etc/profile.d/conda.sh
 conda activate satdino
 
 # Set GPU devices (modify as needed)
-export CUDA_VISIBLE_DEVICES=6,7
+export CUDA_VISIBLE_DEVICES=0,1
 
 # Random port to avoid conflicts when running multiple experiments
 MASTER_PORT=$((29500 + RANDOM % 1000))
@@ -32,7 +32,7 @@ train_albef_edge_pretrain.py \
     --mem_final_ratio 0.2 \
     --mem_warmup_epochs 10 \
     --mem_bins 16 \
-    --lambda_itc 1.0 \
+    --lambda_itc 0.0 \
     --lambda_mem 1.0 \
     --fusion_layers 2 \
     --fusion_heads 8 \
@@ -45,8 +45,8 @@ train_albef_edge_pretrain.py \
     --k_near 64 \
     --k_far 32 \
     --k_hard 32 \
-    --use_mem_reg 1 \
-    --use_mem_cls 1 \
+    --use_mem_reg 0 \
+    --use_mem_cls 0 \
     --lambda_mem_cls 0.5 \
     --use_mem_ranking 1 \
     --lambda_mem_ranking 1.0 \

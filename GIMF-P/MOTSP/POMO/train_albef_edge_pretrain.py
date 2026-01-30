@@ -77,6 +77,32 @@ def compute_log_detour(dist_mat: torch.Tensor, euclid_dist: torch.Tensor, eps: f
     return torch.log(ratio.clamp_min(1.0))  # log-detour >= 0
 
 
+def compute_pearson_correlation(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """
+    Compute Pearson correlation coefficient using PyTorch.
+
+    Args:
+        pred: (N,) predicted values
+        target: (N,) target values
+
+    Returns:
+        Pearson correlation coefficient (scalar tensor)
+    """
+    if pred.numel() < 2:
+        return torch.tensor(0.0, device=pred.device)
+
+    pred_centered = pred - pred.mean()
+    target_centered = target - target.mean()
+
+    numerator = (pred_centered * target_centered).sum()
+    denominator = torch.sqrt((pred_centered ** 2).sum() * (target_centered ** 2).sum())
+
+    if denominator < 1e-8:
+        return torch.tensor(0.0, device=pred.device)
+
+    return numerator / denominator
+
+
 def compute_spearman_correlation(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """
     Compute Spearman rank correlation coefficient using PyTorch.
@@ -130,6 +156,7 @@ def compute_ranking_metrics(pred: torch.Tensor, target: torch.Tensor,
     B = pred.size(0)
     
     spearman_sum = 0.0
+    pearson_sum = 0.0
     pairwise_correct = 0
     pairwise_total = 0
     top10_correct = 0
@@ -151,6 +178,10 @@ def compute_ranking_metrics(pred: torch.Tensor, target: torch.Tensor,
         # Spearman correlation
         spearman = compute_spearman_correlation(p, t)
         spearman_sum += spearman.item()
+
+        # Pearson correlation (value correlation, not rank)
+        pearson = compute_pearson_correlation(p, t)
+        pearson_sum += pearson.item()
         
         # Pairwise accuracy (sample pairs for efficiency)
         n_pairs = min(100, n * (n - 1) // 2)
@@ -171,17 +202,18 @@ def compute_ranking_metrics(pred: torch.Tensor, target: torch.Tensor,
         # Top-10 accuracy
         k = min(10, n)
         if k > 0:
-            actual_top_k = torch.argsort(t, descending=True)[:k]
-            pred_top_k = torch.argsort(p, descending=True)[:k]
-            # Convert to sets and count overlap
-            actual_set = set(actual_top_k.cpu().numpy())
-            pred_set = set(pred_top_k.cpu().numpy())
-            overlap = len(actual_set & pred_set)
+            # Keep everything on-device to avoid GPU->CPU sync overhead.
+            # Using topk is faster than full argsort for small k.
+            actual_top_k = torch.topk(t, k=k, largest=True).indices  # (k,)
+            pred_top_k = torch.topk(p, k=k, largest=True).indices    # (k,)
+            # Count intersection size between two index sets (both unique).
+            overlap = (pred_top_k.unsqueeze(1) == actual_top_k.unsqueeze(0)).any(dim=1).sum().item()
             top10_correct += overlap
             top10_total += k
     
     return {
         'spearman': spearman_sum / max(B, 1),
+        'pearson': pearson_sum / max(B, 1),
         'pairwise_acc': pairwise_correct / max(pairwise_total, 1),
         'top10_acc': top10_correct / max(top10_total, 1),
     }
@@ -559,6 +591,7 @@ class ALBEFEdgePretrainModel(nn.Module):
         # Gather predictions and targets at sampled positions
         sampled_pred = mem_pred_reg.gather(1, sorted_idx)  # (B, k_total)
         sampled_tgt = mem_tgt.gather(1, sorted_idx)  # (B, k_total)
+        sampled_euclid = euclid_on_knn.gather(1, sorted_idx)  # (B, k_total)
         
         # Compute MEM loss only on combined_mask positions
         loss_mem_reg = torch.tensor(0.0, device=device)
@@ -613,6 +646,18 @@ class ALBEFEdgePretrainModel(nn.Module):
             # Learn fine-grained relative ordering between ALL pairs, not just extreme pairs
             # IMPORTANT: Sample pairs within each sample (same graph) to avoid cross-graph noise
             if use_mem_ranking:
+                # We want to rank by *actual road distance* (d_road), not by detour ratio alone.
+                # However, d_road is strongly correlated with Euclidean distance; if we naively rank on
+                # all pairs, the model may "cheat" by predicting constant detour and letting Euclid dominate.
+                # To mitigate this, we down-weight pairs with very different Euclidean distances so training
+                # focuses more on euclid-similar "hard" comparisons.
+                rank_use_road_dist = bool(self.cfg.get('mem_rank_use_road_dist', True))
+                # exp(clamp(pred_log_detour)) for stability
+                pred_log_clamp = float(self.cfg.get('mem_pred_log_clamp', 6.0))
+                # Pair weight: exp(-|log(e_i/e_j)|/sigma). Smaller sigma => stronger focus on similar-euclid pairs.
+                euclid_sigma = float(self.cfg.get('mem_rank_euclid_sigma', 0.35))
+                eps_rank = 1e-6
+
                 # Sample ranking pairs within each sample (not across batch)
                 # This avoids noise from different graphs having different detour distributions
                 B_size = sampled_pred.size(0)
@@ -620,13 +665,15 @@ class ALBEFEdgePretrainModel(nn.Module):
                 
                 all_pred_i, all_pred_j = [], []
                 all_tgt_i, all_tgt_j = [], []
+                all_euclid_i, all_euclid_j = [], []
                 
                 for b in range(B_size):
                     # Get masked edges for this sample
                     sample_mask = combined_mask[b]  # (k_total,)
-                    sample_pred = sampled_pred[b][sample_mask]  # (M_b,)
-                    sample_tgt = sampled_tgt[b][sample_mask]  # (M_b,)
-                    M_b = sample_pred.size(0)
+                    sample_pred_log = sampled_pred[b][sample_mask]  # (M_b,) predicted log-detour
+                    sample_tgt_log = sampled_tgt[b][sample_mask]  # (M_b,) target log-detour
+                    sample_euclid = sampled_euclid[b][sample_mask]  # (M_b,) euclid distance for these edges
+                    M_b = sample_pred_log.size(0)
                     
                     if M_b >= 2:
                         # Random sampling: pick any two different edges
@@ -642,11 +689,24 @@ class ALBEFEdgePretrainModel(nn.Module):
                             idx_j[equal_mask] = torch.randint(0, M_b, (equal_mask.sum(),), device=device)
                             equal_mask = idx_i == idx_j
                         
-                        # Collect predictions and targets for both edges in each pair
-                        all_pred_i.append(sample_pred[idx_i])
-                        all_pred_j.append(sample_pred[idx_j])
-                        all_tgt_i.append(sample_tgt[idx_i])
-                        all_tgt_j.append(sample_tgt[idx_j])
+                        if rank_use_road_dist:
+                            # Convert log-detour -> road distance: d_road = exp(log_detour) * d_euclid
+                            pred_ratio = torch.exp(sample_pred_log.clamp(-pred_log_clamp, pred_log_clamp))
+                            tgt_ratio = torch.exp(sample_tgt_log.clamp(-pred_log_clamp, pred_log_clamp))
+                            sample_pred_val = pred_ratio * sample_euclid
+                            sample_tgt_val = tgt_ratio * sample_euclid
+                        else:
+                            # Backward-compatible: rank on log-detour directly
+                            sample_pred_val = sample_pred_log
+                            sample_tgt_val = sample_tgt_log
+
+                        # Collect predictions/targets + euclid (for weighting) for both edges in each pair
+                        all_pred_i.append(sample_pred_val[idx_i])
+                        all_pred_j.append(sample_pred_val[idx_j])
+                        all_tgt_i.append(sample_tgt_val[idx_i])
+                        all_tgt_j.append(sample_tgt_val[idx_j])
+                        all_euclid_i.append(sample_euclid[idx_i])
+                        all_euclid_j.append(sample_euclid[idx_j])
                 
                 if len(all_pred_i) > 0:
                     # Concatenate all pairs from all samples
@@ -654,6 +714,8 @@ class ALBEFEdgePretrainModel(nn.Module):
                     pred_j = torch.cat(all_pred_j, dim=0)
                     tgt_i = torch.cat(all_tgt_i, dim=0)
                     tgt_j = torch.cat(all_tgt_j, dim=0)
+                    e_i = torch.cat(all_euclid_i, dim=0)
+                    e_j = torch.cat(all_euclid_j, dim=0)
                     
                     # Target: +1 if tgt_i > tgt_j, -1 if tgt_i < tgt_j
                     target = torch.sign(tgt_i - tgt_j)
@@ -664,18 +726,32 @@ class ALBEFEdgePretrainModel(nn.Module):
                         target = target[valid_pairs]
                         pred_i_valid = pred_i[valid_pairs]
                         pred_j_valid = pred_j[valid_pairs]
+                        e_i_valid = e_i[valid_pairs]
+                        e_j_valid = e_j[valid_pairs]
                         
-                        # Margin ranking loss
-                        # F.margin_ranking_loss(x1, x2, y) computes: max(0, -y*(x1-x2) + margin)
-                        # When y=+1, we want x1 > x2; when y=-1, we want x2 > x1
-                        loss_mem_rank = F.margin_ranking_loss(
-                            pred_i_valid, pred_j_valid, target,
-                            margin=ranking_margin, reduction='mean'
-                        )
+                        if rank_use_road_dist and euclid_sigma > 0:
+                            # Weighted margin ranking loss to reduce Euclid-dominated "easy" pairs.
+                            # weight = exp(-|log(e_i/e_j)|/sigma)
+                            log_e_ratio = (e_i_valid.clamp_min(eps_rank)).log() - (e_j_valid.clamp_min(eps_rank)).log()
+                            weights = torch.exp(-log_e_ratio.abs() / euclid_sigma).detach()
+                            loss_per_pair = torch.relu(-target * (pred_i_valid - pred_j_valid) + ranking_margin)
+                            loss_mem_rank = (loss_per_pair * weights).sum() / (weights.sum() + eps_rank)
+                        else:
+                            # Margin ranking loss (unweighted)
+                            # F.margin_ranking_loss(x1, x2, y) computes: max(0, -y*(x1-x2) + margin)
+                            # When y=+1, we want x1 > x2; when y=-1, we want x2 > x1
+                            loss_mem_rank = F.margin_ranking_loss(
+                                pred_i_valid, pred_j_valid, target,
+                                margin=ranking_margin, reduction='mean'
+                            )
                         
                         # Compute ranking accuracy (pred order matches target order)
                         pred_order = torch.sign(pred_i_valid - pred_j_valid)
-                        mem_rank_acc = (pred_order == target).float().mean()
+                        correct = (pred_order == target).float()
+                        if rank_use_road_dist and euclid_sigma > 0:
+                            mem_rank_acc = (correct * weights).sum() / (weights.sum() + eps_rank)
+                        else:
+                            mem_rank_acc = correct.mean()
             
             # Combined MEM loss
             loss_mem = torch.tensor(0.0, device=device)
@@ -690,11 +766,21 @@ class ALBEFEdgePretrainModel(nn.Module):
 
         total = lambda_itc * loss_itc + lambda_mem * loss_mem
 
-        # Compute ranking metrics (Spearman, pairwise acc, top-10 acc) on masked edges
-        # Use sampled_pred/sampled_tgt (B, k_total) with combined_mask (B, k_total)
-        ranking_metrics = compute_ranking_metrics(
-            sampled_pred, sampled_tgt, mask=combined_mask
-        )
+        # Compute ranking metrics on masked edges.
+        # We primarily care about *road distance* ordering:
+        #   d_road = exp(log_detour) * d_euclid
+        # For debugging, we also compute the log-detour ordering metrics.
+        pred_log_clamp_m = float(self.cfg.get('mem_pred_log_clamp', 6.0))
+        pred_ratio_m = torch.exp(sampled_pred.clamp(-pred_log_clamp_m, pred_log_clamp_m))
+        tgt_ratio_m = torch.exp(sampled_tgt.clamp(-pred_log_clamp_m, pred_log_clamp_m))
+        pred_road_m = pred_ratio_m * sampled_euclid
+        tgt_road_m = tgt_ratio_m * sampled_euclid
+
+        ranking_metrics = compute_ranking_metrics(pred_road_m, tgt_road_m, mask=combined_mask)
+        ranking_metrics_ratio = compute_ranking_metrics(sampled_pred, sampled_tgt, mask=combined_mask)
+        # Baseline: use Euclidean distance alone as prediction for road distance ordering.
+        # This answers: did the model learn detour/road semantics beyond geometry?
+        ranking_metrics_euclid = compute_ranking_metrics(sampled_euclid, tgt_road_m, mask=combined_mask)
 
         return {
             "loss_total": total,
@@ -708,6 +794,11 @@ class ALBEFEdgePretrainModel(nn.Module):
             "mem_spearman": torch.tensor(ranking_metrics['spearman'], device=device),
             "mem_pairwise_acc": torch.tensor(ranking_metrics['pairwise_acc'], device=device),
             "mem_top10_acc": torch.tensor(ranking_metrics['top10_acc'], device=device),
+            "mem_spearman_ratio": torch.tensor(ranking_metrics_ratio['spearman'], device=device),
+            "mem_pearson": torch.tensor(ranking_metrics['pearson'], device=device),
+            "mem_pearson_ratio": torch.tensor(ranking_metrics_ratio['pearson'], device=device),
+            "mem_spearman_euclid": torch.tensor(ranking_metrics_euclid['spearman'], device=device),
+            "mem_pearson_euclid": torch.tensor(ranking_metrics_euclid['pearson'], device=device),
             "E_edges": torch.tensor(E, device=device),
             "mem_mask_ratio": sem_mask.float().mean().detach(),
             "mem_sampled_edges": torch.tensor(combined_mask.sum().item(), device=device),
@@ -833,6 +924,9 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False):
     cls_acc = 0.0
     rank_acc = 0.0
     spearman = 0.0
+    pearson = 0.0
+    spearman_euclid = 0.0
+    pearson_euclid = 0.0
     pairwise_acc = 0.0
     top10_acc = 0.0
     n = 0
@@ -906,13 +1000,18 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False):
         cls_acc += out.get("mem_cls_acc", torch.tensor(0.0)).item()
         rank_acc += out.get("mem_rank_acc", torch.tensor(0.0)).item()
         spearman += out.get("mem_spearman", torch.tensor(0.0)).item()
+        pearson += out.get("mem_pearson", torch.tensor(0.0)).item()
+        spearman_euclid += out.get("mem_spearman_euclid", torch.tensor(0.0)).item()
+        pearson_euclid += out.get("mem_pearson_euclid", torch.tensor(0.0)).item()
         pairwise_acc += out.get("mem_pairwise_acc", torch.tensor(0.0)).item()
         top10_acc += out.get("mem_top10_acc", torch.tensor(0.0)).item()
         n += 1
 
     logger.info(f"[VAL] loss={total/n:.4f} itc={itc/n:.4f} mem={mem/n:.4f} "
                 f"(reg={mem_reg/n:.4f} cls={mem_cls/n:.4f}/{cls_acc/n:.1%} rank={mem_rank/n:.4f}/{rank_acc/n:.1%}) "
-                f"spearman={spearman/n:.4f} pairwise={pairwise_acc/n:.1%} top10={top10_acc/n:.1%}")
+                f"spearman={spearman/n:.4f} pearson={pearson/n:.4f} "
+                f"euclid_s={spearman_euclid/n:.4f} euclid_p={pearson_euclid/n:.4f} "
+                f"pairwise={pairwise_acc/n:.1%} top10={top10_acc/n:.1%}")
     return {
         'loss': total / max(n, 1),
         'loss_itc': itc / max(n, 1),
@@ -923,6 +1022,9 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False):
         'mem_cls_acc': cls_acc / max(n, 1),
         'mem_rank_acc': rank_acc / max(n, 1),
         'mem_spearman': spearman / max(n, 1),
+        'mem_pearson': pearson / max(n, 1),
+        'mem_spearman_euclid': spearman_euclid / max(n, 1),
+        'mem_pearson_euclid': pearson_euclid / max(n, 1),
         'mem_pairwise_acc': pairwise_acc / max(n, 1),
         'mem_top10_acc': top10_acc / max(n, 1),
     }
@@ -942,6 +1044,9 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
     total_cls_acc = 0.0
     total_rank_acc = 0.0
     total_spearman = 0.0
+    total_pearson = 0.0
+    total_spearman_euclid = 0.0
+    total_pearson_euclid = 0.0
     total_pairwise_acc = 0.0
     total_top10_acc = 0.0
     n = 0
@@ -1026,6 +1131,9 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         total_cls_acc += out.get('mem_cls_acc', torch.tensor(0.0)).item()
         total_rank_acc += out.get('mem_rank_acc', torch.tensor(0.0)).item()
         total_spearman += out.get('mem_spearman', torch.tensor(0.0)).item()
+        total_pearson += out.get('mem_pearson', torch.tensor(0.0)).item()
+        total_spearman_euclid += out.get('mem_spearman_euclid', torch.tensor(0.0)).item()
+        total_pearson_euclid += out.get('mem_pearson_euclid', torch.tensor(0.0)).item()
         total_pairwise_acc += out.get('mem_pairwise_acc', torch.tensor(0.0)).item()
         total_top10_acc += out.get('mem_top10_acc', torch.tensor(0.0)).item()
         n += 1
@@ -1037,10 +1145,15 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             cls_acc = out.get('mem_cls_acc', torch.tensor(0.0)).item()
             rank_acc = out.get('mem_rank_acc', torch.tensor(0.0)).item()
             spearman = out.get('mem_spearman', torch.tensor(0.0)).item()
+            pearson = out.get('mem_pearson', torch.tensor(0.0)).item()
+            spearman_euclid = out.get('mem_spearman_euclid', torch.tensor(0.0)).item()
+            pearson_euclid = out.get('mem_pearson_euclid', torch.tensor(0.0)).item()
             logger.info(f"[E{epoch:03d}][{batch_idx:04d}] loss={loss.item():.4f} "
                         f"itc={out['loss_itc'].item():.4f} mem={out['loss_mem'].item():.4f} "
                         f"(reg={mem_reg:.4f} cls={mem_cls:.4f}/{cls_acc:.1%} rank={mem_rank:.4f}/{rank_acc:.1%}) "
-                        f"spearman={spearman:.3f} p_mask={p_mask:.2f}")
+                        f"spearman={spearman:.3f} pearson={pearson:.3f} "
+                        f"euclid_s={spearman_euclid:.3f} euclid_p={pearson_euclid:.3f} "
+                        f"p_mask={p_mask:.2f}")
 
     return {
         'loss': total / max(n, 1),
@@ -1052,6 +1165,9 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         'mem_cls_acc': total_cls_acc / max(n, 1),
         'mem_rank_acc': total_rank_acc / max(n, 1),
         'mem_spearman': total_spearman / max(n, 1),
+        'mem_pearson': total_pearson / max(n, 1),
+        'mem_spearman_euclid': total_spearman_euclid / max(n, 1),
+        'mem_pearson_euclid': total_pearson_euclid / max(n, 1),
         'mem_pairwise_acc': total_pairwise_acc / max(n, 1),
         'mem_top10_acc': total_top10_acc / max(n, 1),
     }
@@ -1445,6 +1561,9 @@ def main():
                 tb_writer.add_scalar('Train/MEM_Rank_Acc', train_metrics.get('mem_rank_acc', 0), epoch)
                 # New ranking metrics
                 tb_writer.add_scalar('Train/MEM_Spearman', train_metrics.get('mem_spearman', 0), epoch)
+                tb_writer.add_scalar('Train/MEM_Pearson', train_metrics.get('mem_pearson', 0), epoch)
+                tb_writer.add_scalar('Train/MEM_Spearman_Euclid', train_metrics.get('mem_spearman_euclid', 0), epoch)
+                tb_writer.add_scalar('Train/MEM_Pearson_Euclid', train_metrics.get('mem_pearson_euclid', 0), epoch)
                 tb_writer.add_scalar('Train/MEM_Pairwise_Acc', train_metrics.get('mem_pairwise_acc', 0), epoch)
                 tb_writer.add_scalar('Train/MEM_Top10_Acc', train_metrics.get('mem_top10_acc', 0), epoch)
                 tb_writer.add_scalar('Train/LR', optimizer.param_groups[0]['lr'], epoch)
@@ -1465,6 +1584,9 @@ def main():
                     tb_writer.add_scalar('Val/MEM_Rank_Acc', val_metrics.get('mem_rank_acc', 0), epoch)
                     # New ranking metrics
                     tb_writer.add_scalar('Val/MEM_Spearman', val_metrics.get('mem_spearman', 0), epoch)
+                    tb_writer.add_scalar('Val/MEM_Pearson', val_metrics.get('mem_pearson', 0), epoch)
+                    tb_writer.add_scalar('Val/MEM_Spearman_Euclid', val_metrics.get('mem_spearman_euclid', 0), epoch)
+                    tb_writer.add_scalar('Val/MEM_Pearson_Euclid', val_metrics.get('mem_pearson_euclid', 0), epoch)
                     tb_writer.add_scalar('Val/MEM_Pairwise_Acc', val_metrics.get('mem_pairwise_acc', 0), epoch)
                     tb_writer.add_scalar('Val/MEM_Top10_Acc', val_metrics.get('mem_top10_acc', 0), epoch)
                 
