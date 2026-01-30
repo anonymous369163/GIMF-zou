@@ -988,6 +988,323 @@ Improvements:
     return save_path
 
 
+def visualize_128x128_config_with_patches(basemap_path, img_size=128, roi_k=64, patch_size=16, num_nodes=20, seed=42):
+    """
+    Comprehensive visualization of 128x128 configuration:
+    - Sample 64x64 ROI from 128x128 image
+    - Each ROI consists of 4 patches of 16x16 (2x2 grid)
+    - Shows ROI coverage and image clarity
+    """
+    np.random.seed(seed)
+    
+    # Load basemap at target resolution
+    basemap = load_basemap(basemap_path, img_size)
+    
+    # Handle multi-channel basemap
+    if len(basemap.shape) == 3:
+        basemap = basemap.mean(axis=-1) if basemap.shape[-1] <= 4 else basemap[..., 0]
+    
+    # Generate random node coordinates
+    coords = np.random.rand(num_nodes, 2)
+    
+    # Sample ROIs (64x64 from original image)
+    rois = []
+    rois_with_patches = []  # ROIs with patch grid overlay
+    for coord in coords:
+        roi, _ = sample_roi_numpy(basemap, coord, roi_k, img_size)
+        rois.append(roi)
+        
+        # Create a copy with patch grid overlay for visualization
+        roi_with_grid = roi.copy()
+        rois_with_patches.append(roi_with_grid)
+    
+    # Calculate coverage and overlap statistics
+    coverage_pct = (roi_k / img_size) * 100
+    overlap_counts = []
+    for i, coord in enumerate(coords):
+        count, _ = count_nodes_in_roi(coords, coord, roi_k, img_size)
+        overlap_counts.append(count)
+    
+    avg_overlap = np.mean(overlap_counts)
+    max_overlap = np.max(overlap_counts)
+    
+    # Create figure
+    fig = plt.figure(figsize=(28, 24))
+    
+    # ============================================
+    # Row 1: Full image with all ROI boxes
+    # ============================================
+    ax1 = fig.add_subplot(5, 5, 1)
+    ax1.imshow(basemap, cmap='gray', vmin=0, vmax=1)
+    
+    pixel_coords = coords * (img_size - 1)
+    ax1.scatter(pixel_coords[:, 1], pixel_coords[:, 0], c='red', s=80, marker='o', 
+                edgecolors='white', linewidths=2, zorder=10, label='Nodes')
+    
+    r = (roi_k - 1) // 2
+    colors = plt.cm.tab20(np.linspace(0, 1, num_nodes))
+    for i in range(num_nodes):
+        row, col = pixel_coords[i, 0], pixel_coords[i, 1]
+        rect = Rectangle((col - r, row - r), roi_k, roi_k,
+                         fill=False, edgecolor=colors[i], linewidth=1.5, alpha=0.8)
+        ax1.add_patch(rect)
+    
+    ax1.set_title(f'Full Image ({img_size}x{img_size})\n{num_nodes} nodes & ROIs', 
+                  fontsize=12, fontweight='bold')
+    ax1.legend(loc='upper right')
+    
+    # ============================================
+    # Row 1: Coverage heatmap
+    # ============================================
+    ax2 = fig.add_subplot(5, 5, 2)
+    
+    coverage_map = np.zeros((img_size, img_size))
+    for coord in coords:
+        row = int(round(coord[0] * (img_size - 1)))
+        col = int(round(coord[1] * (img_size - 1)))
+        row_start = max(0, row - r)
+        row_end = min(img_size, row + r + 1)
+        col_start = max(0, col - r)
+        col_end = min(img_size, col + r + 1)
+        coverage_map[row_start:row_end, col_start:col_end] += 1
+    
+    im = ax2.imshow(coverage_map, cmap='hot', interpolation='nearest')
+    ax2.scatter(pixel_coords[:, 1], pixel_coords[:, 0], c='cyan', s=40, marker='o', 
+                edgecolors='white', linewidths=1, zorder=10)
+    plt.colorbar(im, ax=ax2, label='ROI Overlap Count')
+    ax2.set_title(f'ROI Coverage Heatmap\nmax overlap: {int(coverage_map.max())} regions', 
+                  fontsize=12, fontweight='bold')
+    
+    # ============================================
+    # Row 1: Zoomed view
+    # ============================================
+    ax3 = fig.add_subplot(5, 5, 3)
+    
+    # Pick a sample node
+    sample_idx = 0
+    sample_coord = coords[sample_idx]
+    
+    # Zoom window (2x ROI size)
+    zoom_size = min(roi_k * 2, img_size)
+    zoom_r = zoom_size // 2
+    center_row = int(round(sample_coord[0] * (img_size - 1)))
+    center_col = int(round(sample_coord[1] * (img_size - 1)))
+    
+    row_start = max(0, center_row - zoom_r)
+    row_end = min(img_size, center_row + zoom_r + 1)
+    col_start = max(0, center_col - zoom_r)
+    col_end = min(img_size, center_col + zoom_r + 1)
+    
+    zoomed = basemap[row_start:row_end, col_start:col_end]
+    ax3.imshow(zoomed, cmap='gray', vmin=0, vmax=1, extent=[col_start, col_end, row_end, row_start])
+    
+    # Show ROI box
+    row, col = pixel_coords[sample_idx]
+    rect = Rectangle((col - r, row - r), roi_k, roi_k,
+                     fill=False, edgecolor='cyan', linewidth=2, linestyle='--')
+    ax3.add_patch(rect)
+    ax3.scatter([col], [row], c='red', s=80, marker='o', edgecolors='white', linewidths=2, zorder=10)
+    
+    ax3.set_title(f'Zoomed View (Node {sample_idx})\nROI window highlighted', 
+                  fontsize=12, fontweight='bold')
+    
+    # ============================================
+    # Row 1: Statistics
+    # ============================================
+    ax4 = fig.add_subplot(5, 5, 4)
+    ax4.axis('off')
+    
+    patches_per_side = roi_k // patch_size
+    num_patches = patches_per_side * patches_per_side
+    
+    stats_text = f"""Configuration (128x128)
+================================
+Image Size:     {img_size} x {img_size}
+                = {img_size**2:,} pixels
+
+ROI Size:       {roi_k} x {roi_k}
+                = {roi_k**2:,} pixels
+
+Patch Config:
+  Patch size:   {patch_size} x {patch_size}
+  Patches/ROI:  {patches_per_side} x {patches_per_side} = {num_patches}
+  Total pixels: {patch_size**2} px/patch
+
+Coverage:
+  Per ROI:      {coverage_pct:.1f}% of edge
+  Area:         {100*roi_k**2/img_size**2:.1f}% of image
+
+Node Overlap:
+  Nodes:        {num_nodes}
+  Avg overlap:  {avg_overlap:.1f} nodes/ROI
+  Max overlap:  {max_overlap} nodes
+
+Basemap Stats:
+  Min: {basemap.min():.3f}
+  Max: {basemap.max():.3f}
+  Mean: {basemap.mean():.3f}
+"""
+    ax4.text(0.0, 0.98, stats_text, transform=ax4.transAxes, fontsize=10,
+             verticalalignment='top', fontfamily='monospace',
+             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    ax4.set_title('Statistics', fontsize=12, fontweight='bold')
+    
+    # ============================================
+    # Row 1: Size comparison
+    # ============================================
+    ax5 = fig.add_subplot(5, 5, 5)
+    ax5.axis('off')
+    
+    comparison_text = f"""ROI Patch Structure
+================================
+
+Image Resolution:
+  {img_size}x{img_size} pixels
+  High clarity!
+
+ROI Configuration:
+  {roi_k}x{roi_k} pixels
+  ({coverage_pct:.1f}% of image edge)
+
+Patch Breakdown:
+  {patches_per_side}x{patches_per_side} grid
+  Each: {patch_size}x{patch_size} pixels
+  Total: {num_patches} patches/ROI
+
+Advantages:
+  + Clear road details
+  + Efficient processing
+  + Good local context
+  + Patch-based tokens
+"""
+    ax5.text(0.0, 0.98, comparison_text, transform=ax5.transAxes, fontsize=10,
+             verticalalignment='top', fontfamily='monospace',
+             bbox=dict(boxstyle='round', facecolor='lightgreen', alpha=0.5))
+    ax5.set_title('Downsampling Info', fontsize=12, fontweight='bold')
+    
+    # ============================================
+    # Row 2: Original ROI patches (first 5)
+    # ============================================
+    for i in range(5):
+        ax = fig.add_subplot(5, 5, 6 + i)
+        if i < len(rois):
+            ax.imshow(rois[i], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+            count = overlap_counts[i]
+            ax.set_title(f'ROI {i} (Original)\n{roi_k}x{roi_k}px, {count} nodes', fontsize=9)
+            
+            # Mark center node
+            center = (roi_k - 1) // 2
+            ax.scatter([center], [center], c='red', s=50, marker='+', linewidths=2, zorder=10)
+            
+            # Mark other nodes in this ROI
+            _, nearby_idx = count_nodes_in_roi(coords, coords[i], roi_k, img_size)
+            for j in nearby_idx:
+                if j != i:
+                    # Calculate relative position in ROI
+                    rel_row = (coords[j, 0] - coords[i, 0]) * (img_size - 1) + center
+                    rel_col = (coords[j, 1] - coords[i, 1]) * (img_size - 1) + center
+                    if 0 <= rel_row < roi_k and 0 <= rel_col < roi_k:
+                        ax.scatter([rel_col], [rel_row], c='cyan', s=40, marker='o', 
+                                  edgecolors='white', linewidths=1, zorder=9)
+        ax.axis('off')
+    
+    # ============================================
+    # Row 3: ROI with patch grid overlay (first 5)
+    # ============================================
+    for i in range(5):
+        ax = fig.add_subplot(5, 5, 11 + i)
+        if i < len(rois):
+            ax.imshow(rois[i], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+            count = overlap_counts[i]
+            ax.set_title(f'ROI {i} (With Patches)\n{patches_per_side}x{patches_per_side} patches', fontsize=9)
+            
+            # Draw patch grid
+            for px in range(patches_per_side + 1):
+                pos = px * patch_size
+                ax.axhline(y=pos - 0.5, color='yellow', linewidth=1.5, alpha=0.7)
+                ax.axvline(x=pos - 0.5, color='yellow', linewidth=1.5, alpha=0.7)
+            
+            # Mark center node
+            center = (roi_k - 1) // 2
+            ax.scatter([center], [center], c='red', s=50, marker='+', linewidths=2, zorder=10)
+            
+            # Mark other nodes
+            _, nearby_idx = count_nodes_in_roi(coords, coords[i], roi_k, img_size)
+            for j in nearby_idx:
+                if j != i:
+                    rel_row = (coords[j, 0] - coords[i, 0]) * (img_size - 1) + center
+                    rel_col = (coords[j, 1] - coords[i, 1]) * (img_size - 1) + center
+                    if 0 <= rel_row < roi_k and 0 <= rel_col < roi_k:
+                        ax.scatter([rel_col], [rel_row], c='cyan', s=40, marker='o', 
+                                  edgecolors='white', linewidths=1, zorder=9)
+        ax.axis('off')
+    
+    # ============================================
+    # Row 4: More ROIs with original view (5-9)
+    # ============================================
+    for i in range(5):
+        ax = fig.add_subplot(5, 5, 16 + i)
+        idx = i + 5
+        if idx < len(rois):
+            ax.imshow(rois[idx], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+            count = overlap_counts[idx]
+            ax.set_title(f'ROI {idx} (Original)\n{roi_k}x{roi_k}px, {count} nodes', fontsize=9)
+            
+            center = (roi_k - 1) // 2
+            ax.scatter([center], [center], c='red', s=50, marker='+', linewidths=2, zorder=10)
+            
+            _, nearby_idx = count_nodes_in_roi(coords, coords[idx], roi_k, img_size)
+            for j in nearby_idx:
+                if j != idx:
+                    rel_row = (coords[j, 0] - coords[idx, 0]) * (img_size - 1) + center
+                    rel_col = (coords[j, 1] - coords[idx, 1]) * (img_size - 1) + center
+                    if 0 <= rel_row < roi_k and 0 <= rel_col < roi_k:
+                        ax.scatter([rel_col], [rel_row], c='cyan', s=40, marker='o', 
+                                  edgecolors='white', linewidths=1, zorder=9)
+        ax.axis('off')
+    
+    # ============================================
+    # Row 5: More ROIs with patch grid (5-9)
+    # ============================================
+    for i in range(5):
+        ax = fig.add_subplot(5, 5, 21 + i)
+        idx = i + 5
+        if idx < len(rois):
+            ax.imshow(rois[idx], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+            ax.set_title(f'ROI {idx} (With Patches)\n{patches_per_side}x{patches_per_side} patches', fontsize=9)
+            
+            # Draw patch grid
+            for px in range(patches_per_side + 1):
+                pos = px * patch_size
+                ax.axhline(y=pos - 0.5, color='yellow', linewidth=1.5, alpha=0.7)
+                ax.axvline(x=pos - 0.5, color='yellow', linewidth=1.5, alpha=0.7)
+            
+            center = (roi_k - 1) // 2
+            ax.scatter([center], [center], c='red', s=50, marker='+', linewidths=2, zorder=10)
+            
+            _, nearby_idx = count_nodes_in_roi(coords, coords[idx], roi_k, img_size)
+            for j in nearby_idx:
+                if j != idx:
+                    rel_row = (coords[j, 0] - coords[idx, 0]) * (img_size - 1) + center
+                    rel_col = (coords[j, 1] - coords[idx, 1]) * (img_size - 1) + center
+                    if 0 <= rel_row < roi_k and 0 <= rel_col < roi_k:
+                        ax.scatter([rel_col], [rel_row], c='cyan', s=40, marker='o', 
+                                  edgecolors='white', linewidths=1, zorder=9)
+        ax.axis('off')
+    
+    plt.suptitle(f'128x128 Config: ROI {roi_k}x{roi_k} with {patches_per_side}x{patches_per_side} Patches ({patch_size}x{patch_size} each)',
+                 fontsize=14, fontweight='bold', y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    
+    output_dir = os.path.dirname(os.path.abspath(__file__))
+    save_path = os.path.join(output_dir, 'config_128x128_roi64_patches16.png')
+    plt.savefig(save_path, dpi=150, bbox_inches='tight', facecolor='white')
+    print(f"Saved visualization to: {save_path}")
+    
+    plt.close()
+    return save_path
+
+
 def main():
     # Find a sample basemap
     dataset_root = '../../../MMDataset/Gen_dataset_V1/Gen_dataset'
@@ -1024,37 +1341,46 @@ def main():
     
     print(f"Using basemap: {basemap_path}")
     
-    # 64x64 configuration with large ROI to see more neighbors
-    # roi_k=41: coverage = 41/64 = 64.1%, should see many neighbors
-    img_size = 64
-    roi_k = 41        # Large ROI to cover more neighboring nodes
+    # 128x128 configuration: 64x64 ROI with 4 patches of 16x16
+    img_size = 128
+    roi_k = 64  # Sample 64x64 ROI from original image
+    patch_size = 16  # Each patch is 16x16
     num_nodes = 20
     
-    save_path = visualize_64x64_config(
+    save_path = visualize_128x128_config_with_patches(
         basemap_path=basemap_path,
         img_size=img_size,
         roi_k=roi_k,
+        patch_size=patch_size,
         num_nodes=num_nodes,
         seed=42
     )
     
+    patches_per_side = roi_k // patch_size
+    num_patches = patches_per_side * patches_per_side
+    
     print(f"\n" + "="*60)
-    print("64x64 Configuration Summary:")
+    print("128x128 Configuration Summary:")
     print("="*60)
-    print(f"  Image size:       {img_size}x{img_size} pixels")
-    print(f"  ROI window (k):   {roi_k}x{roi_k} pixels")
-    print(f"  ROI coverage:     {(roi_k/img_size)*100:.1f}% of edge")
-    print(f"  ROI area:         {(roi_k*roi_k)/(img_size*img_size)*100:.2f}% of image")
-    print(f"  Num nodes:        {num_nodes}")
-    print(f"  Pool method:      mean_max")
+    print(f"  Image size:           {img_size}x{img_size} pixels")
+    print(f"  ROI size:             {roi_k}x{roi_k} pixels")
+    print(f"  Patch size:           {patch_size}x{patch_size} pixels")
+    print(f"  Patches per ROI:      {patches_per_side}x{patches_per_side} = {num_patches} patches")
+    print(f"  ROI coverage:         {(roi_k/img_size)*100:.1f}% of edge")
+    print(f"  ROI area:             {(roi_k*roi_k)/(img_size*img_size)*100:.2f}% of image")
+    print(f"  Num nodes:            {num_nodes}")
     print(f"\nVisualization saved to: {save_path}")
     
     print(f"\n" + "="*60)
-    print("Comparison with previous configs:")
+    print("Patch Configuration:")
     print("="*60)
-    print(f"  64x64,   k=11:  coverage=17.2%,  area=2.95%,   roi_pixels=121")
-    print(f"  128x128, k=43:  coverage=33.6%,  area=11.3%,   roi_pixels=1,849")
-    print(f"  256x256, k=87:  coverage=34.0%,  area=11.6%,   roi_pixels=7,569")
+    print(f"  Each ROI:             {roi_k}x{roi_k} = {roi_k*roi_k:,} pixels")
+    print(f"  Divided into:         {patches_per_side}x{patches_per_side} patches")
+    print(f"  Each patch:           {patch_size}x{patch_size} = {patch_size**2} pixels")
+    print(f"  Total tokens/ROI:     {num_patches} patch tokens")
+    print(f"  ")
+    print(f"  Coverage per node:    {(roi_k/img_size)*100:.1f}% of image edge")
+    print(f"  Image clarity:        HIGH (128x128 resolution)")
 
 
 if __name__ == '__main__':

@@ -20,7 +20,7 @@ torchrun --nproc_per_node=2 --master_port=$MASTER_PORT \
 train_albef_edge_pretrain.py \
     --distributed 1 \
     --epochs 200 \
-    --batch_size 128 \
+    --batch_size 256 \
     --lr 2e-4 \
     --weight_decay 1e-6 \
     --clip_grad 1.0 \
@@ -37,8 +37,8 @@ train_albef_edge_pretrain.py \
     --fusion_layers 2 \
     --fusion_heads 8 \
     --pure_img_layers 3 \
-    --img_size 64 \
-    --basemap_roi_k 41 \
+    --img_size 128 \
+    --basemap_roi_k 32 \
     --basemap_roi_embed cnn \
     --basemap_roi_cnn_hidden 64 \
     --basemap_roi_cnn_pool_size 8 \

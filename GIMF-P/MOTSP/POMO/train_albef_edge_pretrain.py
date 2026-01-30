@@ -39,7 +39,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.tensorboard import SummaryWriter
 
 # Project imports (same as your edge-only script)
 from MOTSPEnv import TSPEnv
@@ -63,8 +62,13 @@ from albef_edge_pretrain_modules import (
     merge_edge_indices,
 )
 
-# Experiment tracking
-from experiment_manager import add_experiment, update_experiment_metrics
+# Training logger utilities
+from training_logger import (
+    TrainingLogger,
+    ExperimentTracker,
+    build_experiment_config,
+    build_performance_metrics,
+)
 
 # ============================================================
 # Helper: compute log-detour target
@@ -1195,10 +1199,10 @@ def main():
 
     # Training
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight_decay", type=float, default=1e-6)
-    parser.add_argument("--num_batches_per_epoch", type=int, default=500)
+    parser.add_argument("--num_batches_per_epoch", type=int, default=1000)
     parser.add_argument("--val_interval", type=int, default=5)
     parser.add_argument("--val_batches", type=int, default=50)
     parser.add_argument("--clip_grad", type=float, default=1.0)
@@ -1210,7 +1214,7 @@ def main():
 
     parser.add_argument("--mem_p_start", type=float, default=0.2)
     parser.add_argument("--mem_p_end", type=float, default=1.0)  # Target for geom-only inference
-    parser.add_argument("--mem_warmup_epochs", type=int, default=5)
+    parser.add_argument("--mem_warmup_epochs", type=int, default=10)
     parser.add_argument("--mem_final_ratio", type=float, default=0.2,
                         help="Ratio of final epochs to hold at mem_p_end (e.g., 0.2 = last 20%%)")
     parser.add_argument("--mem_bins", type=int, default=16)
@@ -1236,9 +1240,9 @@ def main():
                         help="Add position embedding to image tokens. Default: False (prevents coords shortcut in ITC)")
     parser.add_argument("--pure_img_layers", type=int, default=3,
                         help="Number of self-attention layers in PureImageEncoder")
-    parser.add_argument("--img_size", type=int, default=256,
+    parser.add_argument("--img_size", type=int, default=128,
                         help="Image resolution for basemap (256 for higher resolution)")
-    parser.add_argument("--basemap_roi_k", type=int, default=121,
+    parser.add_argument("--basemap_roi_k", type=int, default=64,
                         help="ROI window size for basemap sampling (121 for ~47% coverage at 256x256)")
     parser.add_argument("--basemap_roi_pool", type=str, default="mean_max",
                         help="ROI pooling method: mean, max, mean_max (only used when roi_embed=stats)")
@@ -1325,10 +1329,12 @@ def main():
         logger.info(f"Device: {device}")
         if is_ddp:
             logger.info(f"DDP enabled: world_size={world_size}")
-        # Setup TensorBoard
+        # Setup training logger (TensorBoard)
         tb_dir = os.path.join(save_dir, 'tensorboard')
-        tb_writer = SummaryWriter(log_dir=tb_dir)
-        logger.info(f"TensorBoard log dir: {tb_dir}")
+        training_logger = TrainingLogger(tb_dir=tb_dir, run_name=run_name, logger=logger)
+        
+        # Setup experiment tracker (Excel)
+        experiment_tracker = ExperimentTracker(run_name=run_name, logger=logger)
         
         # Copy all source files to save_dir/src/ for reproducibility
         copy_all_src(save_dir)
@@ -1355,7 +1361,8 @@ def main():
         logger = logging.getLogger("albef_edge_pretrain_dummy")
         logger.setLevel(logging.WARNING)
         logger.addHandler(logging.NullHandler())
-        tb_writer = None
+        training_logger = None
+        experiment_tracker = None
 
     # Parse regions and build datasets
     regions = get_selected_regions(args.regions, dataset_root=args.dataset_root)
@@ -1476,65 +1483,9 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     # Add experiment to Excel tracking (main process only)
-    if is_main_process(rank):
-        try:
-            experiment_config = {
-                # Training basics
-                "distributed": args.distributed,
-                "epochs": args.epochs,
-                "batch_size": args.batch_size,
-                "lr": args.lr,
-                "weight_decay": args.weight_decay,
-                "clip_grad": args.clip_grad,
-                # Graph structure
-                "graph_k": args.graph_k,
-                "itc_tau": args.itc_tau,
-                # Memory curriculum
-                "mem_p_start": args.mem_p_start,
-                "mem_p_end": args.mem_p_end,
-                "mem_final_ratio": args.mem_final_ratio,
-                "mem_warmup_epochs": args.mem_warmup_epochs,
-                "mem_bins": args.mem_bins,
-                # Loss weights
-                "lambda_itc": args.lambda_itc,
-                "lambda_mem": args.lambda_mem,
-                # Model architecture
-                "fusion_layers": args.fusion_layers,
-                "fusion_heads": args.fusion_heads,
-                "pure_img_layers": args.pure_img_layers,
-                # Image processing
-                "img_size": args.img_size,
-                "basemap_roi_k": args.basemap_roi_k,
-                "basemap_roi_embed": args.basemap_roi_embed,
-                "basemap_roi_cnn_hidden": args.basemap_roi_cnn_hidden,
-                "basemap_roi_cnn_pool_size": args.basemap_roi_cnn_pool_size,
-                # Contrastive sampling
-                "k_near": args.k_near,
-                "k_far": args.k_far,
-                "k_hard": args.k_hard,
-                # Memory classification/ranking
-                "use_mem_reg": args.use_mem_reg,
-                "use_mem_cls": args.use_mem_cls,
-                "lambda_mem_cls": args.lambda_mem_cls,
-                "use_mem_ranking": args.use_mem_ranking,
-                "lambda_mem_ranking": args.lambda_mem_ranking,
-                "ranking_margin": args.ranking_margin,
-                "ranking_pairs": args.ranking_pairs,
-                # Dataset
-                "dataset_root": args.dataset_root,
-                "npz_suffix": args.npz_suffix,
-                "problem_size": args.problem_size,
-                "regions": ','.join(args.regions) if isinstance(args.regions, list) else args.regions,
-                "num_batches_per_epoch": args.num_batches_per_epoch,
-                # Validation and saving
-                "val_interval": args.val_interval,
-                "val_batches": args.val_batches,
-                "save_dir": args.save_dir,
-            }
-            add_experiment(run_name, experiment_config)
-            logger.info(f"Added experiment {run_name} to experiment_tracking.xlsx")
-        except Exception as e:
-            logger.warning(f"Failed to add experiment to Excel: {e}")
+    if is_main_process(rank) and experiment_tracker is not None:
+        experiment_config = build_experiment_config(args)
+        experiment_tracker.add_experiment(experiment_config)
 
     # Train
     best_val = 1e9
@@ -1550,45 +1501,17 @@ def main():
             logger.info(f"[E{epoch:03d}] train_loss={train_metrics['loss']:.4f} itc={train_metrics['loss_itc']:.4f} mem={train_metrics['loss_mem']:.4f}")
             
             # Log to TensorBoard
-            if tb_writer is not None:
-                tb_writer.add_scalar('Train/Loss', train_metrics['loss'], epoch)
-                tb_writer.add_scalar('Train/Loss_ITC', train_metrics['loss_itc'], epoch)
-                tb_writer.add_scalar('Train/Loss_MEM', train_metrics['loss_mem'], epoch)
-                tb_writer.add_scalar('Train/Loss_MEM_Reg', train_metrics.get('loss_mem_reg', 0), epoch)
-                tb_writer.add_scalar('Train/Loss_MEM_Cls', train_metrics.get('loss_mem_cls', 0), epoch)
-                tb_writer.add_scalar('Train/Loss_MEM_Rank', train_metrics.get('loss_mem_rank', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Cls_Acc', train_metrics.get('mem_cls_acc', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Rank_Acc', train_metrics.get('mem_rank_acc', 0), epoch)
-                # New ranking metrics
-                tb_writer.add_scalar('Train/MEM_Spearman', train_metrics.get('mem_spearman', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Pearson', train_metrics.get('mem_pearson', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Spearman_Euclid', train_metrics.get('mem_spearman_euclid', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Pearson_Euclid', train_metrics.get('mem_pearson_euclid', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Pairwise_Acc', train_metrics.get('mem_pairwise_acc', 0), epoch)
-                tb_writer.add_scalar('Train/MEM_Top10_Acc', train_metrics.get('mem_top10_acc', 0), epoch)
-                tb_writer.add_scalar('Train/LR', optimizer.param_groups[0]['lr'], epoch)
+            if training_logger is not None:
+                training_logger.log_train_metrics(train_metrics, epoch)
+                training_logger.log_learning_rate(optimizer.param_groups[0]['lr'], epoch)
 
             if (epoch % args.val_interval) == 0:
                 val_metrics = validate(model, env, val_loader, args, device, logger, is_ddp=is_ddp)
                 val = val_metrics['loss']
                 
                 # Log validation to TensorBoard
-                if tb_writer is not None:
-                    tb_writer.add_scalar('Val/Loss', val_metrics['loss'], epoch)
-                    tb_writer.add_scalar('Val/Loss_ITC', val_metrics['loss_itc'], epoch)
-                    tb_writer.add_scalar('Val/Loss_MEM', val_metrics['loss_mem'], epoch)
-                    tb_writer.add_scalar('Val/Loss_MEM_Reg', val_metrics.get('loss_mem_reg', 0), epoch)
-                    tb_writer.add_scalar('Val/Loss_MEM_Cls', val_metrics.get('loss_mem_cls', 0), epoch)
-                    tb_writer.add_scalar('Val/Loss_MEM_Rank', val_metrics.get('loss_mem_rank', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Cls_Acc', val_metrics.get('mem_cls_acc', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Rank_Acc', val_metrics.get('mem_rank_acc', 0), epoch)
-                    # New ranking metrics
-                    tb_writer.add_scalar('Val/MEM_Spearman', val_metrics.get('mem_spearman', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Pearson', val_metrics.get('mem_pearson', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Spearman_Euclid', val_metrics.get('mem_spearman_euclid', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Pearson_Euclid', val_metrics.get('mem_pearson_euclid', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Pairwise_Acc', val_metrics.get('mem_pairwise_acc', 0), epoch)
-                    tb_writer.add_scalar('Val/MEM_Top10_Acc', val_metrics.get('mem_top10_acc', 0), epoch)
+                if training_logger is not None:
+                    training_logger.log_val_metrics(val_metrics, epoch)
                 
                 if val < best_val and is_main_process(rank):
                     best_val = val
@@ -1622,31 +1545,20 @@ def main():
         training_duration = (training_end_time - training_start_time).total_seconds() / 3600  # hours
         
         # Update experiment metrics in Excel (main process only)
-        if is_main_process(rank):
-            try:
-                performance_metrics = {
-                    "best_val_loss": round(best_val, 4) if best_val < 1e9 else "",
-                    "best_val_itc_loss": round(best_val_metrics.get('loss_itc', 0), 4) if best_val_metrics else "",
-                    "best_val_mem_loss": round(best_val_metrics.get('loss_mem', 0), 4) if best_val_metrics else "",
-                    "best_val_mem_rank_acc": round(best_val_metrics.get('mem_rank_acc', 0), 4) if best_val_metrics else "",
-                    "best_val_spearman": round(best_val_metrics.get('mem_spearman', 0), 4) if best_val_metrics else "",
-                    "best_val_pairwise_acc": round(best_val_metrics.get('mem_pairwise_acc', 0), 4) if best_val_metrics else "",
-                    "best_val_top10_acc": round(best_val_metrics.get('mem_top10_acc', 0), 4) if best_val_metrics else "",
-                    "best_epoch": best_epoch if best_epoch > 0 else "",
-                    "final_train_loss": round(final_train_metrics.get('loss', 0), 4) if final_train_metrics else "",
-                    "final_train_mem_rank_acc": round(final_train_metrics.get('mem_rank_acc', 0), 4) if final_train_metrics else "",
-                    "final_train_spearman": round(final_train_metrics.get('mem_spearman', 0), 4) if final_train_metrics else "",
-                    "training_time_hours": round(training_duration, 2),
-                    "status": training_status,
-                }
-                update_experiment_metrics(run_name, performance_metrics)
-                logger.info(f"Updated experiment {run_name} metrics in experiment_tracking.xlsx")
-            except Exception as e:
-                logger.warning(f"Failed to update experiment metrics in Excel: {e}")
+        if is_main_process(rank) and experiment_tracker is not None:
+            performance_metrics = build_performance_metrics(
+                best_val=best_val,
+                best_val_metrics=best_val_metrics,
+                final_train_metrics=final_train_metrics,
+                best_epoch=best_epoch,
+                training_duration=training_duration,
+                training_status=training_status
+            )
+            experiment_tracker.update_metrics(performance_metrics)
         
         # Close TensorBoard writer
-        if tb_writer is not None:
-            tb_writer.close()
+        if training_logger is not None:
+            training_logger.close()
         if is_ddp:
             cleanup_distributed()
 
