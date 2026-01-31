@@ -855,7 +855,8 @@ class ROIPatchPretrainModel(nn.Module):
         self,
         img_tokens: torch.Tensor,
         graph_nodes: torch.Tensor,
-        coords: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_valid_mask: torch.Tensor,
     ) -> torch.Tensor:
         """
         Fuse image tokens with visible graph nodes.
@@ -863,23 +864,16 @@ class ROIPatchPretrainModel(nn.Module):
         Args:
             img_tokens: (B, N, P, D) patch tokens
             graph_nodes: (B, N, D) graph node embeddings
-            coords: (B, N, 2) node coordinates
+            topk_indices: (B, N, K) precomputed indices of K nearest visible nodes
+            topk_valid_mask: (B, N, K) precomputed valid mask for topk
             
         Returns:
             fused_img: (B, N, P, D) fused patch tokens
         """
-        # Find Top-K visible nearest nodes
-        topk_indices, valid_mask = find_topk_visible_nearest(
-            coords,
-            k=self.topk_visible,
-            roi_size=self.roi_size,
-            img_size=self.img_size,
-        )
-        
-        # Apply fusion layers
+        # Apply fusion layers with precomputed topk indices
         fused_img = img_tokens
         for fusion_layer in self.fusion_layers:
-            fused_img = fusion_layer(fused_img, graph_nodes, topk_indices, valid_mask)
+            fused_img = fusion_layer(fused_img, graph_nodes, topk_indices, topk_valid_mask)
         
         return fused_img
     
@@ -890,6 +884,8 @@ class ROIPatchPretrainModel(nn.Module):
         src: torch.Tensor,
         dst: torch.Tensor,
         edge_geom: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_valid_mask: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         """
         Full forward pass.
@@ -900,6 +896,8 @@ class ROIPatchPretrainModel(nn.Module):
             src: (B, E) source node indices for edges
             dst: (B, E) destination node indices for edges
             edge_geom: (B, E, G) geometric edge features
+            topk_indices: (B, N, K) precomputed indices of K nearest visible nodes
+            topk_valid_mask: (B, N, K) precomputed valid mask for topk
             
         Returns:
             pred: dict with 'reg' and optionally 'bin_logits'
@@ -910,8 +908,8 @@ class ROIPatchPretrainModel(nn.Module):
         # Encode graph
         graph_nodes = self.encode_graph(coords)
         
-        # Fuse
-        fused_img = self.fuse(img_tokens, graph_nodes, coords)
+        # Fuse with precomputed topk indices
+        fused_img = self.fuse(img_tokens, graph_nodes, topk_indices, topk_valid_mask)
         
         # Aggregate patches to node embeddings
         node_emb = self.edge_head.aggregate_patches(fused_img)
@@ -925,6 +923,8 @@ class ROIPatchPretrainModel(nn.Module):
         self,
         basemap: torch.Tensor,
         coords: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_valid_mask: torch.Tensor,
     ) -> torch.Tensor:
         """
         Get fused node embeddings (for downstream use).
@@ -932,13 +932,15 @@ class ROIPatchPretrainModel(nn.Module):
         Args:
             basemap: (B, C, H, W) basemap tensor
             coords: (B, N, 2) node coordinates
+            topk_indices: (B, N, K) precomputed indices of K nearest visible nodes
+            topk_valid_mask: (B, N, K) precomputed valid mask for topk
             
         Returns:
             node_emb: (B, N, D) fused node embeddings
         """
         img_tokens = self.encode_image(basemap, coords)
         graph_nodes = self.encode_graph(coords)
-        fused_img = self.fuse(img_tokens, graph_nodes, coords)
+        fused_img = self.fuse(img_tokens, graph_nodes, topk_indices, topk_valid_mask)
         node_emb = self.edge_head.aggregate_patches(fused_img)
         return node_emb
 
@@ -946,6 +948,51 @@ class ROIPatchPretrainModel(nn.Module):
 # ============================================================
 # Loss Functions
 # ============================================================
+
+def listnet_ranking_loss(
+    pred_dist: torch.Tensor,
+    gt_dist: torch.Tensor,
+    mask: torch.Tensor,
+    temperature: float = 0.1,
+) -> torch.Tensor:
+    """
+    ListNet Ranking Loss for distance prediction.
+    
+    This loss encourages the model to predict correct relative ordering of distances,
+    not just accurate absolute values. It converts distances to probability distributions
+    via softmax and minimizes KL divergence between predicted and ground truth distributions.
+    
+    Args:
+        pred_dist: (B, E) predicted distances (NOT log-detour, but actual distances)
+        gt_dist: (B, E) ground truth distances
+        mask: (B, E) valid edge mask
+        temperature: softmax temperature (smaller = sharper distribution, focus on top-k)
+    
+    Returns:
+        KL divergence loss between predicted and ground truth rankings
+    """
+    if mask.sum() == 0:
+        return pred_dist.sum() * 0.0
+    
+    # Distance -> Score: smaller distance = higher score (negate)
+    pred_score = -pred_dist.clone()
+    gt_score = -gt_dist.clone()
+    
+    # Mask invalid edges with -inf (will become 0 after softmax)
+    pred_score[~mask] = float('-inf')
+    gt_score[~mask] = float('-inf')
+    
+    # Softmax to get probability distributions
+    pred_prob = F.softmax(pred_score / temperature, dim=-1)
+    gt_prob = F.softmax(gt_score / temperature, dim=-1)
+    
+    # KL divergence: KL(gt || pred) = sum(gt * log(gt / pred))
+    # Avoid log(0) by adding small epsilon
+    eps = 1e-10
+    kl_div = (gt_prob * (torch.log(gt_prob + eps) - torch.log(pred_prob + eps))).sum(dim=-1)
+    
+    return kl_div.mean()
+
 
 def roi_mem_loss(
     pred: Dict[str, torch.Tensor],
@@ -955,15 +1002,24 @@ def roi_mem_loss(
     bin_min: float = 0.0,
     bin_max: float = 4.0,
     lambda_reg: float = 1.0,
+    # Ranking loss parameters (optional)
+    eu_edges: Optional[torch.Tensor] = None,
+    gt_dist_edges: Optional[torch.Tensor] = None,
+    ranking_loss_weight: float = 0.0,
+    ranking_temperature: float = 0.1,
 ) -> torch.Tensor:
     """
-    MEM loss computed only on masked edges.
+    MEM loss computed only on masked edges, with optional ranking loss.
 
     Args:
         pred["reg"]: (B,E) predicted log-detour
         pred["bin_logits"]: (B,E,num_bins) optional bin classification logits
         target_reg: (B,E) log-detour ground truth
-        mask: (B,E) bool where True means masked (needs prediction)
+        mask: (B,E) bool where True means valid edge (needs prediction)
+        eu_edges: (B,E) Euclidean distances for edges (for ranking loss)
+        gt_dist_edges: (B,E) ground truth actual distances (for ranking loss)
+        ranking_loss_weight: weight for ListNet ranking loss (0 = disabled)
+        ranking_temperature: temperature for ListNet softmax
     """
     # If no valid edges, return a zero that still has grad_fn to avoid backward() error
     # Using pred["reg"].sum() * 0.0 maintains the gradient chain
@@ -987,6 +1043,13 @@ def roi_mem_loss(
         logits = pred["bin_logits"][mask]
         loss_bin = F.cross_entropy(logits, bin_idx, reduction='mean')
         loss = loss + loss_bin
+
+    # Ranking loss (optional) - helps model learn correct ordering of distances
+    if ranking_loss_weight > 0 and eu_edges is not None and gt_dist_edges is not None:
+        # Restore predicted distance: pred_dist = exp(pred_log_detour) * euclidean_dist
+        pred_dist = torch.exp(pred["reg"]) * eu_edges
+        loss_rank = listnet_ranking_loss(pred_dist, gt_dist_edges, mask, ranking_temperature)
+        loss = loss + ranking_loss_weight * loss_rank
 
     return loss
 
@@ -1053,3 +1116,235 @@ def build_visible_edges(
             edge_valid[b, :E_b] = True
     
     return src_padded, dst_padded, edge_valid
+
+
+# ============================================================
+# Fast GPU-based Ranking Evaluation Metrics
+# ============================================================
+
+def sparse_to_dense(src, dst, values, batch_size, num_nodes, fill_value=float('inf')):
+    """
+    Convert sparse edge data to dense matrix (B, N, N).
+    
+    Args:
+        src: (B, E) source node indices
+        dst: (B, E) destination node indices
+        values: (B, E) edge values (distances)
+        batch_size: batch size B
+        num_nodes: number of nodes N
+        fill_value: fill value for invalid edges (use inf for min operations)
+        
+    Returns:
+        dense_matrix: (B, N, N)
+        mask: (B, N, N) indicating valid edges
+    """
+    device = src.device
+    dtype = values.dtype
+    
+    # Initialize dense matrix
+    dense = torch.full((batch_size, num_nodes, num_nodes), fill_value, device=device, dtype=dtype)
+    
+    # Build batch index: (B, E) -> 0,0,0...; 1,1,1...
+    batch_idx = torch.arange(batch_size, device=device).unsqueeze(1).expand_as(src)
+    
+    # Fill values: dense[b, src, dst] = values
+    dense[batch_idx, src, dst] = values
+    
+    # Create mask: valid filled positions are True
+    mask = torch.zeros((batch_size, num_nodes, num_nodes), device=device, dtype=torch.bool)
+    mask[batch_idx, src, dst] = True
+    
+    return dense, mask
+
+
+def fast_spearman_rank_correlation(preds, targets, mask):
+    """
+    Compute Spearman correlation on GPU in parallel.
+    Spearman = Pearson(Rank(preds), Rank(targets))
+    
+    Args:
+        preds: (B, N, N) predicted distance matrix (contains inf for invalid)
+        targets: (B, N, N) ground truth distance matrix (contains inf for invalid)
+        mask: (B, N, N) valid edge mask
+        
+    Returns:
+        avg_correlation: scalar tensor
+        std_correlation: scalar tensor
+        num_valid: number of valid nodes
+    """
+    # 1. Compute ranks (0, 1, 2, ...)
+    rank_preds = preds.argsort(dim=-1).argsort(dim=-1).float()
+    rank_targets = targets.argsort(dim=-1).argsort(dim=-1).float()
+    
+    # 2. Apply mask, only keep valid neighbors
+    mask_f = mask.float()
+    num_valid = mask_f.sum(dim=-1, keepdim=True).clamp_min(1.0)  # (B, N, 1)
+    
+    # Compute mean
+    pred_mean = (rank_preds * mask_f).sum(dim=-1, keepdim=True) / num_valid
+    target_mean = (rank_targets * mask_f).sum(dim=-1, keepdim=True) / num_valid
+    
+    # Center the data
+    pred_diff = (rank_preds - pred_mean) * mask_f
+    target_diff = (rank_targets - target_mean) * mask_f
+    
+    # Compute covariance (numerator)
+    cov = (pred_diff * target_diff).sum(dim=-1)  # (B, N)
+    
+    # Compute std product (denominator)
+    pred_var = (pred_diff ** 2).sum(dim=-1)
+    target_var = (target_diff ** 2).sum(dim=-1)
+    denominator = torch.sqrt(pred_var * target_var).clamp_min(1e-8)
+    
+    # Correlation coefficient
+    corr = cov / denominator  # (B, N)
+    
+    # Filter invalid nodes (nodes with < 2 valid neighbors)
+    valid_nodes_mask = (mask_f.sum(dim=-1) > 1)  # (B, N)
+    
+    if valid_nodes_mask.sum() == 0:
+        return torch.tensor(0.0, device=preds.device), torch.tensor(0.0, device=preds.device), 0
+    
+    valid_corrs = corr[valid_nodes_mask]
+    # Filter NaN values
+    valid_corrs = valid_corrs[~torch.isnan(valid_corrs)]
+    
+    if valid_corrs.numel() == 0:
+        return torch.tensor(0.0, device=preds.device), torch.tensor(0.0, device=preds.device), 0
+    
+    avg_corr = valid_corrs.mean()
+    std_corr = valid_corrs.std() if valid_corrs.numel() > 1 else torch.tensor(0.0, device=preds.device)
+    
+    return avg_corr, std_corr, valid_corrs.numel()
+
+
+def fast_topk_accuracy(pred_dense, gt_dense, mask, k=5):
+    """
+    GPU parallel Top-K Hit Rate computation.
+    
+    Args:
+        pred_dense: (B, N, N) predicted distance matrix
+        gt_dense: (B, N, N) ground truth distance matrix
+        mask: (B, N, N) valid edge mask
+        k: number of top neighbors to consider
+        
+    Returns:
+        accuracy: scalar tensor (percentage)
+    """
+    B, N, _ = pred_dense.shape
+    device = pred_dense.device
+    
+    # Count valid neighbors per node
+    num_valid_neighbors = mask.sum(dim=-1)  # (B, N)
+    
+    # Only evaluate nodes with at least k valid neighbors
+    valid_nodes = num_valid_neighbors >= k  # (B, N)
+    
+    if valid_nodes.sum() == 0:
+        return torch.tensor(0.0, device=device)
+    
+    # 1. Find predicted Top-K indices (smallest distances)
+    _, pred_indices = torch.topk(pred_dense, k=k, dim=-1, largest=False)  # (B, N, k)
+    
+    # 2. Find ground truth Top-K indices
+    _, gt_indices = torch.topk(gt_dense, k=k, dim=-1, largest=False)  # (B, N, k)
+    
+    # 3. Compute intersection (Hit Rate)
+    target_mask = torch.zeros_like(pred_dense, dtype=torch.bool)  # (B, N, N)
+    target_mask.scatter_(2, gt_indices, True)
+    
+    # Check if pred_indices fall in target_mask
+    hits = torch.gather(target_mask, 2, pred_indices)  # (B, N, k)
+    
+    # Count hits per node
+    hits_count = hits.sum(dim=-1).float()  # (B, N)
+    topk_acc = hits_count / k  # (B, N)
+    
+    # Only average over valid nodes
+    avg_acc = topk_acc[valid_nodes].mean() * 100
+    
+    return avg_acc
+
+
+def compute_ranking_metrics_fast(
+    pred_log_detour: torch.Tensor,
+    eu_edges: torch.Tensor,
+    gt_dist_edges: torch.Tensor,
+    edge_valid: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    num_nodes: int,
+) -> dict:
+    """
+    Fast GPU-based ranking metrics computation.
+    
+    Converts sparse edge data to dense matrices and uses vectorized
+    PyTorch operations instead of Python loops.
+    
+    Args:
+        pred_log_detour: (B, E) model predicted log-detour
+        eu_edges: (B, E) Euclidean distance for edges
+        gt_dist_edges: (B, E) ground truth actual distance for edges
+        edge_valid: (B, E) valid edge mask
+        src: (B, E) source node indices
+        dst: (B, E) destination node indices
+        num_nodes: number of nodes N
+        
+    Returns:
+        dict with all ranking metrics
+    """
+    # 1. Convert log-detour to predicted actual distance
+    pred_detour_ratio = torch.exp(pred_log_detour)
+    pred_dist = pred_detour_ratio * eu_edges
+    
+    # 2. Get batch size
+    B = src.shape[0]
+    
+    # 3. Set invalid edges to inf
+    pred_vals = pred_dist.clone()
+    pred_vals[~edge_valid] = float('inf')
+    
+    gt_vals = gt_dist_edges.clone()
+    gt_vals[~edge_valid] = float('inf')
+    
+    eu_vals = eu_edges.clone()
+    eu_vals[~edge_valid] = float('inf')
+    
+    # 4. Convert to dense matrices
+    pred_dense, mask = sparse_to_dense(src, dst, pred_vals, B, num_nodes)
+    gt_dense, _ = sparse_to_dense(src, dst, gt_vals, B, num_nodes)
+    eu_dense, _ = sparse_to_dense(src, dst, eu_vals, B, num_nodes)
+    
+    # 5. Compute Spearman correlations
+    spearman_model, spearman_model_std, num_valid_model = fast_spearman_rank_correlation(pred_dense, gt_dense, mask)
+    spearman_eu, spearman_eu_std, num_valid_eu = fast_spearman_rank_correlation(eu_dense, gt_dense, mask)
+    
+    # 6. Compute Top-K accuracy (K=3, 5)
+    top3_model = fast_topk_accuracy(pred_dense, gt_dense, mask, k=3)
+    top3_eu = fast_topk_accuracy(eu_dense, gt_dense, mask, k=3)
+    
+    top5_model = fast_topk_accuracy(pred_dense, gt_dense, mask, k=5)
+    top5_eu = fast_topk_accuracy(eu_dense, gt_dense, mask, k=5)
+    
+    # Convert to Python floats
+    spearman_model_val = spearman_model.item()
+    spearman_eu_val = spearman_eu.item()
+    
+    results = {
+        'spearman_model': spearman_model_val,
+        'spearman_euclidean': spearman_eu_val,
+        'spearman_model_std': spearman_model_std.item(),
+        'spearman_euclidean_std': spearman_eu_std.item(),
+        'ranking_improvement': (spearman_model_val - spearman_eu_val) / max(abs(spearman_eu_val), 1e-6) * 100,
+        'num_valid_nodes': num_valid_model,
+        
+        'topk3_model': top3_model.item(),
+        'topk3_euclidean': top3_eu.item(),
+        'topk3_improvement': (top3_model.item() - top3_eu.item()),
+        
+        'topk5_model': top5_model.item(),
+        'topk5_euclidean': top5_eu.item(),
+        'topk5_improvement': (top5_model.item() - top5_eu.item()),
+    }
+    
+    return results

@@ -101,13 +101,23 @@ class TrainingLogger:
             self.tb_writer.add_scalar('Val/MEM_Cls_Acc', metrics.get('mem_cls_acc', 0), epoch)
             self.tb_writer.add_scalar('Val/MEM_Rank_Acc', metrics.get('mem_rank_acc', 0), epoch)
             
-            # Ranking metrics
+            # Ranking metrics (legacy)
             self.tb_writer.add_scalar('Val/MEM_Spearman', metrics.get('mem_spearman', 0), epoch)
             self.tb_writer.add_scalar('Val/MEM_Pearson', metrics.get('mem_pearson', 0), epoch)
             self.tb_writer.add_scalar('Val/MEM_Spearman_Euclid', metrics.get('mem_spearman_euclid', 0), epoch)
             self.tb_writer.add_scalar('Val/MEM_Pearson_Euclid', metrics.get('mem_pearson_euclid', 0), epoch)
             self.tb_writer.add_scalar('Val/MEM_Pairwise_Acc', metrics.get('mem_pairwise_acc', 0), epoch)
             self.tb_writer.add_scalar('Val/MEM_Top10_Acc', metrics.get('mem_top10_acc', 0), epoch)
+            
+            # New ranking metrics: Model vs Euclidean comparison
+            if 'spearman_model' in metrics:
+                self.tb_writer.add_scalar('Val/Spearman_Model', metrics['spearman_model'], epoch)
+            if 'spearman_euclidean' in metrics:
+                self.tb_writer.add_scalar('Val/Spearman_Euclidean', metrics['spearman_euclidean'], epoch)
+            if 'topk5_model' in metrics:
+                self.tb_writer.add_scalar('Val/TopK5_Model', metrics['topk5_model'], epoch)
+            if 'topk5_euclidean' in metrics:
+                self.tb_writer.add_scalar('Val/TopK5_Euclidean', metrics['topk5_euclidean'], epoch)
             
         except Exception as e:
             self.logger.warning(f"Failed to log validation metrics to TensorBoard: {e}")

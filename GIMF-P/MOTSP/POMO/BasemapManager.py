@@ -140,7 +140,7 @@ class BasemapManager:
         """
         if os.path.exists(cache_path):
             basemap_array = np.load(cache_path)
-            print(f"  Loaded from cache: {cache_path}")
+            # print(f"  Loaded from cache: {cache_path}")  # Disabled verbose cache loading message
             return basemap_array
         return None
     
