@@ -49,6 +49,7 @@ from roi_patch_modules import (
     find_topk_visible_nearest,
     roi_mem_loss,
     compute_ranking_metrics_fast,  # Ranking evaluation metrics
+    build_confusing_pairs_vectorized,  # Metric learning pair mining
 )
 
 # Training logger utilities
@@ -406,6 +407,15 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
     if torch.cuda.is_available():
         cuda_state = torch.cuda.get_rng_state_all()
     
+    # Save and reset data_loader state for reproducible validation
+    # Without this, the dataset selection sequence varies between epochs
+    saved_loader_state = {
+        'current_dataset_idx': data_loader.current_dataset_idx,
+        'batches_since_switch': data_loader.batches_since_switch,
+    }
+    data_loader.current_dataset_idx = 0
+    data_loader.batches_since_switch = 0
+    
     # Set fixed seed for reproducible validation
     set_seed(val_seed)
     
@@ -418,6 +428,7 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
             problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, satdino_fmap_path, dataset_name = \
                 data_loader.sample_batch(args.batch_size)
             
+            # Load problems with optional SatDINO feature map
             env.load_problems(
                 args.batch_size,
                 problems=problems,
@@ -425,12 +436,21 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
                 euclid_distance_matrix=euclid_dist,
                 basemap_path=basemap_path,
                 multimodal_augment=False,
+                satdino_fmap_path=satdino_fmap_path if args.use_satdino else None,
             )
             reset_state, _, _ = env.reset()
             
             coords = reset_state.problems.to(device)
             xy_img = reset_state.xy_img.to(device)
             dist_mat = env.distance_matrix.to(device)
+            
+            # Get SatDINO feature map if enabled
+            # Note: satdino_fmap is loaded as (C, H, W) from .npy file, need to expand to (B, C, H, W)
+            satdino_fmap = None
+            if args.use_satdino and reset_state.satdino_fmap is not None:
+                fmap = reset_state.satdino_fmap.to(device)  # (C, H, W)
+                # Expand to batch size: (C, H, W) -> (1, C, H, W) -> (B, C, H, W)
+                satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
             
             # Validate channel count on first batch to catch env/model mismatch early
             if batch_idx == 0:
@@ -466,7 +486,9 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
             )
             
             # Forward pass - use model() not model.module() for proper DDP
-            pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask)
+            # Pass satdino_fmap for semantic feature fusion when enabled
+            pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask,
+                         satdino_fmap=satdino_fmap)
             
             # Get target log-detour for edges
             target = gather_edge_values(log_detour, src, dst)  # (B, E)
@@ -475,14 +497,34 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
             eu_edges = gather_edge_values(eu, src, dst)  # (B, E)
             gt_dist_edges = gather_edge_values(dist_mat, src, dst)  # (B, E)
             
+            # Build confusing pairs for pairwise metric learning (if enabled)
+            pairwise_pairs = None
+            if args.pairwise_loss_weight > 0:
+                pairwise_pairs = build_confusing_pairs_vectorized(
+                    src, eu_edges, gt_dist_edges, edge_valid,
+                    eu_epsilon=args.pairwise_epsilon,
+                    gt_delta=args.pairwise_delta,
+                    easy_ratio=args.pairwise_easy_ratio,
+                    easy_gt_delta=args.pairwise_easy_delta,
+                )
+                # Debug: log number of pairs found (only on first batch)
+                if batch_idx == 0:
+                    num_pairs = pairwise_pairs.size(0) if pairwise_pairs is not None else 0
+                    logger.info(f"[VAL] Pairwise pairs found: {num_pairs} (batch_size={args.batch_size})")
+            
             # Compute loss
             loss = roi_mem_loss(
                 pred, target, edge_valid, 
                 num_bins=args.num_bins,
+                lambda_reg=args.lambda_reg,
+                lambda_cls=args.lambda_cls,
                 eu_edges=eu_edges,
                 gt_dist_edges=gt_dist_edges,
                 ranking_loss_weight=args.ranking_loss_weight,
                 ranking_temperature=args.ranking_temperature,
+                pairwise_loss_weight=args.pairwise_loss_weight,
+                pairwise_pairs=pairwise_pairs,
+                pairwise_margin=args.pairwise_margin,
             )
             
             total_loss += loss.item()
@@ -518,6 +560,10 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
     if torch.cuda.is_available():
         torch.cuda.set_rng_state_all(cuda_state)
     
+    # Restore data_loader state
+    data_loader.current_dataset_idx = saved_loader_state['current_dataset_idx']
+    data_loader.batches_since_switch = saved_loader_state['batches_since_switch']
+    
     return {
         'loss': total_loss / max(n, 1),
         'spearman_model': spearman_model,
@@ -532,13 +578,19 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
     # NOTE: Always use model(...) for forward pass, NOT model.module
     # Using model.module bypasses DDP hooks and breaks gradient synchronization
     
+    # Accumulators for all loss components
     total_loss = 0.0
+    total_loss_reg = 0.0
+    total_loss_cls = 0.0
+    total_loss_rank = 0.0
+    total_loss_pairwise = 0.0
     n = 0
     
     for batch_idx in range(args.num_batches_per_epoch):
         problems, dist_matrix, euclid_dist, basemap_path, satdino_emb_path, satdino_fmap_path, dataset_name = \
             data_loader.sample_batch(args.batch_size)
         
+        # Load problems with optional SatDINO feature map
         env.load_problems(
             args.batch_size,
             problems=problems,
@@ -546,12 +598,21 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             euclid_distance_matrix=euclid_dist,
             basemap_path=basemap_path,
             multimodal_augment=True,
+            satdino_fmap_path=satdino_fmap_path if args.use_satdino else None,
         )
         reset_state, _, _ = env.reset()
         
         coords = reset_state.problems.to(device)
         xy_img = reset_state.xy_img.to(device)
         dist_mat = env.distance_matrix.to(device)
+        
+        # Get SatDINO feature map if enabled
+        # Note: satdino_fmap is loaded as (C, H, W) from .npy file, need to expand to (B, C, H, W)
+        satdino_fmap = None
+        if args.use_satdino and reset_state.satdino_fmap is not None:
+            fmap = reset_state.satdino_fmap.to(device)  # (C, H, W)
+            # Expand to batch size: (C, H, W) -> (1, C, H, W) -> (B, C, H, W)
+            satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
         
         # Validate channel count on first batch to catch env/model mismatch early
         if batch_idx == 0:
@@ -587,7 +648,9 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         )
         
         # Forward pass - use model() not model.module() for proper DDP gradient sync
-        pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask)
+        # Pass satdino_fmap for semantic feature fusion when enabled
+        pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask,
+                     satdino_fmap=satdino_fmap)
         
         # Get target log-detour for edges
         target = gather_edge_values(log_detour, src, dst)  # (B, E)
@@ -596,22 +659,50 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         eu_edges = gather_edge_values(eu, src, dst)  # (B, E)
         gt_dist_edges = gather_edge_values(dist_mat, src, dst)  # (B, E)
         
-        # Compute loss
-        loss = roi_mem_loss(
+        # Build confusing pairs for pairwise metric learning (if enabled)
+        pairwise_pairs = None
+        if args.pairwise_loss_weight > 0:
+            pairwise_pairs = build_confusing_pairs_vectorized(
+                src, eu_edges, gt_dist_edges, edge_valid,
+                eu_epsilon=args.pairwise_epsilon,
+                gt_delta=args.pairwise_delta,
+                easy_ratio=args.pairwise_easy_ratio,
+                easy_gt_delta=args.pairwise_easy_delta,
+            )
+            # Debug: log number of pairs periodically
+            if batch_idx == 0:
+                num_pairs = pairwise_pairs.size(0) if pairwise_pairs is not None else 0
+                logger.info(f"[E{epoch:03d}] Pairwise pairs: {num_pairs} (batch_size={args.batch_size})")
+        
+        # Compute loss with component breakdown
+        loss_dict = roi_mem_loss(
             pred, target, edge_valid, 
             num_bins=args.num_bins,
+            lambda_reg=args.lambda_reg,
+            lambda_cls=args.lambda_cls,
             eu_edges=eu_edges,
             gt_dist_edges=gt_dist_edges,
             ranking_loss_weight=args.ranking_loss_weight,
             ranking_temperature=args.ranking_temperature,
+            pairwise_loss_weight=args.pairwise_loss_weight,
+            pairwise_pairs=pairwise_pairs,
+            pairwise_margin=args.pairwise_margin,
+            return_components=True,
         )
+        
+        loss = loss_dict['total']
         
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.clip_grad)
         optimizer.step()
         
+        # Accumulate loss components
         total_loss += loss.item()
+        total_loss_reg += loss_dict['reg'].item()
+        total_loss_cls += loss_dict['cls'].item()
+        total_loss_rank += loss_dict['rank'].item()
+        total_loss_pairwise += loss_dict['pairwise'].item()
         n += 1
         
         if batch_idx % 20 == 0:
@@ -619,6 +710,10 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
     
     return {
         'loss': total_loss / max(n, 1),
+        'loss_reg': total_loss_reg / max(n, 1),
+        'loss_cls': total_loss_cls / max(n, 1),
+        'loss_rank': total_loss_rank / max(n, 1),
+        'loss_pairwise': total_loss_pairwise / max(n, 1),
     }
 
 
@@ -730,11 +825,37 @@ def main():
     parser.add_argument("--num_bins", type=int, default=16, help="Number of bins for classification")
     parser.add_argument("--max_edges_per_sample", type=int, default=100, help="Max edges to sample per sample")
     
+    # Loss weights
+    parser.add_argument("--lambda_reg", type=float, default=1.0,
+                        help="Weight for regression loss (Smooth L1)")
+    parser.add_argument("--lambda_cls", type=float, default=1.0,
+                        help="Weight for classification loss (Cross Entropy)")
+    
     # Ranking loss (ListNet)
     parser.add_argument("--ranking_loss_weight", type=float, default=0.0, 
                         help="Weight for ListNet ranking loss (0 = disabled)")
     parser.add_argument("--ranking_temperature", type=float, default=0.1,
                         help="Temperature for ListNet softmax (smaller = sharper)")
+    
+    # Pairwise Metric Learning
+    parser.add_argument("--pairwise_loss_weight", type=float, default=0.0,
+                        help="Weight for Pairwise Margin Ranking Loss (0 = disabled)")
+    parser.add_argument("--pairwise_margin", type=float, default=0.1,
+                        help="Margin for pairwise ranking loss")
+    parser.add_argument("--pairwise_epsilon", type=float, default=0.05,
+                        help="Threshold for similar Euclidean distance (hard pairs: |eu_i - eu_j| < epsilon)")
+    parser.add_argument("--pairwise_delta", type=float, default=0.2,
+                        help="Threshold for different GT distance (hard pairs: |gt_i - gt_j| > delta)")
+    parser.add_argument("--pairwise_easy_ratio", type=float, default=0.0,
+                        help="Ratio of easy pairs relative to hard pairs (0 = disabled, 0.25 = 25% easy pairs)")
+    parser.add_argument("--pairwise_easy_delta", type=float, default=0.3,
+                        help="GT difference threshold for easy pairs")
+    
+    # SatDINO Feature Integration
+    parser.add_argument("--use_satdino", type=int, default=0,
+                        help="Use SatDINO features for semantic enrichment (0=disabled, 1=enabled)")
+    parser.add_argument("--satdino_dim", type=int, default=384,
+                        help="SatDINO feature dimension (384 for vit_small)")
     
     # DDP
     parser.add_argument("--distributed", type=int, default=0)
@@ -822,6 +943,7 @@ def main():
     logger.info(f"Train datasets: {len(train_datasets)} | Val datasets: {len(test_datasets)}")
     
     # Environment
+    # Enable use_precomputed_satdino when use_satdino is set, so env loads satdino_fmap
     env_params = {
         'problem_size': args.problem_size,
         'pomo_size': 1,
@@ -839,8 +961,12 @@ def main():
         'use_corridor': False,
         'multimodal': True,
         'use_satdino': False,
+        'use_precomputed_satdino': bool(args.use_satdino),  # Load satdino_fmap when enabled
     }
     env = TSPEnv(**env_params)
+    
+    if args.use_satdino:
+        logger.info(f"SatDINO enabled: using precomputed spatial features (dim={args.satdino_dim})")
     
     # Model
     model = ROIPatchPretrainModel(
@@ -859,10 +985,16 @@ def main():
         topk_visible=args.topk_visible,
         geom_dim=5,
         num_bins=args.num_bins,
+        # SatDINO feature integration
+        use_satdino=bool(args.use_satdino),
+        satdino_dim=args.satdino_dim,
     ).to(device)
     
     if is_ddp:
-        model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+        # find_unused_parameters=True is needed because bin_head may not receive
+        # gradients in some batches (e.g., when lambda_cls=0 or mask is empty)
+        model = DDP(model, device_ids=[local_rank], output_device=local_rank,
+                    find_unused_parameters=True)
         # Set rank-specific seed AFTER model init for data loading diversity
         set_seed(args.seed + rank)
     

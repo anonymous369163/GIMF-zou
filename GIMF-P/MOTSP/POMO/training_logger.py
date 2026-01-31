@@ -50,27 +50,14 @@ class TrainingLogger:
             return
         
         try:
-            # Core losses
+            # Total loss
             self.tb_writer.add_scalar('Train/Loss', metrics.get('loss', 0), epoch)
-            self.tb_writer.add_scalar('Train/Loss_ITC', metrics.get('loss_itc', 0), epoch)
-            self.tb_writer.add_scalar('Train/Loss_MEM', metrics.get('loss_mem', 0), epoch)
             
-            # MEM component losses
-            self.tb_writer.add_scalar('Train/Loss_MEM_Reg', metrics.get('loss_mem_reg', 0), epoch)
-            self.tb_writer.add_scalar('Train/Loss_MEM_Cls', metrics.get('loss_mem_cls', 0), epoch)
-            self.tb_writer.add_scalar('Train/Loss_MEM_Rank', metrics.get('loss_mem_rank', 0), epoch)
-            
-            # MEM accuracies
-            self.tb_writer.add_scalar('Train/MEM_Cls_Acc', metrics.get('mem_cls_acc', 0), epoch)
-            self.tb_writer.add_scalar('Train/MEM_Rank_Acc', metrics.get('mem_rank_acc', 0), epoch)
-            
-            # Ranking metrics
-            self.tb_writer.add_scalar('Train/MEM_Spearman', metrics.get('mem_spearman', 0), epoch)
-            self.tb_writer.add_scalar('Train/MEM_Pearson', metrics.get('mem_pearson', 0), epoch)
-            self.tb_writer.add_scalar('Train/MEM_Spearman_Euclid', metrics.get('mem_spearman_euclid', 0), epoch)
-            self.tb_writer.add_scalar('Train/MEM_Pearson_Euclid', metrics.get('mem_pearson_euclid', 0), epoch)
-            self.tb_writer.add_scalar('Train/MEM_Pairwise_Acc', metrics.get('mem_pairwise_acc', 0), epoch)
-            self.tb_writer.add_scalar('Train/MEM_Top10_Acc', metrics.get('mem_top10_acc', 0), epoch)
+            # Individual loss components (unweighted, for analysis)
+            self.tb_writer.add_scalar('Train/Loss_Reg', metrics.get('loss_reg', 0), epoch)
+            self.tb_writer.add_scalar('Train/Loss_Cls', metrics.get('loss_cls', 0), epoch)
+            self.tb_writer.add_scalar('Train/Loss_Rank', metrics.get('loss_rank', 0), epoch)
+            self.tb_writer.add_scalar('Train/Loss_Pairwise', metrics.get('loss_pairwise', 0), epoch)
             
         except Exception as e:
             self.logger.warning(f"Failed to log training metrics to TensorBoard: {e}")
@@ -87,29 +74,20 @@ class TrainingLogger:
             return
         
         try:
-            # Core losses
+            # Total loss
             self.tb_writer.add_scalar('Val/Loss', metrics.get('loss', 0), epoch)
-            self.tb_writer.add_scalar('Val/Loss_ITC', metrics.get('loss_itc', 0), epoch)
-            self.tb_writer.add_scalar('Val/Loss_MEM', metrics.get('loss_mem', 0), epoch)
             
-            # MEM component losses
-            self.tb_writer.add_scalar('Val/Loss_MEM_Reg', metrics.get('loss_mem_reg', 0), epoch)
-            self.tb_writer.add_scalar('Val/Loss_MEM_Cls', metrics.get('loss_mem_cls', 0), epoch)
-            self.tb_writer.add_scalar('Val/Loss_MEM_Rank', metrics.get('loss_mem_rank', 0), epoch)
+            # Individual loss components (if provided)
+            if 'loss_reg' in metrics:
+                self.tb_writer.add_scalar('Val/Loss_Reg', metrics['loss_reg'], epoch)
+            if 'loss_cls' in metrics:
+                self.tb_writer.add_scalar('Val/Loss_Cls', metrics['loss_cls'], epoch)
+            if 'loss_rank' in metrics:
+                self.tb_writer.add_scalar('Val/Loss_Rank', metrics['loss_rank'], epoch)
+            if 'loss_pairwise' in metrics:
+                self.tb_writer.add_scalar('Val/Loss_Pairwise', metrics['loss_pairwise'], epoch)
             
-            # MEM accuracies
-            self.tb_writer.add_scalar('Val/MEM_Cls_Acc', metrics.get('mem_cls_acc', 0), epoch)
-            self.tb_writer.add_scalar('Val/MEM_Rank_Acc', metrics.get('mem_rank_acc', 0), epoch)
-            
-            # Ranking metrics (legacy)
-            self.tb_writer.add_scalar('Val/MEM_Spearman', metrics.get('mem_spearman', 0), epoch)
-            self.tb_writer.add_scalar('Val/MEM_Pearson', metrics.get('mem_pearson', 0), epoch)
-            self.tb_writer.add_scalar('Val/MEM_Spearman_Euclid', metrics.get('mem_spearman_euclid', 0), epoch)
-            self.tb_writer.add_scalar('Val/MEM_Pearson_Euclid', metrics.get('mem_pearson_euclid', 0), epoch)
-            self.tb_writer.add_scalar('Val/MEM_Pairwise_Acc', metrics.get('mem_pairwise_acc', 0), epoch)
-            self.tb_writer.add_scalar('Val/MEM_Top10_Acc', metrics.get('mem_top10_acc', 0), epoch)
-            
-            # New ranking metrics: Model vs Euclidean comparison
+            # Ranking metrics: Model vs Euclidean comparison
             if 'spearman_model' in metrics:
                 self.tb_writer.add_scalar('Val/Spearman_Model', metrics['spearman_model'], epoch)
             if 'spearman_euclidean' in metrics:
@@ -194,6 +172,8 @@ class ExperimentTracker:
 def build_experiment_config(args) -> Dict[str, Any]:
     """
     Build experiment configuration dictionary from arguments.
+    NOTE: This is a legacy function for ALBEF-style pretraining.
+    For ROI-based pretraining, use build_roi_experiment_config in roi_patch_pretrain.py.
     
     Args:
         args: Training arguments
@@ -204,55 +184,21 @@ def build_experiment_config(args) -> Dict[str, Any]:
     return {
         # Training basics
         "distributed": getattr(args, 'distributed', False),
-        "epochs": args.epochs,
-        "batch_size": args.batch_size,
-        "lr": args.lr,
-        "weight_decay": args.weight_decay,
+        "epochs": getattr(args, 'epochs', 50),
+        "batch_size": getattr(args, 'batch_size', 64),
+        "lr": getattr(args, 'lr', 1e-4),
+        "weight_decay": getattr(args, 'weight_decay', 1e-6),
         "clip_grad": getattr(args, 'clip_grad', 1.0),
-        # Graph structure
-        "graph_k": getattr(args, 'graph_k', 20),
-        "itc_tau": getattr(args, 'itc_tau', 0.07),
-        # Memory curriculum
-        "mem_p_start": getattr(args, 'mem_p_start', 0.5),
-        "mem_p_end": getattr(args, 'mem_p_end', 0.15),
-        "mem_final_ratio": getattr(args, 'mem_final_ratio', 0.3),
-        "mem_warmup_epochs": getattr(args, 'mem_warmup_epochs', 5),
-        "mem_bins": getattr(args, 'mem_bins', 10),
-        # Loss weights
-        "lambda_itc": args.lambda_itc,
-        "lambda_mem": args.lambda_mem,
-        # Model architecture
-        "fusion_layers": args.fusion_layers,
-        "fusion_heads": args.fusion_heads,
-        "pure_img_layers": args.pure_img_layers,
-        # Image processing
-        "img_size": args.img_size,
-        "basemap_roi_k": args.basemap_roi_k,
-        "basemap_roi_embed": args.basemap_roi_embed,
-        "basemap_roi_cnn_hidden": args.basemap_roi_cnn_hidden,
-        "basemap_roi_cnn_pool_size": args.basemap_roi_cnn_pool_size,
-        # Contrastive sampling
-        "k_near": getattr(args, 'k_near', 5),
-        "k_far": getattr(args, 'k_far', 50),
-        "k_hard": getattr(args, 'k_hard', 20),
-        # Memory classification/ranking
-        "use_mem_reg": getattr(args, 'use_mem_reg', True),
-        "use_mem_cls": getattr(args, 'use_mem_cls', False),
-        "lambda_mem_cls": getattr(args, 'lambda_mem_cls', 1.0),
-        "use_mem_ranking": getattr(args, 'use_mem_ranking', False),
-        "lambda_mem_ranking": getattr(args, 'lambda_mem_ranking', 1.0),
-        "ranking_margin": getattr(args, 'ranking_margin', 0.5),
-        "ranking_pairs": getattr(args, 'ranking_pairs', 100),
         # Dataset
-        "dataset_root": args.dataset_root,
+        "dataset_root": getattr(args, 'dataset_root', ''),
         "npz_suffix": getattr(args, 'npz_suffix', '_npz'),
-        "problem_size": args.problem_size,
-        "regions": ','.join(args.regions) if isinstance(args.regions, list) else args.regions,
+        "problem_size": getattr(args, 'problem_size', 20),
+        "regions": ','.join(args.regions) if hasattr(args, 'regions') and isinstance(args.regions, list) else getattr(args, 'regions', ''),
         "num_batches_per_epoch": getattr(args, 'num_batches_per_epoch', 200),
         # Validation and saving
-        "val_interval": args.val_interval,
+        "val_interval": getattr(args, 'val_interval', 5),
         "val_batches": getattr(args, 'val_batches', 50),
-        "save_dir": args.save_dir,
+        "save_dir": getattr(args, 'save_dir', ''),
     }
 
 
@@ -264,6 +210,8 @@ def build_performance_metrics(best_val: float,
                               training_status: str) -> Dict[str, Any]:
     """
     Build performance metrics dictionary for Excel tracking.
+    NOTE: This is a legacy function for ALBEF-style pretraining.
+    For ROI-based pretraining, use build_roi_performance_metrics in roi_patch_pretrain.py.
     
     Args:
         best_val: Best validation loss
@@ -278,16 +226,11 @@ def build_performance_metrics(best_val: float,
     """
     return {
         "best_val_loss": round(best_val, 4) if best_val < 1e9 else "",
-        "best_val_itc_loss": round(best_val_metrics.get('loss_itc', 0), 4) if best_val_metrics else "",
-        "best_val_mem_loss": round(best_val_metrics.get('loss_mem', 0), 4) if best_val_metrics else "",
-        "best_val_mem_rank_acc": round(best_val_metrics.get('mem_rank_acc', 0), 4) if best_val_metrics else "",
-        "best_val_spearman": round(best_val_metrics.get('mem_spearman', 0), 4) if best_val_metrics else "",
-        "best_val_pairwise_acc": round(best_val_metrics.get('mem_pairwise_acc', 0), 4) if best_val_metrics else "",
-        "best_val_top10_acc": round(best_val_metrics.get('mem_top10_acc', 0), 4) if best_val_metrics else "",
+        "best_val_spearman_model": round(best_val_metrics.get('spearman_model', 0), 4) if best_val_metrics else "",
+        "best_val_spearman_euclidean": round(best_val_metrics.get('spearman_euclidean', 0), 4) if best_val_metrics else "",
+        "best_val_topk5_model": round(best_val_metrics.get('topk5_model', 0), 2) if best_val_metrics else "",
         "best_epoch": best_epoch if best_epoch > 0 else "",
         "final_train_loss": round(final_train_metrics.get('loss', 0), 4) if final_train_metrics else "",
-        "final_train_mem_rank_acc": round(final_train_metrics.get('mem_rank_acc', 0), 4) if final_train_metrics else "",
-        "final_train_spearman": round(final_train_metrics.get('mem_spearman', 0), 4) if final_train_metrics else "",
         "training_time_hours": round(training_duration, 2),
         "status": training_status,
     }

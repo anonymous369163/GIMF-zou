@@ -16,7 +16,7 @@ Key components:
 """
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -88,7 +88,7 @@ def extract_roi_patches(
     coords: torch.Tensor,
     roi_size: int = 64,
     img_size: int = 128,
-    boundary_aware: bool = True,
+    boundary_aware: bool = False,
 ) -> torch.Tensor:
     """
     Extract ROI patches around each node from basemap.
@@ -103,7 +103,10 @@ def extract_roi_patches(
                 xy_img[..., coords[:, 0], coords[:, 1]]
         roi_size: size of ROI (default 64x64)
         img_size: original image size (default 128)
-        boundary_aware: if True, shift ROI center to keep entire ROI within bounds
+        boundary_aware: if True, shift ROI center to keep entire ROI within bounds.
+            NOTE: Default is False to maintain consistency with find_visible_nodes_in_roi()
+            which uses original coords for visibility calculation. When False, out-of-bound
+            regions are filled with zeros via padding_mode='zeros' in grid_sample.
         
     Returns:
         roi_patches: (B, N, C, roi_size, roi_size) ROI patches per node
@@ -258,6 +261,143 @@ class ROIPatchEmbedding(nn.Module):
         
         # Reshape back: (B, N, 16, D)
         tokens = tokens.view(B, N, self.num_patches, self.embedding_dim)
+        
+        return tokens
+
+
+# ============================================================
+# SatDINO ROI Feature Extractor
+# ============================================================
+
+class SatDINOROIExtractor(nn.Module):
+    """
+    Extract ROI features from precomputed SatDINO spatial feature map.
+    
+    SatDINO produces 14x14 spatial features for 224x224 input.
+    This module samples ROI regions from the feature map and projects to embedding dim.
+    
+    The output is designed to match ROIPatchEmbedding output shape [B, N, num_patches, D]
+    for direct fusion via addition.
+    """
+    
+    def __init__(
+        self,
+        satdino_dim: int = 384,
+        embedding_dim: int = 128,
+        roi_grid_size: int = 4,
+        roi_size: int = 64,
+        img_size: int = 128,
+    ):
+        """
+        Args:
+            satdino_dim: SatDINO feature dimension (384 for vit_small)
+            embedding_dim: Output embedding dimension (should match basemap embedding)
+            roi_grid_size: Grid size for sampling ROI (4 = 4x4 = 16 points to match 16 patches)
+            roi_size: ROI window size in original image pixels (for coordinate calculation)
+            img_size: Original image size in pixels (for coordinate calculation)
+        """
+        super().__init__()
+        
+        self.satdino_dim = satdino_dim
+        self.embedding_dim = embedding_dim
+        self.roi_grid_size = roi_grid_size
+        self.num_patches = roi_grid_size ** 2  # 16
+        self.roi_size = roi_size
+        self.img_size = img_size
+        
+        # Projection: satdino_dim -> embedding_dim
+        self.proj = nn.Sequential(
+            nn.Linear(satdino_dim, embedding_dim),
+            nn.LayerNorm(embedding_dim),
+        )
+        
+        # Positional embedding for sampled points within ROI
+        # Shared structure with ROIPatchEmbedding for consistency
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches, embedding_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        
+        self.norm = nn.LayerNorm(embedding_dim)
+    
+    def forward(
+        self,
+        satdino_fmap: torch.Tensor,
+        coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Sample ROI features from SatDINO feature map.
+        
+        Args:
+            satdino_fmap: (B, C, H_f, W_f) SatDINO spatial feature map
+                         Typically (B, 384, 14, 14)
+            coords: (B, N, 2) node coordinates in [0, 1]
+                   Using IMAGE coordinate convention: coords[..., 0] = row (H), coords[..., 1] = col (W)
+        
+        Returns:
+            tokens: (B, N, num_patches, D) sampled and projected features
+        """
+        B, C, H_f, W_f = satdino_fmap.shape
+        N = coords.size(1)
+        device = satdino_fmap.device
+        
+        # ROI span in normalized coordinates [0, 1]
+        # roi_size pixels in img_size image corresponds to this fraction
+        roi_span = self.roi_size / self.img_size  # e.g., 64/128 = 0.5
+        half_span = roi_span / 2  # 0.25
+        
+        # Build sampling grid for ROI
+        # Create a grid of roi_grid_size x roi_grid_size points centered at each node
+        
+        # Offsets within ROI in normalized [0, 1] space, centered at 0
+        # Range: [-half_span, half_span]
+        offsets = torch.linspace(-half_span, half_span, self.roi_grid_size, device=device)
+        grid_y, grid_x = torch.meshgrid(offsets, offsets, indexing='ij')  # (G, G)
+        offsets_grid = torch.stack([grid_y, grid_x], dim=-1)  # (G, G, 2)
+        offsets_flat = offsets_grid.view(1, 1, self.num_patches, 2)  # (1, 1, P, 2)
+        
+        # Expand coords: (B, N, 2) -> (B, N, 1, 2)
+        coords_expanded = coords.unsqueeze(2)  # (B, N, 1, 2)
+        
+        # Sample points: (B, N, P, 2)
+        sample_points = coords_expanded + offsets_flat  # Broadcasting
+        
+        # Clamp to [0, 1] to handle boundary cases
+        sample_points = torch.clamp(sample_points, 0.0, 1.0)
+        
+        # Convert from [0, 1] to [-1, 1] for grid_sample
+        # grid_sample expects (x=W, y=H) order, so swap coordinates
+        # coords[..., 0] = row (H), coords[..., 1] = col (W)
+        grid_x = sample_points[..., 1] * 2.0 - 1.0  # W direction
+        grid_y = sample_points[..., 0] * 2.0 - 1.0  # H direction
+        grid = torch.stack([grid_x, grid_y], dim=-1)  # (B, N, P, 2)
+        
+        # Reshape for grid_sample: (B, N*P, 1, 2) or handle per-batch
+        # grid_sample input: (B, H_out, W_out, 2)
+        # We treat N*P as H_out, 1 as W_out
+        grid_flat = grid.view(B, N * self.num_patches, 1, 2)  # (B, N*P, 1, 2)
+        
+        # Sample from feature map
+        # Output: (B, C, N*P, 1)
+        sampled = F.grid_sample(
+            satdino_fmap, 
+            grid_flat,
+            mode='bilinear',
+            padding_mode='border',
+            align_corners=False,
+        )
+        
+        # Reshape: (B, C, N*P, 1) -> (B, N, P, C)
+        sampled = sampled.squeeze(-1)  # (B, C, N*P)
+        sampled = sampled.view(B, C, N, self.num_patches)  # (B, C, N, P)
+        sampled = sampled.permute(0, 2, 3, 1)  # (B, N, P, C)
+        
+        # Project to embedding_dim
+        tokens = self.proj(sampled)  # (B, N, P, D)
+        
+        # Add positional embedding
+        tokens = tokens + self.pos_embed
+        
+        # Final layer norm
+        tokens = self.norm(tokens)
         
         return tokens
 
@@ -723,10 +863,11 @@ class ROIPatchPretrainModel(nn.Module):
     Architecture:
         1. Extract 64x64 ROI per node from 128x128 basemap
         2. Embed ROIs into 16 patch tokens via ROIPatchEmbedding
-        3. Process patch tokens with ImageEncoderLayers
-        4. Process graph nodes with GraphEncoderLayers
-        5. Fuse: image patches attend to K nearest visible graph nodes
-        6. Predict edge detour for visible node pairs
+        3. (Optional) Fuse with SatDINO spatial features for semantic enrichment
+        4. Process patch tokens with ImageEncoderLayers
+        5. Process graph nodes with GraphEncoderLayers
+        6. Fuse: image patches attend to K nearest visible graph nodes
+        7. Predict edge detour for visible node pairs
     """
     
     def __init__(
@@ -750,6 +891,9 @@ class ROIPatchPretrainModel(nn.Module):
         # Edge prediction parameters
         geom_dim: int = 5,
         num_bins: int = 16,
+        # SatDINO parameters
+        use_satdino: bool = False,
+        satdino_dim: int = 384,
     ):
         super().__init__()
         
@@ -759,8 +903,9 @@ class ROIPatchPretrainModel(nn.Module):
         self.patch_size = patch_size
         self.embedding_dim = embedding_dim
         self.topk_visible = topk_visible
+        self.use_satdino = use_satdino
         
-        # ROI Patch Embedding
+        # ROI Patch Embedding (basemap branch)
         self.roi_patch_embed = ROIPatchEmbedding(
             roi_size=roi_size,
             patch_size=patch_size,
@@ -769,6 +914,19 @@ class ROIPatchPretrainModel(nn.Module):
             use_point_channel=use_point_channel,
             basemap_channel_start=basemap_channel_start,
         )
+        
+        # SatDINO ROI Feature Extractor (optional semantic branch)
+        # When enabled, extracts ROI features from precomputed SatDINO spatial feature map
+        # and fuses with basemap tokens via addition
+        self.satdino_extractor = None
+        if use_satdino:
+            self.satdino_extractor = SatDINOROIExtractor(
+                satdino_dim=satdino_dim,
+                embedding_dim=embedding_dim,
+                roi_grid_size=roi_size // patch_size,  # 4 for 64/16, matches 16 patches
+                roi_size=roi_size,
+                img_size=img_size,
+            )
         
         # Image Encoder (self-attention on patch tokens)
         self.img_encoder = nn.ModuleList([
@@ -802,16 +960,19 @@ class ROIPatchPretrainModel(nn.Module):
         self,
         basemap: torch.Tensor,
         coords: torch.Tensor,
+        satdino_fmap: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
-        Encode basemap into patch tokens per node.
+        Encode basemap into patch tokens per node, optionally fused with SatDINO features.
         
         Args:
             basemap: (B, C, H, W) basemap tensor
             coords: (B, N, 2) node coordinates
+            satdino_fmap: (B, C_s, H_f, W_f) optional SatDINO spatial feature map
+                         Typically (B, 384, 14, 14) for vit_small
             
         Returns:
-            img_tokens: (B, N, P, D) patch tokens
+            img_tokens: (B, N, P, D) patch tokens (fused with SatDINO if provided)
         """
         B = basemap.size(0)
         N = coords.size(1)
@@ -823,8 +984,17 @@ class ROIPatchPretrainModel(nn.Module):
             img_size=self.img_size,
         )
         
-        # Embed patches: (B, N, P, D)
+        # Embed patches (basemap branch): (B, N, P, D)
         img_tokens = self.roi_patch_embed(roi_patches)
+        
+        # Fuse with SatDINO features (semantic branch) if available
+        # This adds semantic information from pretrained SatDINO to complement
+        # the geometric information from basemap
+        if self.use_satdino and self.satdino_extractor is not None and satdino_fmap is not None:
+            # Extract SatDINO ROI features: (B, N, P, D)
+            satdino_tokens = self.satdino_extractor(satdino_fmap, coords)
+            # Additive fusion: combines geometric (basemap) and semantic (SatDINO) features
+            img_tokens = img_tokens + satdino_tokens
         
         # Process with image encoder (self-attention on patches)
         # Reshape: (B, N, P, D) -> (B*N, P, D)
@@ -886,6 +1056,7 @@ class ROIPatchPretrainModel(nn.Module):
         edge_geom: torch.Tensor,
         topk_indices: torch.Tensor,
         topk_valid_mask: torch.Tensor,
+        satdino_fmap: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Full forward pass.
@@ -898,12 +1069,15 @@ class ROIPatchPretrainModel(nn.Module):
             edge_geom: (B, E, G) geometric edge features
             topk_indices: (B, N, K) precomputed indices of K nearest visible nodes
             topk_valid_mask: (B, N, K) precomputed valid mask for topk
+            satdino_fmap: (B, C_s, H_f, W_f) optional SatDINO spatial feature map
+                         Typically (B, 384, 14, 14) for vit_small. When provided and
+                         use_satdino=True, fused with basemap features for semantic enrichment.
             
         Returns:
             pred: dict with 'reg' and optionally 'bin_logits'
         """
-        # Encode image
-        img_tokens = self.encode_image(basemap, coords)
+        # Encode image (with optional SatDINO fusion)
+        img_tokens = self.encode_image(basemap, coords, satdino_fmap)
         
         # Encode graph
         graph_nodes = self.encode_graph(coords)
@@ -925,6 +1099,7 @@ class ROIPatchPretrainModel(nn.Module):
         coords: torch.Tensor,
         topk_indices: torch.Tensor,
         topk_valid_mask: torch.Tensor,
+        satdino_fmap: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Get fused node embeddings (for downstream use).
@@ -934,11 +1109,12 @@ class ROIPatchPretrainModel(nn.Module):
             coords: (B, N, 2) node coordinates
             topk_indices: (B, N, K) precomputed indices of K nearest visible nodes
             topk_valid_mask: (B, N, K) precomputed valid mask for topk
+            satdino_fmap: (B, C_s, H_f, W_f) optional SatDINO spatial feature map
             
         Returns:
             node_emb: (B, N, D) fused node embeddings
         """
-        img_tokens = self.encode_image(basemap, coords)
+        img_tokens = self.encode_image(basemap, coords, satdino_fmap)
         graph_nodes = self.encode_graph(coords)
         fused_img = self.fuse(img_tokens, graph_nodes, topk_indices, topk_valid_mask)
         node_emb = self.edge_head.aggregate_patches(fused_img)
@@ -948,6 +1124,138 @@ class ROIPatchPretrainModel(nn.Module):
 # ============================================================
 # Loss Functions
 # ============================================================
+
+# ============================================================
+# Metric Learning Components (Pairwise Ranking)
+# ============================================================
+
+def build_confusing_pairs_vectorized(
+    src: torch.Tensor,
+    eu_edges: torch.Tensor,
+    gt_dist_edges: torch.Tensor,
+    edge_valid: torch.Tensor,
+    eu_epsilon: float = 0.05,
+    gt_delta: float = 0.2,
+    easy_ratio: float = 0.0,
+    easy_gt_delta: float = 0.3,
+) -> torch.Tensor:
+    """
+    Vectorized construction of mixed pairs for metric learning.
+    
+    Hard pairs: Euclidean distance similar, but GT distance very different.
+    Easy pairs: GT distance different (optional, for maintaining baseline).
+    
+    Args:
+        src: (B, E) Source node indices
+        eu_edges: (B, E) Euclidean distances
+        gt_dist_edges: (B, E) Ground Truth distances
+        edge_valid: (B, E) Valid edge mask
+        eu_epsilon: Threshold for "similar Euclidean distance" (hard pairs)
+        gt_delta: Threshold for "different GT distance" (hard pairs)
+        easy_ratio: Ratio of easy pairs relative to hard pairs (0 = disabled)
+        easy_gt_delta: GT difference threshold for easy pairs
+        
+    Returns:
+        batch_pairs: (N_pairs, 3) tensor where each row is [batch_idx, closer_edge_idx, farther_edge_idx]
+    """
+    B, E = src.shape
+    device = src.device
+    
+    # Expand to (B, E, E) to compare all edges against all edges within the same sample
+    
+    # 1. Same Source Mask: (B, E, E)
+    same_src_mask = src.unsqueeze(2) == src.unsqueeze(1)
+    
+    # 2. Valid Edge Mask: (B, E, E) - Both edges must be valid
+    valid_mask = edge_valid.unsqueeze(2) & edge_valid.unsqueeze(1)
+    
+    # 3. Compute differences
+    eu_diff = (eu_edges.unsqueeze(2) - eu_edges.unsqueeze(1)).abs()
+    gt_diff = (gt_dist_edges.unsqueeze(2) - gt_dist_edges.unsqueeze(1)).abs()
+    
+    # 4. Order Mask: D_i < D_j (i is closer, j is farther)
+    gt_order_mask = gt_dist_edges.unsqueeze(2) < gt_dist_edges.unsqueeze(1)
+    
+    # Base mask (same source, valid, ordered)
+    base_mask = same_src_mask & valid_mask & gt_order_mask
+    
+    # ========== Hard Pairs ==========
+    # Condition: Euclidean similar + GT different
+    hard_mask = base_mask & (eu_diff < eu_epsilon) & (gt_diff > gt_delta)
+    hard_pairs = torch.nonzero(hard_mask)
+    
+    # ========== Easy Pairs (optional) ==========
+    if easy_ratio > 0:
+        # Easy pairs: GT different, but Euclidean also different (normal cases)
+        # This helps model maintain baseline: "when eu is different, gt is usually also different"
+        easy_mask = base_mask & (gt_diff > easy_gt_delta) & (eu_diff >= eu_epsilon)
+        easy_candidates = torch.nonzero(easy_mask)
+        
+        if easy_candidates.size(0) > 0:
+            # Sample easy pairs based on hard pairs count
+            num_hard = hard_pairs.size(0)
+            num_easy_target = int(num_hard * easy_ratio)
+            
+            if num_easy_target > 0 and easy_candidates.size(0) > 0:
+                # Random sampling
+                num_easy = min(num_easy_target, easy_candidates.size(0))
+                perm = torch.randperm(easy_candidates.size(0), device=device)[:num_easy]
+                easy_pairs = easy_candidates[perm]
+                
+                # Combine hard and easy pairs
+                if hard_pairs.size(0) > 0:
+                    batch_pairs = torch.cat([hard_pairs, easy_pairs], dim=0)
+                else:
+                    batch_pairs = easy_pairs
+                return batch_pairs
+    
+    return hard_pairs
+
+
+def pairwise_margin_loss(
+    pred_log_detour: torch.Tensor,
+    eu_edges: torch.Tensor,
+    pairs: torch.Tensor,
+    margin: float = 0.1,
+) -> torch.Tensor:
+    """
+    Compute Pairwise Margin Ranking Loss.
+    
+    Goal: pred_dist[closer] < pred_dist[farther] - margin
+    
+    Args:
+        pred_log_detour: (B, E) Model predicted log_detour
+        eu_edges: (B, E) Euclidean distances for edges
+        pairs: (N, 3) [batch_idx, closer_idx, farther_idx]
+        margin: Margin for ranking loss
+        
+    Returns:
+        Margin ranking loss
+    """
+    if pairs.size(0) == 0:
+        return torch.tensor(0.0, device=pred_log_detour.device, requires_grad=True)
+    
+    # 1. Convert log detour to predicted physical distance
+    # pred_dist = exp(log_detour) * euclidean_dist
+    pred_dist = torch.exp(pred_log_detour) * eu_edges
+    
+    # 2. Extract values for pairs
+    b_idx, close_idx, far_idx = pairs[:, 0], pairs[:, 1], pairs[:, 2]
+    
+    score_closer = pred_dist[b_idx, close_idx]
+    score_farther = pred_dist[b_idx, far_idx]
+    
+    # 3. Compute Margin Ranking Loss
+    # PyTorch: loss(x1, x2, y) = max(0, -y * (x1 - x2) + margin)
+    # With y=1, x1=score_farther, x2=score_closer:
+    # loss = max(0, -(farther - closer) + margin) = max(0, closer - farther + margin)
+    # If closer < farther - margin (correct prediction with sufficient margin), loss is 0
+    
+    target = torch.ones_like(score_closer)
+    loss = F.margin_ranking_loss(score_farther, score_closer, target, margin=margin)
+    
+    return loss
+
 
 def listnet_ranking_loss(
     pred_dist: torch.Tensor,
@@ -1002,29 +1310,58 @@ def roi_mem_loss(
     bin_min: float = 0.0,
     bin_max: float = 4.0,
     lambda_reg: float = 1.0,
+    lambda_cls: float = 1.0,
     # Ranking loss parameters (optional)
     eu_edges: Optional[torch.Tensor] = None,
     gt_dist_edges: Optional[torch.Tensor] = None,
     ranking_loss_weight: float = 0.0,
     ranking_temperature: float = 0.1,
-) -> torch.Tensor:
+    # Pairwise metric learning parameters (optional)
+    pairwise_loss_weight: float = 0.0,
+    pairwise_pairs: Optional[torch.Tensor] = None,
+    pairwise_margin: float = 0.1,
+    return_components: bool = False,
+) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
     """
-    MEM loss computed only on masked edges, with optional ranking loss.
+    MEM loss computed only on masked edges, with optional ranking and pairwise losses.
 
     Args:
         pred["reg"]: (B,E) predicted log-detour
         pred["bin_logits"]: (B,E,num_bins) optional bin classification logits
         target_reg: (B,E) log-detour ground truth
         mask: (B,E) bool where True means valid edge (needs prediction)
+        lambda_reg: weight for regression loss (Smooth L1)
+        lambda_cls: weight for classification loss (Cross Entropy)
         eu_edges: (B,E) Euclidean distances for edges (for ranking loss)
         gt_dist_edges: (B,E) ground truth actual distances (for ranking loss)
         ranking_loss_weight: weight for ListNet ranking loss (0 = disabled)
         ranking_temperature: temperature for ListNet softmax
+        pairwise_loss_weight: weight for Pairwise Margin Ranking loss (0 = disabled)
+        pairwise_pairs: (N, 3) confusing pairs [batch_idx, closer_idx, farther_idx]
+        pairwise_margin: margin for pairwise ranking loss
+        return_components: if True, return dict with individual loss components
+        
+    Returns:
+        If return_components=False: total weighted loss (Tensor)
+        If return_components=True: dict with keys 'total', 'reg', 'cls', 'rank', 'pairwise'
     """
+    # Initialize loss components dict
+    components = {
+        'total': None,
+        'reg': torch.tensor(0.0, device=pred["reg"].device),
+        'cls': torch.tensor(0.0, device=pred["reg"].device),
+        'rank': torch.tensor(0.0, device=pred["reg"].device),
+        'pairwise': torch.tensor(0.0, device=pred["reg"].device),
+    }
+    
     # If no valid edges, return a zero that still has grad_fn to avoid backward() error
     # Using pred["reg"].sum() * 0.0 maintains the gradient chain
     if mask.sum() == 0:
-        return pred["reg"].sum() * 0.0
+        zero_loss = pred["reg"].sum() * 0.0
+        if return_components:
+            components['total'] = zero_loss
+            return components
+        return zero_loss
 
     device = target_reg.device
     
@@ -1032,25 +1369,40 @@ def roi_mem_loss(
     reg_pred = pred["reg"][mask]
     reg_tgt = target_reg[mask]
     loss_reg = F.smooth_l1_loss(reg_pred, reg_tgt, reduction='mean')
+    components['reg'] = loss_reg
 
     loss = lambda_reg * loss_reg
 
-    if "bin_logits" in pred and pred["bin_logits"] is not None and num_bins > 0:
+    if "bin_logits" in pred and pred["bin_logits"] is not None and num_bins > 0 and lambda_cls > 0:
         # Bin classification (optional stabilizer)
         edges = torch.linspace(bin_min, bin_max, steps=num_bins + 1, device=device)
         bin_idx = torch.bucketize(reg_tgt.clamp(bin_min, bin_max - 1e-6), edges) - 1
         bin_idx = bin_idx.clamp(0, num_bins - 1)
         logits = pred["bin_logits"][mask]
         loss_bin = F.cross_entropy(logits, bin_idx, reduction='mean')
-        loss = loss + loss_bin
+        components['cls'] = loss_bin
+        loss = loss + lambda_cls * loss_bin
 
     # Ranking loss (optional) - helps model learn correct ordering of distances
     if ranking_loss_weight > 0 and eu_edges is not None and gt_dist_edges is not None:
         # Restore predicted distance: pred_dist = exp(pred_log_detour) * euclidean_dist
         pred_dist = torch.exp(pred["reg"]) * eu_edges
         loss_rank = listnet_ranking_loss(pred_dist, gt_dist_edges, mask, ranking_temperature)
+        components['rank'] = loss_rank
         loss = loss + ranking_loss_weight * loss_rank
 
+    # Pairwise metric learning loss (optional) - focuses on confusing pairs
+    if pairwise_loss_weight > 0 and pairwise_pairs is not None and eu_edges is not None:
+        loss_pair = pairwise_margin_loss(
+            pred["reg"], eu_edges, pairwise_pairs, margin=pairwise_margin
+        )
+        components['pairwise'] = loss_pair
+        loss = loss + pairwise_loss_weight * loss_pair
+
+    if return_components:
+        components['total'] = loss
+        return components
+    
     return loss
 
 
@@ -1122,7 +1474,7 @@ def build_visible_edges(
 # Fast GPU-based Ranking Evaluation Metrics
 # ============================================================
 
-def sparse_to_dense(src, dst, values, batch_size, num_nodes, fill_value=float('inf')):
+def sparse_to_dense(src, dst, values, batch_size, num_nodes, fill_value=float('inf'), edge_valid=None):
     """
     Convert sparse edge data to dense matrix (B, N, N).
     
@@ -1133,6 +1485,8 @@ def sparse_to_dense(src, dst, values, batch_size, num_nodes, fill_value=float('i
         batch_size: batch size B
         num_nodes: number of nodes N
         fill_value: fill value for invalid edges (use inf for min operations)
+        edge_valid: (B, E) optional valid edge mask. If provided, only valid edges
+                    are written to dense matrix and mask.
         
     Returns:
         dense_matrix: (B, N, N)
@@ -1147,12 +1501,17 @@ def sparse_to_dense(src, dst, values, batch_size, num_nodes, fill_value=float('i
     # Build batch index: (B, E) -> 0,0,0...; 1,1,1...
     batch_idx = torch.arange(batch_size, device=device).unsqueeze(1).expand_as(src)
     
-    # Fill values: dense[b, src, dst] = values
-    dense[batch_idx, src, dst] = values
-    
     # Create mask: valid filled positions are True
     mask = torch.zeros((batch_size, num_nodes, num_nodes), device=device, dtype=torch.bool)
-    mask[batch_idx, src, dst] = True
+    
+    if edge_valid is None:
+        # No edge_valid provided: write all edges (original behavior)
+        dense[batch_idx, src, dst] = values
+        mask[batch_idx, src, dst] = True
+    else:
+        # Only write valid edges to avoid polluting mask with padding edges
+        dense[batch_idx[edge_valid], src[edge_valid], dst[edge_valid]] = values[edge_valid]
+        mask[batch_idx[edge_valid], src[edge_valid], dst[edge_valid]] = True
     
     return dense, mask
 
@@ -1310,10 +1669,10 @@ def compute_ranking_metrics_fast(
     eu_vals = eu_edges.clone()
     eu_vals[~edge_valid] = float('inf')
     
-    # 4. Convert to dense matrices
-    pred_dense, mask = sparse_to_dense(src, dst, pred_vals, B, num_nodes)
-    gt_dense, _ = sparse_to_dense(src, dst, gt_vals, B, num_nodes)
-    eu_dense, _ = sparse_to_dense(src, dst, eu_vals, B, num_nodes)
+    # 4. Convert to dense matrices (pass edge_valid to avoid polluting mask with padding edges)
+    pred_dense, mask = sparse_to_dense(src, dst, pred_vals, B, num_nodes, edge_valid=edge_valid)
+    gt_dense, _ = sparse_to_dense(src, dst, gt_vals, B, num_nodes, edge_valid=edge_valid)
+    eu_dense, _ = sparse_to_dense(src, dst, eu_vals, B, num_nodes, edge_valid=edge_valid)
     
     # 5. Compute Spearman correlations
     spearman_model, spearman_model_std, num_valid_model = fast_spearman_rank_correlation(pred_dense, gt_dense, mask)

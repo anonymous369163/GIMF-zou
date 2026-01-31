@@ -146,16 +146,31 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
                 # Get target log-detour for edges
                 target = gather_edge_values(log_detour, src, dst)
                 
-                # Compute loss
-                loss = roi_mem_loss(pred, target, edge_valid, num_bins=args.num_bins)
+                # Get edge-level distances (needed for loss and ranking metrics)
+                eu_edges = gather_edge_values(eu, src, dst)
+                gt_dist_edges = gather_edge_values(dist_mat, src, dst)
+                
+                # Compute loss with same configuration as training
+                # Use getattr with defaults matching roi_mem_loss defaults for backward compatibility
+                loss = roi_mem_loss(
+                    pred, target, edge_valid,
+                    num_bins=args.num_bins,
+                    lambda_reg=getattr(args, 'lambda_reg', 1.0),
+                    lambda_cls=getattr(args, 'lambda_cls', 1.0),
+                    eu_edges=eu_edges,
+                    gt_dist_edges=gt_dist_edges,
+                    ranking_loss_weight=getattr(args, 'ranking_loss_weight', 0.0),
+                    ranking_temperature=getattr(args, 'ranking_temperature', 0.1),
+                    pairwise_loss_weight=getattr(args, 'pairwise_loss_weight', 0.0),
+                    # Note: pairwise_pairs not computed in eval (would need build_confusing_pairs_vectorized)
+                    # This is fine because pairwise_loss_weight=0 means pairwise loss is disabled anyway
+                    # If pairwise_loss_weight > 0, the loss will be 0 due to missing pairs
+                )
                 
                 total_loss += loss.item()
                 batch_losses.append(loss.item())
                 
                 # Compute ranking metrics (fast GPU version)
-                # Get edge-level distances
-                eu_edges = gather_edge_values(eu, src, dst)
-                gt_dist_edges = gather_edge_values(dist_mat, src, dst)
                 
                 batch_ranking = compute_ranking_metrics_fast(
                     pred["reg"], eu_edges, gt_dist_edges, edge_valid, src, dst,
@@ -266,6 +281,11 @@ def main():
     logger.info(f"  Embedding dim: {ckpt_args.embedding_dim}")
     logger.info(f"  Num bins: {ckpt_args.num_bins}")
     logger.info(f"  Batch size: {ckpt_args.batch_size}")
+    logger.info(f"Loss weights (from checkpoint):")
+    logger.info(f"  lambda_reg: {getattr(ckpt_args, 'lambda_reg', 1.0)}")
+    logger.info(f"  lambda_cls: {getattr(ckpt_args, 'lambda_cls', 1.0)}")
+    logger.info(f"  ranking_loss_weight: {getattr(ckpt_args, 'ranking_loss_weight', 0.0)}")
+    logger.info(f"  pairwise_loss_weight: {getattr(ckpt_args, 'pairwise_loss_weight', 0.0)}")
     
     # Build environment (same as roi_patch_pretrain.py)
     env_params = {
