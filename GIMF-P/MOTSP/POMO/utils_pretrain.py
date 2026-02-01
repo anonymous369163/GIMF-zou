@@ -210,7 +210,9 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
-            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
+            # Prefer higher-quality road network mask if available; fallback to mask_prob basemap.
+            roadnet_files = glob.glob(os.path.join(subfolder, 'roadnet_*.png'))
+            basemap_files = roadnet_files if roadnet_files else glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             if not npz_files or not basemap_files:
                 continue
 
@@ -323,7 +325,9 @@ def build_datasets_with_random_split_v2(
             # Check for required files (p20 and p50 NPZ files)
             npz_p20_files = glob.glob(os.path.join(map_path, '*_p20.npz'))
             npz_p50_files = glob.glob(os.path.join(map_path, '*_p50.npz'))
-            basemap_files = glob.glob(os.path.join(map_path, 'mask_prob_*.tif'))
+            # Prefer higher-quality road network mask if available; fallback to mask_prob basemap.
+            roadnet_files = glob.glob(os.path.join(map_path, 'roadnet_*.png'))
+            basemap_files = roadnet_files if roadnet_files else glob.glob(os.path.join(map_path, 'mask_prob_*.tif'))
             satdino_fmap_files = glob.glob(os.path.join(map_path, 'satdino_fmap_*.npy'))
             satdino_emb_files = glob.glob(os.path.join(map_path, 'satdino_emb_*.npy'))
             
@@ -934,3 +938,90 @@ def calc_consistency_loss(
     }
     
     return loss, loss_dict
+
+
+def calc_edge_consistency_loss(
+    model: torch.nn.Module,
+    satdino_fmap: torch.Tensor,
+    coords: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    edge_valid: torch.Tensor | None = None,
+    lambda_inv: float = 1.0,
+    lambda_var: float = 1.0,
+    lambda_cov: float = 0.04,
+    var_threshold: float = 1.0,
+) -> tuple:
+    """
+    Edge-level VICReg consistency loss using geometric transformations (D8).
+
+    This is the edge-version of `calc_consistency_loss()`.
+    Instead of enforcing invariance on node embeddings, it enforces invariance on
+    **edge/path embeddings** that are actually used by edge classification models
+    (e.g., `model_type=compare`).
+
+    Requirements:
+        - model must implement `get_edge_embeddings(satdino_fmap, coords, src, dst) -> (B, E, D)`
+          returning pure visual edge embeddings (no euclid_dist / edge_geom).
+
+    Args:
+        model: Model (DDP/compile wrapped allowed)
+        satdino_fmap: (B, C, H, W) SatDINO fmap
+        coords: (B, N, 2) node coords in [0,1]
+        src/dst: (B, E) edge indices
+        edge_valid: (B, E) optional mask (1/0 or bool) to ignore invalid edges
+        lambda_inv/lambda_var/lambda_cov/var_threshold: VICReg hyperparameters
+
+    Returns:
+        loss: scalar
+        loss_dict: {'inv','var','cov'}
+    """
+    import torch.nn.functional as F
+
+    # Randomly select a non-identity transformation (exclude 0 = identity)
+    aug_id = random.randint(1, 7)
+    coords_aug, fmap_aug = apply_d8_transform(coords, satdino_fmap, aug_id)
+
+    # Get raw model (unwrap DDP/compile)
+    model_raw = _get_model_raw(model)
+
+    # Extract pure visual edge embeddings (B, E, D)
+    feat_orig = model_raw.get_edge_embeddings(satdino_fmap, coords, src, dst)
+    feat_aug = model_raw.get_edge_embeddings(fmap_aug, coords_aug, src, dst)
+
+    B, E, D = feat_orig.shape
+
+    # Flatten to (B*E, D)
+    x = feat_orig.reshape(-1, D)
+    y = feat_aug.reshape(-1, D)
+
+    # Optional mask for invalid edges
+    if edge_valid is not None:
+        m = edge_valid.reshape(-1).bool()
+        if m.any():
+            x = x[m]
+            y = y[m]
+
+    # Not enough samples to compute statistics
+    if x.shape[0] < 2:
+        loss = torch.tensor(0.0, device=satdino_fmap.device)
+        return loss, {'inv': 0.0, 'var': 0.0, 'cov': 0.0}
+
+    # 1) Invariance
+    loss_inv = F.mse_loss(x, y)
+
+    # 2) Variance
+    std_x = torch.sqrt(x.var(dim=0) + 1e-4)
+    std_y = torch.sqrt(y.var(dim=0) + 1e-4)
+    loss_var = torch.mean(F.relu(var_threshold - std_x)) + torch.mean(F.relu(var_threshold - std_y))
+
+    # 3) Covariance (off-diagonal)
+    x_centered = x - x.mean(dim=0)
+    y_centered = y - y.mean(dim=0)
+    cov_x = (x_centered.T @ x_centered) / (x.shape[0] - 1)
+    cov_y = (y_centered.T @ y_centered) / (y.shape[0] - 1)
+    loss_cov = _off_diagonal(cov_x).pow_(2).sum().div(D) + _off_diagonal(cov_y).pow_(2).sum().div(D)
+
+    loss = lambda_inv * loss_inv + lambda_var * loss_var + lambda_cov * loss_cov
+
+    return loss, {'inv': loss_inv.item(), 'var': loss_var.item(), 'cov': loss_cov.item()}

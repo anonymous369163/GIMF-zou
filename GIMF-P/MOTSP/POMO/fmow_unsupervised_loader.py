@@ -297,6 +297,64 @@ def calc_fmow_consistency_loss(
     return loss, loss_dict
 
 
+def calc_fmow_edge_consistency_loss(
+    model: torch.nn.Module,
+    fmow_loader: FMoWUnsupervisedLoader,
+    batch_size: int,
+    problem_size: int = 20,
+    num_edges: int = 100,
+    device: str = 'cuda',
+    lambda_inv: float = 1.0,
+    lambda_var: float = 1.0,
+    lambda_cov: float = 0.04,
+    var_threshold: float = 1.0,
+) -> tuple:
+    """
+    Edge-level VICReg consistency loss using FMoW unsupervised data.
+
+    This is the edge-version of `calc_fmow_consistency_loss()`.
+    It samples FMoW feature maps + random node coords, then builds random edges (src,dst),
+    and applies VICReg on **edge/path embeddings** via `utils_pretrain.calc_edge_consistency_loss`.
+
+    Requirements:
+        - model must implement `get_edge_embeddings(satdino_fmap, coords, src, dst) -> (B, E, D)`
+
+    Returns:
+        loss: scalar
+        loss_dict: {'inv','var','cov'}
+    """
+    from utils_pretrain import calc_edge_consistency_loss
+
+    # Sample FMoW feature maps with random coordinates
+    satdino_fmap, coords = fmow_loader.sample_with_random_coords(batch_size, problem_size)
+
+    # Random edges
+    E = int(num_edges)
+    src = torch.randint(0, problem_size, (batch_size, E), device=satdino_fmap.device)
+    dst = torch.randint(0, problem_size, (batch_size, E), device=satdino_fmap.device)
+    # Ensure src != dst (simple resample where equal)
+    same = src.eq(dst)
+    if same.any():
+        dst = torch.where(same, (dst + 1) % problem_size, dst)
+
+    edge_valid = torch.ones(batch_size, E, device=satdino_fmap.device, dtype=torch.bool)
+
+    loss, loss_dict = calc_edge_consistency_loss(
+        model=model,
+        satdino_fmap=satdino_fmap,
+        coords=coords,
+        src=src,
+        dst=dst,
+        edge_valid=edge_valid,
+        lambda_inv=lambda_inv,
+        lambda_var=lambda_var,
+        lambda_cov=lambda_cov,
+        var_threshold=var_threshold,
+    )
+
+    return loss, loss_dict
+
+
 # Test code
 if __name__ == '__main__':
     # Quick test

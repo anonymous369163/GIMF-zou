@@ -9,6 +9,7 @@
 import os
 import json
 import hashlib
+import argparse
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -148,6 +149,39 @@ def main():
     print("=" * 60)
     print("SatDINO 聚类验证实验")
     print("=" * 60)
+
+    parser = argparse.ArgumentParser(description="SatDINO clustering validation")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="satdino-vit_small-16",
+        choices=["satdino-vit_small-16", "satdino-vit_small-8"],
+        help="Which SatDINO pretrained checkpoint to use (auto-download supported).",
+    )
+    parser.add_argument(
+        "--dataset-root",
+        type=str,
+        default=None,
+        help=(
+            "Dataset root directory that contains tif files. "
+            "If not set, will auto-detect under project_root/MMDataset/."
+        ),
+    )
+    args = parser.parse_args()
+
+    model_cfgs = {
+        "satdino-vit_small-16": {
+            "repo_id": "strakajk/satdino-vit_small-16",
+            "filename": "satdino-vit_small-16.pth",
+            "patch_size": 16,
+        },
+        "satdino-vit_small-8": {
+            "repo_id": "strakajk/satdino-vit_small-8",
+            "filename": "satdino-vit_small-8.pth",
+            "patch_size": 8,
+        },
+    }
+    cfg = model_cfgs[args.model]
     
     # 设备
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -155,7 +189,7 @@ def main():
     
     # 加载模型 - 优先从HuggingFace下载/加载
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    local_checkpoint_path = os.path.join(script_dir, "checkpoints", "satdino-vit_small-16.pth")
+    local_checkpoint_path = os.path.join(script_dir, "checkpoints", cfg["filename"])
     
     checkpoint_path = None
     
@@ -177,8 +211,8 @@ def main():
                 print("[INFO] Attempting to load model from HuggingFace (will auto-download if not cached)...")
                 print("[INFO] Tip: If download fails, set mirror: export HF_ENDPOINT=https://hf-mirror.com")
                 checkpoint_path = hf_hub_download(
-                    repo_id="strakajk/satdino-vit_small-16",
-                    filename="satdino-vit_small-16.pth"
+                    repo_id=cfg["repo_id"],
+                    filename=cfg["filename"],
                 )
                 print(f"[INFO] Checkpoint loaded from HuggingFace: {checkpoint_path}")
             except Exception as e:
@@ -194,8 +228,8 @@ def main():
                 
                 # 尝试使用镜像
                 download_urls = [
-                    "https://hf-mirror.com/strakajk/satdino-vit_small-16/resolve/main/satdino-vit_small-16.pth",
-                    "https://huggingface.co/strakajk/satdino-vit_small-16/resolve/main/satdino-vit_small-16.pth"
+                    f"https://hf-mirror.com/{cfg['repo_id']}/resolve/main/{cfg['filename']}",
+                    f"https://huggingface.co/{cfg['repo_id']}/resolve/main/{cfg['filename']}",
                 ]
                 
                 downloaded = False
@@ -218,29 +252,55 @@ def main():
                 raise FileNotFoundError(
                     f"Model checkpoint not found. Tried:\n"
                     f"  1. Local path: {local_checkpoint_path}\n"
-                    f"  2. HuggingFace download (strakajk/satdino-vit_small-16)\n"
+                    f"  2. HuggingFace download ({cfg['repo_id']})\n"
                     f"  3. Direct download from HuggingFace\n"
                     f"\n解决方案:\n"
                     f"  - 安装huggingface_hub: pip install huggingface_hub\n"
                     f"  - 或手动下载到: {local_checkpoint_path}\n"
-                    f"    下载链接: https://huggingface.co/strakajk/satdino-vit_small-16/resolve/main/satdino-vit_small-16.pth\n"
-                    f"    或镜像: https://hf-mirror.com/strakajk/satdino-vit_small-16/resolve/main/satdino-vit_small-16.pth"
+                    f"    下载链接: https://huggingface.co/{cfg['repo_id']}/resolve/main/{cfg['filename']}\n"
+                    f"    或镜像: https://hf-mirror.com/{cfg['repo_id']}/resolve/main/{cfg['filename']}"
                 )
     
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     
-    model = vit_small(patch_size=16)
+    model = vit_small(patch_size=cfg["patch_size"])
     model.load_state_dict(checkpoint["teacher"], strict=True)
     model.to(device).eval()
     print(f"[INFO] Model loaded successfully from {checkpoint_path}")
     
     # 数据集路径
     project_root = os.path.dirname(os.path.dirname(script_dir))
-    dataset_root = os.path.join(project_root, "MMDataset", "Gen_dataset")
+    if args.dataset_root is not None:
+        dataset_root = args.dataset_root
+    else:
+        # 兼容不同的数据集目录结构（优先使用存在且非空的）
+        candidate_roots = [
+            os.path.join(project_root, "MMDataset", "Gen_dataset"),
+            os.path.join(project_root, "MMDataset", "Gen_dataset_V2", "Gen_dataset"),
+        ]
+        dataset_root = None
+        for cand in candidate_roots:
+            if os.path.exists(cand):
+                tif_paths_preview = collect_tif_paths(cand)
+                if len(tif_paths_preview) > 0:
+                    dataset_root = cand
+                    break
+        if dataset_root is None:
+            # fallback: still pick the first candidate for clearer error messaging
+            dataset_root = candidate_roots[0]
     
     # 收集 tif 路径
     tif_paths = collect_tif_paths(dataset_root)
+    print(f"[INFO] Dataset root: {dataset_root}")
     print(f"[INFO] Found {len(tif_paths)} tif files")
+    if len(tif_paths) == 0:
+        raise FileNotFoundError(
+            "No tif files found under dataset_root.\n"
+            f"dataset_root={dataset_root}\n"
+            "解决方案:\n"
+            "  - 使用参数显式指定: --dataset-root /path/to/Gen_dataset\n"
+            "  - 或检查你的数据是否在 MMDataset/Gen_dataset 或 MMDataset/Gen_dataset_V2/Gen_dataset 下\n"
+        )
     
     # 提取城市标签
     city_labels = [get_city_label_from_path(p) for p in tif_paths]

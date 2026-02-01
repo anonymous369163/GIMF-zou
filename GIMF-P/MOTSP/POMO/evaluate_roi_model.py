@@ -21,19 +21,9 @@ sys.path.insert(0, "../..")
 # Import from local modules
 from MOTSPEnv import TSPEnv
 from MOTSProblemDef import MultiDatasetLoader
-from roi_patch_modules import (
-    ROIPatchPretrainModel,
-    pairwise_euclidean,
-    make_edge_geom_features,
-    find_topk_visible_nearest,
-    roi_mem_loss,
-    # Ranking evaluation metrics (shared with roi_patch_pretrain.py)
-    sparse_to_dense,
-    fast_spearman_rank_correlation,
-    fast_topk_accuracy,
-    compute_ranking_metrics_fast,
-)
-from roi_patch_pretrain import (
+from roi_patch_modules import pairwise_euclidean
+from simple_pairwise_model import SimplePairwiseCompareModel, simple_pairwise_loss
+from utils_pretrain import (
     build_datasets_with_random_split,
     get_selected_regions,
     build_visible_edges_for_batch,
@@ -79,7 +69,7 @@ def load_checkpoint(checkpoint_path, device):
 
 
 def evaluate_model(model, env, data_loader, args, device, num_batches=100):
-    """Evaluate model on data loader with loss and ranking metrics."""
+    """Evaluate compare model on data loader (loss + pairwise accuracy)."""
     logger = logging.getLogger(__name__)
     model.eval()
     
@@ -87,9 +77,8 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
     total_loss = 0.0
     batch_losses = []
     n = 0
-    
-    # Ranking metrics accumulation
-    all_ranking_metrics = []
+    compare_total_pairs = 0
+    compare_total_correct = 0.0
     
     logger.info(f"Evaluating on {num_batches} batches...")
     
@@ -106,12 +95,18 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
                     euclid_distance_matrix=euclid_dist,
                     basemap_path=basemap_path,
                     multimodal_augment=False,
+                    satdino_fmap_path=satdino_fmap_path if getattr(args, 'satdino_only', 0) else None,
                 )
                 reset_state, _, _ = env.reset()
                 
                 coords = reset_state.problems.to(device)
-                xy_img = reset_state.xy_img.to(device)
                 dist_mat = env.distance_matrix.to(device)
+                
+                # SatDINO fmap (required for compare)
+                satdino_fmap = None
+                if getattr(args, 'satdino_only', 0) and reset_state.satdino_fmap is not None:
+                    fmap = reset_state.satdino_fmap.to(device)  # (C, H, W)
+                    satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
                 
                 eu = env.euclid_distance_matrix
                 if eu is None:
@@ -129,54 +124,29 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
                     max_edges_per_sample=args.max_edges_per_sample,
                 )
                 
-                # Edge geometry features
-                edge_geom = make_edge_geom_features(coords, src, dst, eu)
-                
-                # Precompute Top-K visible nearest nodes
-                topk_indices, topk_valid_mask = find_topk_visible_nearest(
-                    coords,
-                    k=args.topk_visible,
-                    roi_size=args.roi_size,
-                    img_size=args.img_size,
-                )
-                
-                # Forward pass
-                pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask)
-                
                 # Get target log-detour for edges
                 target = gather_edge_values(log_detour, src, dst)
                 
-                # Get edge-level distances (needed for loss and ranking metrics)
+                # Get edge-level distances (needed for sampling)
                 eu_edges = gather_edge_values(eu, src, dst)
-                gt_dist_edges = gather_edge_values(dist_mat, src, dst)
                 
-                # Compute loss with same configuration as training
-                # Use getattr with defaults matching roi_mem_loss defaults for backward compatibility
-                loss = roi_mem_loss(
-                    pred, target, edge_valid,
-                    num_bins=args.num_bins,
-                    lambda_reg=getattr(args, 'lambda_reg', 1.0),
-                    lambda_cls=getattr(args, 'lambda_cls', 1.0),
-                    eu_edges=eu_edges,
-                    gt_dist_edges=gt_dist_edges,
-                    ranking_loss_weight=getattr(args, 'ranking_loss_weight', 0.0),
-                    ranking_temperature=getattr(args, 'ranking_temperature', 0.1),
-                    pairwise_loss_weight=getattr(args, 'pairwise_loss_weight', 0.0),
-                    # Note: pairwise_pairs not computed in eval (would need build_confusing_pairs_vectorized)
-                    # This is fine because pairwise_loss_weight=0 means pairwise loss is disabled anyway
-                    # If pairwise_loss_weight > 0, the loss will be 0 due to missing pairs
+                assert satdino_fmap is not None, "compare evaluation requires satdino_fmap; checkpoint should have satdino_only=1"
+                compare_result = simple_pairwise_loss(
+                    model,
+                    satdino_fmap, coords, src, dst,
+                    eu_edges, target, edge_valid,
+                    epsilon=getattr(args, 'pairwise_epsilon', 0.05),
+                    num_pairs=getattr(args, 'pairwise_num_pairs', 50),
+                    min_detour_diff=getattr(args, 'min_detour_diff', 0.05),
                 )
+                loss = compare_result['loss']
+                num_pairs = int(compare_result.get('num_pairs', 0).item()) if isinstance(compare_result.get('num_pairs', 0), torch.Tensor) else int(compare_result.get('num_pairs', 0))
+                acc = float(compare_result.get('accuracy', 0.5).item()) if isinstance(compare_result.get('accuracy', 0.5), torch.Tensor) else float(compare_result.get('accuracy', 0.5))
+                compare_total_pairs += num_pairs
+                compare_total_correct += acc * num_pairs
                 
                 total_loss += loss.item()
                 batch_losses.append(loss.item())
-                
-                # Compute ranking metrics (fast GPU version)
-                
-                batch_ranking = compute_ranking_metrics_fast(
-                    pred["reg"], eu_edges, gt_dist_edges, edge_valid, src, dst,
-                    num_nodes=args.problem_size
-                )
-                all_ranking_metrics.append(batch_ranking)
                 
                 n += 1
                 
@@ -187,14 +157,7 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
     # Aggregate loss metrics
     avg_loss = total_loss / max(n, 1)
     std_loss = np.std(batch_losses) if len(batch_losses) > 0 else 0.0
-    
-    # Aggregate ranking metrics (average across batches)
-    avg_ranking = {}
-    if len(all_ranking_metrics) > 0:
-        metric_keys = all_ranking_metrics[0].keys()
-        for key in metric_keys:
-            values = [m[key] for m in all_ranking_metrics if key in m]
-            avg_ranking[key] = np.mean(values) if len(values) > 0 else 0.0
+    compare_acc = (compare_total_correct / compare_total_pairs) if compare_total_pairs > 0 else 0.5
     
     # Log results
     logger.info(f"\n{'='*60}")
@@ -205,18 +168,7 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
     logger.info(f"  Min loss: {min(batch_losses):.4f}")
     logger.info(f"  Max loss: {max(batch_losses):.4f}")
     logger.info(f"{'='*60}")
-    
-    logger.info(f"\n{'='*60}")
-    logger.info(f"Ranking Evaluation Results:")
-    logger.info(f"  Spearman (Model vs GT):     {avg_ranking.get('spearman_model', 0):.4f} +/- {avg_ranking.get('spearman_model_std', 0):.4f}")
-    logger.info(f"  Spearman (Euclidean vs GT): {avg_ranking.get('spearman_euclidean', 0):.4f} +/- {avg_ranking.get('spearman_euclidean_std', 0):.4f}")
-    logger.info(f"  Ranking Improvement:        {avg_ranking.get('ranking_improvement', 0):+.2f}%")
-    logger.info(f"  Top-3 Accuracy (Model):     {avg_ranking.get('topk3_model', 0):.2f}%")
-    logger.info(f"  Top-3 Accuracy (Euclidean): {avg_ranking.get('topk3_euclidean', 0):.2f}%")
-    logger.info(f"  Top-5 Accuracy (Model):     {avg_ranking.get('topk5_model', 0):.2f}%")
-    logger.info(f"  Top-5 Accuracy (Euclidean): {avg_ranking.get('topk5_euclidean', 0):.2f}%")
-    logger.info(f"  Valid nodes evaluated:      {avg_ranking.get('num_valid_nodes', 0):.0f}")
-    logger.info(f"{'='*60}\n")
+    logger.info(f"[Compare] accuracy={compare_acc:.4f} (pairs={compare_total_pairs})\n")
     
     return {
         # Loss metrics
@@ -226,8 +178,9 @@ def evaluate_model(model, env, data_loader, args, device, num_batches=100):
         'max_loss': max(batch_losses),
         'batch_losses': batch_losses,
         'num_batches': n,
-        # Ranking metrics
-        **avg_ranking,
+        # Compare metrics
+        'compare_accuracy': compare_acc,
+        'compare_pairs': compare_total_pairs,
     }
 
 
@@ -279,31 +232,30 @@ def main():
     logger.info(f"  ROI size: {ckpt_args.roi_size}")
     logger.info(f"  Patch size: {ckpt_args.patch_size}")
     logger.info(f"  Embedding dim: {ckpt_args.embedding_dim}")
-    logger.info(f"  Num bins: {ckpt_args.num_bins}")
     logger.info(f"  Batch size: {ckpt_args.batch_size}")
-    logger.info(f"Loss weights (from checkpoint):")
-    logger.info(f"  lambda_reg: {getattr(ckpt_args, 'lambda_reg', 1.0)}")
-    logger.info(f"  lambda_cls: {getattr(ckpt_args, 'lambda_cls', 1.0)}")
-    logger.info(f"  ranking_loss_weight: {getattr(ckpt_args, 'ranking_loss_weight', 0.0)}")
-    logger.info(f"  pairwise_loss_weight: {getattr(ckpt_args, 'pairwise_loss_weight', 0.0)}")
+    logger.info(f"  satdino_only: {getattr(ckpt_args, 'satdino_only', 0)}")
+    logger.info(f"  satdino_dim: {getattr(ckpt_args, 'satdino_dim', 384)}")
+    logger.info(f"  fmap_size: {getattr(ckpt_args, 'fmap_size', 14)}")
     
     # Build environment (same as roi_patch_pretrain.py)
     env_params = {
         'problem_size': ckpt_args.problem_size,
         'pomo_size': 1,
         'num_objectives': 1,
-        'in_channels': ckpt_args.in_channels,
+        'in_channels': 1,
         'img_size': ckpt_args.img_size,
         'patch_size': ckpt_args.patch_size,
-        'use_basemap': True,
-        'use_node_basemap': True,
+        'use_basemap': False,
+        'use_node_basemap': False,
         'basemap_channel_start': 1,
         'local_roi_in_fusion': True,
         'local_roi_as_img_tokens': True,
-        'local_use_point_channel': getattr(ckpt_args, 'use_point_channel', True),
+        'local_use_point_channel': True,
         'use_edge_bias': False,
         'use_corridor': False,
-        'multimodal': True,
+        'multimodal': False,
+        'use_satdino': False,
+        'use_precomputed_satdino': True,
     }
     
     logger.info(f"Creating environment with params: {env_params}")
@@ -311,25 +263,13 @@ def main():
     
     # Build model
     logger.info("Building model...")
-    model = ROIPatchPretrainModel(
-        # Image parameters
-        img_size=ckpt_args.img_size,
-        roi_size=getattr(ckpt_args, 'roi_size', 64),
-        patch_size=ckpt_args.patch_size,
-        in_channels=ckpt_args.in_channels,
-        use_point_channel=getattr(ckpt_args, 'use_point_channel', True),
-        basemap_channel_start=getattr(ckpt_args, 'basemap_channel_start', 1),
-        # Model parameters
-        embedding_dim=ckpt_args.embedding_dim,
-        num_img_layers=ckpt_args.num_img_layers,
-        num_graph_layers=ckpt_args.num_graph_layers,
-        num_fusion_layers=ckpt_args.num_fusion_layers,
-        num_heads=ckpt_args.num_heads,
-        dropout=getattr(ckpt_args, 'dropout', 0.1),
-        # Fusion parameters
-        topk_visible=ckpt_args.topk_visible,
-        # Edge prediction parameters
-        num_bins=ckpt_args.num_bins,
+    model = SimplePairwiseCompareModel(
+        satdino_dim=getattr(ckpt_args, 'satdino_dim', 384),
+        fmap_size=getattr(ckpt_args, 'fmap_size', 14),
+        num_path_samples=5,
+        hidden_dim=getattr(ckpt_args, 'embedding_dim', 64),
+        dropout=getattr(ckpt_args, 'dropout', 0.2),
+        use_instance_norm=bool(getattr(ckpt_args, 'use_instance_norm', 1)),
     )
     
     # Load state dict
@@ -378,20 +318,9 @@ def main():
         f.write(f"Min loss: {results['min_loss']:.4f}\n")
         f.write(f"Max loss: {results['max_loss']:.4f}\n")
         f.write(f"\n")
-        f.write(f"=== Ranking Metrics ===\n")
-        f.write(f"Spearman (Model vs GT):     {results.get('spearman_model', 0):.4f} +/- {results.get('spearman_model_std', 0):.4f}\n")
-        f.write(f"Spearman (Euclidean vs GT): {results.get('spearman_euclidean', 0):.4f} +/- {results.get('spearman_euclidean_std', 0):.4f}\n")
-        f.write(f"Ranking Improvement:        {results.get('ranking_improvement', 0):+.2f}%\n")
-        f.write(f"\n")
-        f.write(f"=== Top-K Accuracy ===\n")
-        f.write(f"Top-3 Accuracy (Model):     {results.get('topk3_model', 0):.2f}%\n")
-        f.write(f"Top-3 Accuracy (Euclidean): {results.get('topk3_euclidean', 0):.2f}%\n")
-        f.write(f"Top-3 Improvement:          {results.get('topk3_improvement', 0):+.2f}%\n")
-        f.write(f"Top-5 Accuracy (Model):     {results.get('topk5_model', 0):.2f}%\n")
-        f.write(f"Top-5 Accuracy (Euclidean): {results.get('topk5_euclidean', 0):.2f}%\n")
-        f.write(f"Top-5 Improvement:          {results.get('topk5_improvement', 0):+.2f}%\n")
-        f.write(f"\n")
-        f.write(f"Valid nodes evaluated: {results.get('num_valid_nodes', 0):.0f}\n")
+        f.write(f"=== Compare Metrics ===\n")
+        f.write(f"Compare accuracy: {results.get('compare_accuracy', 0):.4f}\n")
+        f.write(f"Compare pairs: {results.get('compare_pairs', 0)}\n")
         f.write(f"{'='*60}\n")
     
     logger.info(f"Results saved to: {results_file}")

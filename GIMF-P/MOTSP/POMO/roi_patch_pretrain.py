@@ -25,6 +25,7 @@ sys.path.insert(0, "../..")
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.amp import autocast, GradScaler
 
@@ -33,21 +34,11 @@ from MOTSPEnv import TSPEnv
 from MOTSProblemDef import MultiDatasetLoader, MultiDatasetLoaderV2, MixedSizeDatasetLoader
 from utils.utils import copy_all_src
 
-# ROI Patch modules
-from roi_patch_modules import (
-    ROIPatchPretrainModel,
-    SimpleSatDINOEdgeModel,
-    pairwise_euclidean,
-    make_edge_geom_features,
-    find_topk_visible_nearest,
-    roi_mem_loss,
-    compute_ranking_metrics_fast,
-    build_confusing_pairs_vectorized,
-)
+# Cost-map only model
+from simple_pairwise_model import SatDinoCostMapModel
 
 # Utility functions
 from utils_pretrain import (
-    compute_log_detour,
     set_seed,
     setup_logger,
     setup_distributed,
@@ -56,12 +47,10 @@ from utils_pretrain import (
     get_selected_regions,
     build_datasets_with_random_split,
     build_datasets_with_random_split_v2,
-    build_visible_edges_for_batch,
-    gather_edge_values,
     build_roi_experiment_config,
     build_roi_performance_metrics,
-    # Unsupervised consistency loss
-    calc_consistency_loss,
+    # Unsupervised consistency loss (VICReg)
+    calc_edge_consistency_loss,  # edge-level (compare-style models)
 )
 
 # Training logger utilities
@@ -72,7 +61,7 @@ from training_logger import (
 
 # FMoW unsupervised data loader (optional, for increased visual variance)
 try:
-    from fmow_unsupervised_loader import FMoWUnsupervisedLoader, calc_fmow_consistency_loss
+    from fmow_unsupervised_loader import FMoWUnsupervisedLoader
     FMOW_AVAILABLE = True
 except ImportError:
     FMOW_AVAILABLE = False
@@ -127,8 +116,9 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
     set_seed(val_seed)
     
     total_loss = 0.0
+    total_seg_loss = 0.0
     n = 0
-    all_ranking_metrics = []  # Accumulate ranking metrics across batches
+    # Cost-map supervision only
     
     with torch.no_grad(), autocast('cuda', enabled=use_amp):
         for batch_idx in range(args.val_batches):
@@ -163,114 +153,34 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
                 # Expand to batch size: (C, H, W) -> (1, C, H, W) -> (B, C, H, W)
                 satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
             
-            # Validate channel count on first batch to catch env/model mismatch early (full model only)
-            # Skip check when satdino_only=1 since xy_img is not used by the model
-            if batch_idx == 0 and args.model_type == "full" and not args.satdino_only:
-                assert xy_img.shape[1] == args.in_channels, \
-                    f"xy_img channels ({xy_img.shape[1]}) != args.in_channels ({args.in_channels}). " \
-                    f"Check env_params['in_channels'] and args.use_point_channel consistency."
-            
-            eu = env.euclid_distance_matrix
-            if eu is None:
-                eu = pairwise_euclidean(coords[..., :2])
+            if getattr(args, "lambda_seg", 0.0) <= 0:
+                raise RuntimeError("Cost-map only training requires lambda_seg>0.")
+            if xy_img is None or xy_img.size(1) < 2:
+                raise RuntimeError("lambda_seg>0 requires env to provide basemap in xy_img[:,1]. "
+                                   "Set env_params use_basemap=True and in_channels=2.")
+            assert satdino_fmap is not None, "cost-map training requires satdino_fmap (use --satdino_only 1)"
+
+            basemap = xy_img[:, 1:2].float()  # (B,1,128,128) in [0,1]
+            out = model(satdino_fmap)
+            seg_logits = out.get('seg_logits', None)
+            if seg_logits is None:
+                raise RuntimeError("Model did not return seg_logits.")
+
+            # Supervise at the planning resolution (default: img_size=128)
+            if tuple(seg_logits.shape[-2:]) != tuple(basemap.shape[-2:]):
+                gt = F.interpolate(basemap, size=seg_logits.shape[-2:], mode='area')
             else:
-                eu = eu.to(device)
-            
-            log_detour = compute_log_detour(dist_mat, eu)
-            
-            # Build visible edges
-            src, dst, edge_valid = build_visible_edges_for_batch(
-                coords, eu,
-                roi_size=args.roi_size,
-                img_size=args.img_size,
-                max_edges_per_sample=args.max_edges_per_sample,
-            )
-            
-            # Edge geometry features
-            edge_geom = make_edge_geom_features(coords, src, dst, eu)
-            
-            # Forward pass - different signatures for different models
-            if args.model_type == "simple":
-                # SimpleSatDINOEdgeModel: only needs satdino_fmap, coords, edges, geom
-                assert satdino_fmap is not None, "simple model requires satdino_fmap"
-                pred = model(satdino_fmap, coords, src, dst, edge_geom)
-            else:
-                # ROIPatchPretrainModel: needs xy_img, topk_indices, etc.
-                # Precompute Top-K visible nearest nodes (avoid redundant computation in model)
-                topk_indices, topk_valid_mask = find_topk_visible_nearest(
-                    coords,
-                    k=args.topk_visible,
-                    roi_size=args.roi_size,
-                    img_size=args.img_size,
-                )
-                pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask,
-                             satdino_fmap=satdino_fmap)
-            
-            # Get target log-detour for edges
-            target = gather_edge_values(log_detour, src, dst)  # (B, E)
-            
-            # Get edge distances for ranking loss (if enabled)
-            eu_edges = gather_edge_values(eu, src, dst)  # (B, E)
-            gt_dist_edges = gather_edge_values(dist_mat, src, dst)  # (B, E)
-            
-            # Build confusing pairs for pairwise metric learning (if enabled)
-            pairwise_pairs = None
-            if args.pairwise_loss_weight > 0:
-                pairwise_pairs = build_confusing_pairs_vectorized(
-                    src, eu_edges, gt_dist_edges, edge_valid,
-                    eu_epsilon=args.pairwise_epsilon,
-                    gt_delta=args.pairwise_delta,
-                    easy_ratio=args.pairwise_easy_ratio,
-                    easy_gt_delta=args.pairwise_easy_delta,
-                )
-                # Debug: log number of pairs found (only on first batch)
-                if batch_idx == 0:
-                    num_pairs = pairwise_pairs.size(0) if pairwise_pairs is not None else 0
-                    logger.info(f"[VAL] Pairwise pairs found: {num_pairs} (batch_size={args.batch_size})")
-            
-            # Compute loss
-            loss = roi_mem_loss(
-                pred, target, edge_valid, 
-                num_bins=args.num_bins,
-                lambda_reg=args.lambda_reg,
-                lambda_cls=args.lambda_cls,
-                eu_edges=eu_edges,
-                gt_dist_edges=gt_dist_edges,
-                src=src,
-                dst=dst,
-                num_nodes=current_problem_size,
-                ranking_loss_weight=args.ranking_loss_weight,
-                ranking_temperature=args.ranking_temperature,
-                pairwise_loss_weight=args.pairwise_loss_weight,
-                pairwise_pairs=pairwise_pairs,
-                pairwise_margin=args.pairwise_margin,
-            )
+                gt = basemap
+            gt_cost = 1.0 - gt
+            seg_loss = F.binary_cross_entropy_with_logits(seg_logits, gt_cost)
+            loss = args.lambda_seg * seg_loss
             
             total_loss += loss.item()
+            total_seg_loss += seg_loss.item() if isinstance(seg_loss, torch.Tensor) else float(seg_loss)
             n += 1
-            
-            # Compute ranking metrics (compare model vs Euclidean baseline)
-            ranking = compute_ranking_metrics_fast(
-                pred["reg"], eu_edges, gt_dist_edges, edge_valid, src, dst,
-                num_nodes=current_problem_size
-            )
-            all_ranking_metrics.append(ranking)
     
-    # Aggregate ranking metrics
-    avg_ranking = {}
-    if all_ranking_metrics:
-        for key in all_ranking_metrics[0].keys():
-            avg_ranking[key] = sum(m[key] for m in all_ranking_metrics) / len(all_ranking_metrics)
-    
-    # Extract key metrics for logging
-    spearman_model = avg_ranking.get('spearman_model', 0)
-    spearman_eu = avg_ranking.get('spearman_euclidean', 0)
-    top5_model = avg_ranking.get('topk5_model', 0)
-    top5_eu = avg_ranking.get('topk5_euclidean', 0)
-    
-    logger.info(f"[{val_name}] loss={total_loss/n:.4f} | "
-                f"Spearman: model={spearman_model:.4f} eu={spearman_eu:.4f} | "
-                f"Top5: model={top5_model:.1f}% eu={top5_eu:.1f}%")
+    if n > 0:
+        logger.info(f"[{val_name}] loss={total_loss/n:.4f} | seg_loss={total_seg_loss/n:.4f}")
     
     # Restore random states to not affect training randomness
     random.setstate(py_state)
@@ -285,10 +195,7 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
     
     return {
         'loss': total_loss / max(n, 1),
-        'spearman_model': spearman_model,
-        'spearman_euclidean': spearman_eu,
-        'topk5_model': top5_model,
-        'topk5_euclidean': top5_eu,
+        'seg_loss': total_seg_loss / max(n, 1),
     }
 
 
@@ -315,14 +222,11 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
     # NOTE: Always use model(...) for forward pass, NOT model.module
     # Using model.module bypasses DDP hooks and breaks gradient synchronization
     
-    # Accumulators for all loss components
+    # Accumulators (keep legacy keys for TrainingLogger compatibility)
     total_loss = 0.0
-    total_loss_reg = 0.0
-    total_loss_cls = 0.0
-    total_loss_rank = 0.0
-    total_loss_pairwise = 0.0
     total_loss_cons = 0.0  # Unsupervised consistency loss
     total_loss_fmow = 0.0  # FMoW unsupervised consistency loss
+    total_loss_seg = 0.0   # Auxiliary segmentation loss
     n = 0
     
     # AMP: use mixed precision if scaler is provided
@@ -356,7 +260,7 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         reset_state, _, _ = env.reset()
         
         coords = reset_state.problems.to(device)
-        xy_img = reset_state.xy_img.to(device)
+        xy_img = reset_state.xy_img.to(device) if reset_state.xy_img is not None else None
         dist_mat = env.distance_matrix.to(device)
         
         # Get SatDINO feature map if enabled (for use_satdino or satdino_only mode)
@@ -367,95 +271,27 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             # Expand to batch size: (C, H, W) -> (1, C, H, W) -> (B, C, H, W)
             satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
         
-        # Validate channel count on first batch to catch env/model mismatch early (full model only)
-        # Skip check when satdino_only=1 since xy_img is not used by the model
-        if batch_idx == 0 and args.model_type == "full" and not args.satdino_only:
-            assert xy_img.shape[1] == args.in_channels, \
-                f"xy_img channels ({xy_img.shape[1]}) != args.in_channels ({args.in_channels}). " \
-                f"Check env_params['in_channels'] and args.use_point_channel consistency."
-        
-        eu = env.euclid_distance_matrix
-        if eu is None:
-            eu = pairwise_euclidean(coords[..., :2])
-        else:
-            eu = eu.to(device)
-        
-        log_detour = compute_log_detour(dist_mat, eu)
-        
-        # Build visible edges
-        src, dst, edge_valid = build_visible_edges_for_batch(
-            coords, eu,
-            roi_size=args.roi_size,
-            img_size=args.img_size,
-            max_edges_per_sample=args.max_edges_per_sample,
-        )
-        
-        # Edge geometry features
-        edge_geom = make_edge_geom_features(coords, src, dst, eu)
-        
-        # Forward pass - use model() not model.module() for proper DDP gradient sync
-        # Pass satdino_fmap for semantic feature fusion when enabled
         # AMP: wrap forward pass and loss computation in autocast context
         with autocast('cuda', enabled=use_amp):
-            # Different forward signatures for different models
-            if args.model_type == "simple":
-                # SimpleSatDINOEdgeModel: only needs satdino_fmap, coords, edges, geom
-                assert satdino_fmap is not None, "simple model requires satdino_fmap"
-                pred = model(satdino_fmap, coords, src, dst, edge_geom)
+            if getattr(args, "lambda_seg", 0.0) <= 0:
+                raise RuntimeError("Cost-map only training requires lambda_seg>0.")
+            if xy_img is None or xy_img.size(1) < 2:
+                raise RuntimeError("lambda_seg>0 requires env to provide basemap in xy_img[:,1]. "
+                                   "Set env_params use_basemap=True and in_channels=2.")
+            assert satdino_fmap is not None, "cost-map training requires satdino_fmap (use --satdino_only 1)"
+
+            basemap = xy_img[:, 1:2].float()  # (B,1,128,128) in [0,1]
+            out = model(satdino_fmap)
+            seg_logits = out.get('seg_logits', None)
+            if seg_logits is None:
+                raise RuntimeError("Model did not return seg_logits.")
+            if tuple(seg_logits.shape[-2:]) != tuple(basemap.shape[-2:]):
+                gt = F.interpolate(basemap, size=seg_logits.shape[-2:], mode='area')
             else:
-                # ROIPatchPretrainModel: needs xy_img, topk_indices, etc.
-                # Precompute Top-K visible nearest nodes (avoid redundant computation in model)
-                topk_indices, topk_valid_mask = find_topk_visible_nearest(
-                    coords,
-                    k=args.topk_visible,
-                    roi_size=args.roi_size,
-                    img_size=args.img_size,
-                )
-                pred = model(xy_img, coords, src, dst, edge_geom, topk_indices, topk_valid_mask,
-                             satdino_fmap=satdino_fmap)
-            
-            # Get target log-detour for edges
-            target = gather_edge_values(log_detour, src, dst)  # (B, E)
-            
-            # Get edge distances for ranking loss (if enabled)
-            eu_edges = gather_edge_values(eu, src, dst)  # (B, E)
-            gt_dist_edges = gather_edge_values(dist_mat, src, dst)  # (B, E)
-            
-            # Build confusing pairs for pairwise metric learning (if enabled)
-            pairwise_pairs = None
-            if args.pairwise_loss_weight > 0:
-                pairwise_pairs = build_confusing_pairs_vectorized(
-                    src, eu_edges, gt_dist_edges, edge_valid,
-                    eu_epsilon=args.pairwise_epsilon,
-                    gt_delta=args.pairwise_delta,
-                    easy_ratio=args.pairwise_easy_ratio,
-                    easy_gt_delta=args.pairwise_easy_delta,
-                )
-                # Debug: log number of pairs periodically
-                if batch_idx == 0:
-                    num_pairs = pairwise_pairs.size(0) if pairwise_pairs is not None else 0
-                    logger.info(f"[E{epoch:03d}] Pairwise pairs: {num_pairs} (batch_size={args.batch_size})")
-            
-            # Compute loss with component breakdown
-            loss_dict = roi_mem_loss(
-                pred, target, edge_valid, 
-                num_bins=args.num_bins,
-                lambda_reg=args.lambda_reg,
-                lambda_cls=args.lambda_cls,
-                eu_edges=eu_edges,
-                gt_dist_edges=gt_dist_edges,
-                src=src,
-                dst=dst,
-                num_nodes=current_problem_size,
-                ranking_loss_weight=args.ranking_loss_weight,
-                ranking_temperature=args.ranking_temperature,
-                pairwise_loss_weight=args.pairwise_loss_weight,
-                pairwise_pairs=pairwise_pairs,
-                pairwise_margin=args.pairwise_margin,
-                return_components=True,
-            )
-            
-            loss = loss_dict['total']
+                gt = basemap
+            gt_cost = 1.0 - gt
+            loss_seg = F.binary_cross_entropy_with_logits(seg_logits, gt_cost)
+            loss = args.lambda_seg * loss_seg
             
             # =======================================================
             # Feature-level VICReg Consistency Loss
@@ -474,19 +310,8 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             # - Covariance: Different dimensions should be decorrelated
             loss_cons = torch.tensor(0.0, device=device)
             cons_details = {'inv': 0.0, 'var': 0.0, 'cov': 0.0}
-            if args.lambda_cons > 0 and args.model_type == "simple":
-                # Only supported for simple model (SimpleSatDINOEdgeModel)
-                # which has get_node_embeddings method
-                loss_cons, cons_details = calc_consistency_loss(
-                    model=model,
-                    satdino_fmap=satdino_fmap,
-                    coords=coords,
-                    lambda_inv=args.vicreg_lambda_inv,
-                    lambda_var=args.vicreg_lambda_var,
-                    lambda_cov=args.vicreg_lambda_cov,
-                    var_threshold=args.vicreg_var_threshold,
-                )
-                loss = loss + args.lambda_cons * loss_cons
+            if args.lambda_cons > 0:
+                raise RuntimeError("Cost-map only training does not support edge-level VICReg (lambda_cons). Set --lambda_cons 0.")
             
             # =======================================================
             # FMoW Feature-level VICReg Consistency Loss
@@ -495,30 +320,8 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             # feature generalization with VICReg on unseen image types.
             loss_fmow = torch.tensor(0.0, device=device)
             fmow_details = {'inv': 0.0, 'var': 0.0, 'cov': 0.0}
-            if fmow_loader is not None and args.lambda_fmow > 0 and args.model_type == "simple":
-                loss_fmow, fmow_details = calc_fmow_consistency_loss(
-                    model=model,
-                    fmow_loader=fmow_loader,
-                    batch_size=args.fmow_batch_size,
-                    problem_size=current_problem_size,
-                    device=device,
-                    lambda_inv=args.vicreg_lambda_inv,
-                    lambda_var=args.vicreg_lambda_var,
-                    lambda_cov=args.vicreg_lambda_cov,
-                    var_threshold=args.vicreg_var_threshold,
-                )
-                loss = loss + args.lambda_fmow * loss_fmow
-            
-            # DDP optimization: Add dummy loss to ensure bin_head parameters participate
-            # in the computation graph even when lambda_cls=0, allowing find_unused_parameters=False
-            if args.lambda_cls == 0.0 and is_ddp:
-                model_raw = model.module if hasattr(model, 'module') else model
-                # Handle compiled model: _orig_mod contains the actual DDP module
-                if hasattr(model_raw, '_orig_mod'):
-                    model_raw = model_raw._orig_mod.module if hasattr(model_raw._orig_mod, 'module') else model_raw._orig_mod
-                if hasattr(model_raw, 'edge_head') and hasattr(model_raw.edge_head, 'bin_head') and model_raw.edge_head.bin_head is not None:
-                    dummy = sum(p.sum() for p in model_raw.edge_head.bin_head.parameters()) * 0.0
-                    loss = loss + dummy
+            if fmow_loader is not None and args.lambda_fmow > 0:
+                raise RuntimeError("Cost-map only training does not support FMoW edge consistency (lambda_fmow). Set --lambda_fmow 0.")
         
         # AMP: use scaler for backward pass if enabled
         optimizer.zero_grad(set_to_none=True)
@@ -535,12 +338,9 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         
         # Accumulate loss components
         total_loss += loss.item()
-        total_loss_reg += loss_dict['reg'].item()
-        total_loss_cls += loss_dict['cls'].item()
-        total_loss_rank += loss_dict['rank'].item()
-        total_loss_pairwise += loss_dict['pairwise'].item()
         total_loss_cons += loss_cons.item() if isinstance(loss_cons, torch.Tensor) else loss_cons
         total_loss_fmow += loss_fmow.item() if isinstance(loss_fmow, torch.Tensor) else loss_fmow
+        total_loss_seg += loss_seg.item() if isinstance(loss_seg, torch.Tensor) else loss_seg
         n += 1
         
         if batch_idx % 20 == 0:
@@ -559,12 +359,13 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
     
     return {
         'loss': total_loss / max(n, 1),
-        'loss_reg': total_loss_reg / max(n, 1),
-        'loss_cls': total_loss_cls / max(n, 1),
-        'loss_rank': total_loss_rank / max(n, 1),
-        'loss_pairwise': total_loss_pairwise / max(n, 1),
+        'loss_reg': 0.0,
+        'loss_cls': 0.0,
+        'loss_rank': total_loss / max(n, 1),
+        'loss_pairwise': 0.0,
         'loss_cons': total_loss_cons / max(n, 1),
         'loss_fmow': total_loss_fmow / max(n, 1),
+        'seg_loss': total_loss_seg / max(n, 1),
     }
 
 
@@ -610,55 +411,33 @@ def main():
     # Image/ROI parameters
     parser.add_argument("--img_size", type=int, default=128, help="Full image size")
     parser.add_argument("--roi_size", type=int, default=64, help="ROI window size per node")
-    parser.add_argument("--patch_size", type=int, default=16, help="Patch size for embedding")
-    parser.add_argument("--in_channels", type=int, default=2, help="Input channels (2: point + basemap)")
-    parser.add_argument("--use_point_channel", action="store_true", default=True, help="Include point channel (channel 0)")
-    
-    # Model architecture
+    # Kept for TSPEnv image tensor construction (even when satdino_only=1)
+    parser.add_argument("--patch_size", type=int, default=16, help="Patch size for env image tokenization")
+    parser.add_argument("--max_edges_per_sample", type=int, default=300, help="Max edges to sample per sample")
+
+    # Model (compare)
     parser.add_argument("--embedding_dim", type=int, default=128)
-    parser.add_argument("--num_img_layers", type=int, default=3)
-    parser.add_argument("--num_graph_layers", type=int, default=3)
-    parser.add_argument("--num_fusion_layers", type=int, default=2)
-    parser.add_argument("--num_heads", type=int, default=8)
     parser.add_argument("--dropout", type=float, default=0.1)
-    parser.add_argument("--topk_visible", type=int, default=20, help="Max visible nodes for fusion")
-    
-    # Edge prediction
-    parser.add_argument("--num_bins", type=int, default=16, help="Number of bins for classification")
-    parser.add_argument("--max_edges_per_sample", type=int, default=100, help="Max edges to sample per sample")
-    
-    # Loss weights
-    parser.add_argument("--lambda_reg", type=float, default=1.0,
-                        help="Weight for regression loss (Smooth L1)")
-    parser.add_argument("--lambda_cls", type=float, default=1.0,
-                        help="Weight for classification loss (Cross Entropy)")
-    
-    # Ranking loss (ListNet)
-    parser.add_argument("--ranking_loss_weight", type=float, default=0.0, 
-                        help="Weight for ListNet ranking loss (0 = disabled)")
-    parser.add_argument("--ranking_temperature", type=float, default=0.1,
-                        help="Temperature for ListNet softmax (smaller = sharper)")
-    
-    # Pairwise Metric Learning
-    parser.add_argument("--pairwise_loss_weight", type=float, default=0.0,
-                        help="Weight for Pairwise Margin Ranking Loss (0 = disabled)")
-    parser.add_argument("--pairwise_margin", type=float, default=0.1,
-                        help="Margin for pairwise ranking loss")
+    parser.add_argument("--use_instance_norm", type=int, default=1, help="Instance norm on SatDINO fmap (0/1)")
+    parser.add_argument("--pairwise_num_pairs", type=int, default=50,
+                        help="Number of edge pairs to sample per batch element")
     parser.add_argument("--pairwise_epsilon", type=float, default=0.05,
-                        help="Threshold for similar Euclidean distance (hard pairs: |eu_i - eu_j| < epsilon)")
-    parser.add_argument("--pairwise_delta", type=float, default=0.2,
-                        help="Threshold for different GT distance (hard pairs: |gt_i - gt_j| > delta)")
-    parser.add_argument("--pairwise_easy_ratio", type=float, default=0.0,
-                        help="Ratio of easy pairs relative to hard pairs (0 = disabled, 0.25 = 25% easy pairs)")
-    parser.add_argument("--pairwise_easy_delta", type=float, default=0.3,
-                        help="GT difference threshold for easy pairs")
+                        help="Threshold for similar Euclidean distance (|eu_i - eu_j| < epsilon)")
+    parser.add_argument("--min_detour_diff", type=float, default=0.05,
+                        help="Minimum |log_detour_i - log_detour_j| for a valid pair")
+
+    # Auxiliary dense supervision (cost map; supervised at planning resolution)
+    parser.add_argument("--lambda_seg", type=float, default=0.0,
+                        help="Weight for auxiliary cost-map BCE loss (0 = disabled). "
+                             "GT comes from basemap channel (prefer roadnet_*.png, fallback mask_prob_*.tif).")
     
     # Feature-level VICReg Consistency Loss (for better generalization to unseen maps)
     parser.add_argument("--lambda_cons", type=float, default=0.0,
                         help="Weight for feature-level VICReg consistency loss (0 = disabled, 0.5-1.0 recommended). "
                              "This loss enforces rotation-invariant visual feature learning using VICReg. "
-                             "Works on node_embeddings (pure visual features) to prevent geometric shortcuts. "
-                             "Only works with model_type='simple'.")
+                             "Works on pure visual embeddings to prevent geometric shortcuts. "
+                             "For model_type='simple' it uses node_embeddings; for model_type='compare' it uses "
+                             "edge/path embeddings (edge-level VICReg).")
     
     # VICReg hyperparameters (shared by both consistency losses)
     parser.add_argument("--vicreg_lambda_inv", type=float, default=1.0,
@@ -667,7 +446,7 @@ def main():
     parser.add_argument("--vicreg_lambda_var", type=float, default=1.0,
                         help="VICReg variance loss weight (default: 1.0). "
                              "Prevents embedding dimensions from collapsing to constant.")
-    parser.add_argument("--vicreg_lambda_cov", type=float, default=0.04,
+    parser.add_argument("--vicreg_lambda_cov", type=float, default=0.1,
                         help="VICReg covariance loss weight (default: 0.04). "
                              "Decorrelates embedding dimensions to prevent redundancy.")
     parser.add_argument("--vicreg_var_threshold", type=float, default=1.0,
@@ -686,49 +465,21 @@ def main():
     parser.add_argument("--fmow_cache_memory", type=int, default=0,
                         help="Cache FMoW feature maps in memory (0=disabled, 1=enabled)")
     
-    # SatDINO Feature Integration
+    # SatDINO Feature Integration (compare uses SatDINO fmap only)
+    # Keep --use_satdino for backward compatibility (compare will auto-enable satdino_only anyway).
     parser.add_argument("--use_satdino", type=int, default=0,
-                        help="Use SatDINO features for semantic enrichment (0=disabled, 1=enabled)")
+                        help="(Deprecated) kept for compatibility; compare pretraining uses satdino_fmap only")
     parser.add_argument("--satdino_only", type=int, default=0,
                         help="Use ONLY SatDINO features, ignore basemap (0=disabled, 1=enabled)")
     parser.add_argument("--satdino_dim", type=int, default=384,
                         help="SatDINO feature dimension (384 for vit_small)")
-    
-    # Model type selection
-    parser.add_argument("--model_type", type=str, default="full",
-                        choices=["full", "simple"],
-                        help="Model type: 'full' for ROIPatchPretrainModel (with graph encoder + fusion), "
-                             "'simple' for SimpleSatDINOEdgeModel (ROI self-attention only)")
-    parser.add_argument("--num_attn_layers", type=int, default=2,
-                        help="Number of self-attention layers for simple model (default: 2)")
     parser.add_argument("--fmap_size", type=int, default=14,
                         help="SatDINO feature map spatial size (default: 14)")
-    parser.add_argument("--roi_grid_size", type=int, default=7,
-                        help="ROI sampling grid size (default: 7 to match ~7x7 coverage in 14x14 fmap). "
-                             "This determines how many points are sampled per ROI dimension.")
     
-    # Directional Edge Head (preserves spatial structure via cross-attention)
-    parser.add_argument("--use_directional_head", type=int, default=0,
-                        help="Use DirectionalEdgeHead instead of mean pooling (0=disabled, 1=enabled). "
-                             "DirectionalEdgeHead uses edge direction as query to attend to relevant patches, "
-                             "preserving spatial structure information.")
-    parser.add_argument("--directional_num_heads", type=int, default=4,
-                        help="Number of attention heads for DirectionalEdgeHead (default: 4)")
-    
-    # Anti-overfitting: Instance Normalization and Feature Dropout
-    parser.add_argument("--use_instance_norm", type=int, default=1,
-                        help="Apply instance normalization on SatDINO features to remove global style "
-                             "(0=disabled, 1=enabled). This helps prevent map fingerprint learning.")
-    parser.add_argument("--feature_dropout", type=float, default=0.4,
-                        help="Dropout rate for input features (0.0 to disable, 0.3-0.5 recommended). "
-                             "High dropout prevents model from relying on fingerprint dimensions.")
-    parser.add_argument("--feature_mode", type=str, default='full',
-                        choices=['full', 'relative', 'diff_only', 'symmetric'],
-                        help="Feature combination mode for DirectionalEdgeHead (default: full). "
-                             "'full': [hi, hj, |hi-hj|, geom] - original, may overfit. "
-                             "'relative': [hi-hj, hi+hj, geom] - only relative relations, better generalization. "
-                             "'diff_only': [|hi-hj|, geom] - simplest, may lose direction info. "
-                             "'symmetric': [|hi-hj|, hi+hj, hi*hj, geom] - rich but no absolute values.")
+    # Model type (locked to compare)
+    parser.add_argument("--model_type", type=str, default="compare",
+                        choices=["compare"],
+                        help="Only 'compare' is supported in this cleaned script")
     
     # DDP
     parser.add_argument("--distributed", type=int, default=0)
@@ -745,13 +496,10 @@ def main():
         args.val_batches = 10
         args.batch_size = min(args.batch_size, 16)
     
-    # Validate model_type requirements
-    if args.model_type == "simple":
-        # Simple model requires SatDINO features
-        if not (args.use_satdino or args.satdino_only):
-            # Auto-enable satdino_only for simple model
-            args.satdino_only = 1
-            print(f"[INFO] Auto-enabled satdino_only=1 for simple model")
+    # Compare pretraining requires satdino_only
+    if not args.satdino_only:
+        args.satdino_only = 1
+        print("[INFO] Auto-enabled satdino_only=1 for compare pretraining")
     
     # Setup DDP
     is_ddp = False
@@ -906,14 +654,15 @@ def main():
     
     # Environment
     # Enable use_precomputed_satdino when use_satdino is set, so env loads satdino_fmap
-    # When satdino_only=1, we don't need basemap at all (skip loading for efficiency)
-    need_basemap = not bool(args.satdino_only)
-    
+    # Basemap is needed only for auxiliary supervision (lambda_seg>0).
+    # When satdino_only=1, we can skip basemap unless lambda_seg is enabled.
+    need_basemap = (not bool(args.satdino_only)) or (getattr(args, "lambda_seg", 0.0) > 0)
+
     env_params = {
         'problem_size': args.problem_size,
         'pomo_size': 1,
         'num_objectives': 1,
-        'in_channels': args.in_channels if need_basemap else 1,  # Only 1 channel needed for point image when no basemap
+        'in_channels': 2 if need_basemap else 1,  # channel0 points, channel1 basemap when enabled
         'img_size': args.img_size,
         'patch_size': args.patch_size,
         'use_basemap': need_basemap,
@@ -921,7 +670,7 @@ def main():
         'basemap_channel_start': 1,
         'local_roi_in_fusion': True,
         'local_roi_as_img_tokens': True,
-        'local_use_point_channel': args.use_point_channel,  # Must match model's use_point_channel
+        'local_use_point_channel': True,
         'use_edge_bias': False,
         'use_corridor': False,
         'multimodal': need_basemap,
@@ -936,61 +685,13 @@ def main():
     elif args.use_satdino:
         logger.info(f"SatDINO fusion mode: fusing basemap + SatDINO features (dim={args.satdino_dim})")
     
-    # Model selection
-    if args.model_type == "simple":
-        # Simplified model: ROI self-attention only, no graph encoder/fusion
-        head_type = "DirectionalEdgeHead" if args.use_directional_head else "SimpleEdgeHead"
-        feature_info = f", feature_mode={args.feature_mode}" if args.use_directional_head else ""
-        logger.info(f"Using SimpleSatDINOEdgeModel (ROI self-attention only, {head_type}{feature_info})")
-        logger.info(f"Anti-overfitting: instance_norm={args.use_instance_norm}, feature_dropout={args.feature_dropout}")
-        logger.info(f"ROI grid size: {args.roi_grid_size}x{args.roi_grid_size} = {args.roi_grid_size**2} patches per node")
-        model = SimpleSatDINOEdgeModel(
-            satdino_dim=args.satdino_dim,
-            fmap_size=args.fmap_size,
-            img_size=args.img_size,
-            roi_grid_size=args.roi_grid_size,  # 7 to match ~7x7 ROI coverage in 14x14 fmap
-            embedding_dim=args.embedding_dim,
-            num_attn_layers=args.num_attn_layers,
-            num_heads=args.num_heads,
-            dropout=args.dropout,
-            geom_dim=5,
-            num_bins=args.num_bins,
-            # Directional edge head
-            use_directional_head=bool(args.use_directional_head),
-            directional_num_heads=args.directional_num_heads,
-            feature_mode=args.feature_mode,  # Control feature combination for generalization
-            # Anti-overfitting
-            use_instance_norm=bool(args.use_instance_norm),
-            feature_dropout=args.feature_dropout,
-        ).to(device)
-    else:
-        # Full model: ROIPatchPretrainModel with graph encoder + fusion
-        head_type = "DirectionalEdgeHead" if args.use_directional_head else "ROIEdgeHead"
-        logger.info(f"Using ROIPatchPretrainModel (full architecture, {head_type})")
-        model = ROIPatchPretrainModel(
-            img_size=args.img_size,
-            roi_size=args.roi_size,
-            patch_size=args.patch_size,
-            in_channels=args.in_channels,
-            use_point_channel=args.use_point_channel,
-            basemap_channel_start=1,
-            embedding_dim=args.embedding_dim,
-            num_img_layers=args.num_img_layers,
-            num_graph_layers=args.num_graph_layers,
-            num_fusion_layers=args.num_fusion_layers,
-            num_heads=args.num_heads,
-            dropout=args.dropout,
-            topk_visible=args.topk_visible,
-            geom_dim=5,
-            num_bins=args.num_bins,
-            # SatDINO feature integration
-            use_satdino=bool(args.use_satdino),
-            satdino_dim=args.satdino_dim,
-            satdino_only=bool(args.satdino_only),
-            # Directional edge head
-            use_directional_head=bool(args.use_directional_head),
-            directional_num_heads=args.directional_num_heads,
-        ).to(device)
+    # Model: cost-map only
+    logger.info("Using SatDinoCostMapModel (Cost-map only)")
+    model = SatDinoCostMapModel(
+        satdino_dim=args.satdino_dim,
+        use_instance_norm=bool(args.use_instance_norm),
+        seg_out_size=args.img_size,
+    ).to(device)
     
     if is_ddp:
         # find_unused_parameters=False for better performance

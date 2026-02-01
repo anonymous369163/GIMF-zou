@@ -59,6 +59,14 @@ class TrainingLogger:
             self.tb_writer.add_scalar('Train/Loss_Rank', metrics.get('loss_rank', 0), epoch)
             self.tb_writer.add_scalar('Train/Loss_Pairwise', metrics.get('loss_pairwise', 0), epoch)
             self.tb_writer.add_scalar('Train/Loss_Cons', metrics.get('loss_cons', 0), epoch)
+            if 'seg_loss' in metrics:
+                self.tb_writer.add_scalar('Train/Loss_Seg', metrics.get('seg_loss', 0), epoch)
+
+            # Pairwise classification accuracy (compare/contrastive)
+            if 'compare_accuracy' in metrics:
+                self.tb_writer.add_scalar('Train/Compare_Accuracy', metrics['compare_accuracy'], epoch)
+            if 'compare_pairs' in metrics:
+                self.tb_writer.add_scalar('Train/Compare_NumPairs', metrics['compare_pairs'], epoch)
             
         except Exception as e:
             self.logger.warning(f"Failed to log training metrics to TensorBoard: {e}")
@@ -88,6 +96,8 @@ class TrainingLogger:
                 self.tb_writer.add_scalar(f'{prefix}/Loss_Rank', metrics['loss_rank'], epoch)
             if 'loss_pairwise' in metrics:
                 self.tb_writer.add_scalar(f'{prefix}/Loss_Pairwise', metrics['loss_pairwise'], epoch)
+            if 'seg_loss' in metrics:
+                self.tb_writer.add_scalar(f'{prefix}/Loss_Seg', metrics['seg_loss'], epoch)
             
             # Ranking metrics: Model vs Euclidean comparison
             if 'spearman_model' in metrics:
@@ -98,6 +108,12 @@ class TrainingLogger:
                 self.tb_writer.add_scalar(f'{prefix}/TopK5_Model', metrics['topk5_model'], epoch)
             if 'topk5_euclidean' in metrics:
                 self.tb_writer.add_scalar(f'{prefix}/TopK5_Euclidean', metrics['topk5_euclidean'], epoch)
+
+            # Pairwise classification accuracy (compare/contrastive)
+            if 'compare_accuracy' in metrics:
+                self.tb_writer.add_scalar(f'{prefix}/Compare_Accuracy', metrics['compare_accuracy'], epoch)
+            if 'compare_pairs' in metrics:
+                self.tb_writer.add_scalar(f'{prefix}/Compare_NumPairs', metrics['compare_pairs'], epoch)
             
         except Exception as e:
             self.logger.warning(f"Failed to log validation metrics to TensorBoard: {e}")

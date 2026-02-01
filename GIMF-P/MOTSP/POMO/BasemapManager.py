@@ -45,10 +45,10 @@ class BasemapManager:
         filename = os.path.basename(basemap_path)
         name_without_ext = os.path.splitext(filename)[0]
 
-        if name_without_ext.startswith('basemap_'):
-            return name_without_ext.replace('basemap_', '')
-        else:
-            return name_without_ext
+        for prefix in ('basemap_', 'mask_prob_', 'roadnet_'):
+            if name_without_ext.startswith(prefix):
+                return name_without_ext.replace(prefix, '', 1)
+        return name_without_ext
 
     def _get_cache_path(self, map_id, resolution):
         """
@@ -80,6 +80,25 @@ class BasemapManager:
         print(f"Loading original basemap from: {basemap_path}")
         img = Image.open(basemap_path)
         basemap_array = np.array(img, dtype=np.float32)
+
+        # Ensure 2D (H, W). Some sources (e.g., roadnet_*.png) can be RGB/RGBA.
+        # We convert to a single-channel intensity map while preserving bright road pixels.
+        if basemap_array.ndim == 3:
+            # Use max over RGB channels (ignore alpha if present).
+            if basemap_array.shape[-1] >= 3:
+                basemap_array = basemap_array[..., :3].max(axis=-1)
+            else:
+                basemap_array = basemap_array[..., 0]
+
+        # Normalize to [0, 1].
+        # - roadnet_*.png is typically uint8 in [0, 255]
+        # - mask_prob_*.tif is typically already in [0, 1]
+        max_val = float(basemap_array.max()) if basemap_array.size else 0.0
+        if max_val > 1.0:
+            # Prefer 255 scaling for uint8-style masks; fallback to max if needed.
+            scale = 255.0 if max_val <= 255.0 else max_val
+            basemap_array = basemap_array / max(scale, 1.0)
+        basemap_array = np.clip(basemap_array, 0.0, 1.0)
         
         print(f"  Original size: {basemap_array.shape}")
         print(f"  Value range: [{basemap_array.min():.4f}, {basemap_array.max():.4f}]")
