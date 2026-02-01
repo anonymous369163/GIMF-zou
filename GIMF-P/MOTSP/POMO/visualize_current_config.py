@@ -1305,6 +1305,250 @@ Advantages:
     return save_path
 
 
+def visualize_14x14_patch_division(basemap_path, img_size=224, patch_size=16, num_patches_per_side=14):
+    """
+    Visualize how a large image is divided into 14x14 = 196 patches.
+    This is the standard ViT configuration (224x224 image -> 14x14 patches of 16x16).
+    
+    Args:
+        basemap_path: path to basemap image
+        img_size: image size (default 224 for standard ViT)
+        patch_size: size of each patch (default 16)
+        num_patches_per_side: number of patches per side (default 14)
+    """
+    # Load basemap at target resolution
+    basemap = load_basemap(basemap_path, img_size)
+    
+    # Handle multi-channel basemap
+    if len(basemap.shape) == 3:
+        basemap = basemap.mean(axis=-1) if basemap.shape[-1] <= 4 else basemap[..., 0]
+    
+    # Calculate actual values
+    actual_patch_size = img_size // num_patches_per_side
+    total_patches = num_patches_per_side * num_patches_per_side
+    
+    # Create figure
+    fig = plt.figure(figsize=(24, 16))
+    
+    # ============================================
+    # Panel 1: Original image
+    # ============================================
+    ax1 = fig.add_subplot(2, 3, 1)
+    ax1.imshow(basemap, cmap='gray', vmin=0, vmax=1)
+    ax1.set_title(f'Original Image\n{img_size}x{img_size} pixels', fontsize=12, fontweight='bold')
+    ax1.set_xlabel('Width (pixels)')
+    ax1.set_ylabel('Height (pixels)')
+    
+    # ============================================
+    # Panel 2: Image with patch grid overlay
+    # ============================================
+    ax2 = fig.add_subplot(2, 3, 2)
+    ax2.imshow(basemap, cmap='gray', vmin=0, vmax=1)
+    
+    # Draw patch grid
+    for i in range(num_patches_per_side + 1):
+        pos = i * actual_patch_size
+        ax2.axhline(y=pos - 0.5, color='red', linewidth=1.5, alpha=0.8)
+        ax2.axvline(x=pos - 0.5, color='red', linewidth=1.5, alpha=0.8)
+    
+    ax2.set_title(f'Patch Division\n{num_patches_per_side}x{num_patches_per_side} = {total_patches} patches', 
+                  fontsize=12, fontweight='bold')
+    ax2.set_xlabel('Width (pixels)')
+    ax2.set_ylabel('Height (pixels)')
+    
+    # ============================================
+    # Panel 3: Numbered patches (first few rows)
+    # ============================================
+    ax3 = fig.add_subplot(2, 3, 3)
+    ax3.imshow(basemap, cmap='gray', vmin=0, vmax=1)
+    
+    # Draw patch grid and number each patch
+    for i in range(num_patches_per_side + 1):
+        pos = i * actual_patch_size
+        ax3.axhline(y=pos - 0.5, color='yellow', linewidth=1.0, alpha=0.7)
+        ax3.axvline(x=pos - 0.5, color='yellow', linewidth=1.0, alpha=0.7)
+    
+    # Add patch numbers (show only first 4x4 to avoid clutter)
+    show_rows = min(4, num_patches_per_side)
+    show_cols = min(4, num_patches_per_side)
+    for row in range(show_rows):
+        for col in range(show_cols):
+            patch_idx = row * num_patches_per_side + col
+            center_y = row * actual_patch_size + actual_patch_size // 2
+            center_x = col * actual_patch_size + actual_patch_size // 2
+            ax3.text(center_x, center_y, str(patch_idx), 
+                    color='red', fontsize=8, fontweight='bold',
+                    ha='center', va='center',
+                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.7))
+    
+    # Add "..." to indicate more patches
+    if num_patches_per_side > 4:
+        ax3.text(img_size * 0.7, img_size * 0.7, '...', 
+                color='red', fontsize=16, fontweight='bold',
+                ha='center', va='center')
+    
+    ax3.set_title(f'Patch Indices\n(showing first {show_rows}x{show_cols})', 
+                  fontsize=12, fontweight='bold')
+    ax3.set_xlabel('Width (pixels)')
+    ax3.set_ylabel('Height (pixels)')
+    
+    # ============================================
+    # Panel 4: Sample individual patches
+    # ============================================
+    ax4 = fig.add_subplot(2, 3, 4)
+    
+    # Create a grid showing sample patches
+    sample_positions = [
+        (0, 0, 'Top-left'),
+        (0, num_patches_per_side-1, 'Top-right'),
+        (num_patches_per_side//2, num_patches_per_side//2, 'Center'),
+        (num_patches_per_side-1, 0, 'Bottom-left'),
+        (num_patches_per_side-1, num_patches_per_side-1, 'Bottom-right'),
+    ]
+    
+    # Create a composite image showing these patches
+    composite_size = actual_patch_size * 2  # 2x spacing for visualization
+    composite = np.ones((composite_size * 2 + actual_patch_size, composite_size * 3 + actual_patch_size * 2)) * 0.5
+    
+    # Extract and place patches
+    patch_positions_in_composite = [
+        (0, 0),  # Top-left
+        (0, composite_size + actual_patch_size),  # Top-right  
+        (composite_size, composite_size // 2 + actual_patch_size // 2),  # Center
+        (composite_size + actual_patch_size, 0),  # Bottom-left
+        (composite_size + actual_patch_size, composite_size + actual_patch_size),  # Bottom-right
+    ]
+    
+    # Show as subplot grid instead
+    ax4.axis('off')
+    
+    # Create small subplots for sample patches
+    for idx, (row, col, label) in enumerate(sample_positions[:5]):
+        # Extract patch
+        row_start = row * actual_patch_size
+        row_end = row_start + actual_patch_size
+        col_start = col * actual_patch_size
+        col_end = col_start + actual_patch_size
+        patch = basemap[row_start:row_end, col_start:col_end]
+        
+        # Create small inset axes
+        inset_size = 0.15
+        inset_x = 0.05 + (idx % 3) * 0.32
+        inset_y = 0.55 - (idx // 3) * 0.5
+        inset_ax = ax4.inset_axes([inset_x, inset_y, inset_size, inset_size * 1.5])
+        inset_ax.imshow(patch, cmap='gray', vmin=0, vmax=1)
+        inset_ax.set_title(f'{label}\n[{row},{col}]', fontsize=7)
+        inset_ax.axis('off')
+    
+    ax4.set_title('Sample Patches', fontsize=12, fontweight='bold')
+    
+    # ============================================
+    # Panel 5: Statistics and explanation
+    # ============================================
+    ax5 = fig.add_subplot(2, 3, 5)
+    ax5.axis('off')
+    
+    stats_text = f"""Patch Division Configuration
+================================
+
+Image Size:
+  {img_size} x {img_size} pixels
+  = {img_size**2:,} total pixels
+
+Patch Grid:
+  {num_patches_per_side} x {num_patches_per_side} patches
+  = {total_patches} patches total
+
+Each Patch:
+  {actual_patch_size} x {actual_patch_size} pixels
+  = {actual_patch_size**2} pixels/patch
+
+Coverage:
+  Each patch covers {100/num_patches_per_side:.2f}% of edge
+  Each patch covers {100/total_patches:.3f}% of area
+
+This is the standard ViT configuration:
+  - 224x224 image
+  - 14x14 patch grid
+  - 16x16 pixels per patch
+  - 196 patch tokens
+
+Patch indices (flattened):
+  Row 0: 0, 1, 2, ..., {num_patches_per_side-1}
+  Row 1: {num_patches_per_side}, {num_patches_per_side+1}, ..., {2*num_patches_per_side-1}
+  ...
+  Row {num_patches_per_side-1}: {(num_patches_per_side-1)*num_patches_per_side}, ..., {total_patches-1}
+"""
+    ax5.text(0.0, 0.98, stats_text, transform=ax5.transAxes, fontsize=10,
+             verticalalignment='top', fontfamily='monospace',
+             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    ax5.set_title('Configuration Details', fontsize=12, fontweight='bold')
+    
+    # ============================================
+    # Panel 6: Visual patch map
+    # ============================================
+    ax6 = fig.add_subplot(2, 3, 6)
+    
+    # Create a colorful patch map
+    patch_map = np.zeros((img_size, img_size, 3))
+    colors = plt.cm.viridis(np.linspace(0, 1, total_patches))
+    
+    for row in range(num_patches_per_side):
+        for col in range(num_patches_per_side):
+            patch_idx = row * num_patches_per_side + col
+            row_start = row * actual_patch_size
+            row_end = row_start + actual_patch_size
+            col_start = col * actual_patch_size
+            col_end = col_start + actual_patch_size
+            patch_map[row_start:row_end, col_start:col_end, :3] = colors[patch_idx][:3]
+    
+    ax6.imshow(patch_map)
+    
+    # Draw grid lines
+    for i in range(num_patches_per_side + 1):
+        pos = i * actual_patch_size
+        ax6.axhline(y=pos - 0.5, color='white', linewidth=0.5, alpha=0.5)
+        ax6.axvline(x=pos - 0.5, color='white', linewidth=0.5, alpha=0.5)
+    
+    ax6.set_title(f'Patch Index Map\n(color = patch index)', fontsize=12, fontweight='bold')
+    ax6.set_xlabel('Width (pixels)')
+    ax6.set_ylabel('Height (pixels)')
+    
+    # Add colorbar
+    sm = plt.cm.ScalarMappable(cmap='viridis', norm=plt.Normalize(vmin=0, vmax=total_patches-1))
+    sm.set_array([])
+    cbar = plt.colorbar(sm, ax=ax6, label='Patch Index')
+    
+    plt.suptitle(f'Image Divided into {num_patches_per_side}x{num_patches_per_side} = {total_patches} Patches\n'
+                 f'(Image: {img_size}x{img_size}, Patch: {actual_patch_size}x{actual_patch_size})',
+                 fontsize=14, fontweight='bold', y=0.98)
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    
+    output_dir = os.path.dirname(os.path.abspath(__file__))
+    save_path = os.path.join(output_dir, f'patch_division_{num_patches_per_side}x{num_patches_per_side}.png')
+    plt.savefig(save_path, dpi=150, bbox_inches='tight', facecolor='white')
+    print(f"Saved visualization to: {save_path}")
+    
+    plt.close()
+    
+    # Print summary
+    print(f"\n" + "="*60)
+    print(f"Patch Division Summary ({num_patches_per_side}x{num_patches_per_side})")
+    print("="*60)
+    print(f"  Image size:           {img_size}x{img_size} pixels")
+    print(f"  Patch grid:           {num_patches_per_side}x{num_patches_per_side}")
+    print(f"  Total patches:        {total_patches}")
+    print(f"  Patch size:           {actual_patch_size}x{actual_patch_size} pixels")
+    print(f"  Pixels per patch:     {actual_patch_size**2}")
+    print(f"\nPatch index layout:")
+    print(f"  [0]   [1]   [2]   ... [{num_patches_per_side-1}]")
+    print(f"  [{num_patches_per_side}]  [{num_patches_per_side+1}]  [{num_patches_per_side+2}]  ... [{2*num_patches_per_side-1}]")
+    print(f"  ...")
+    print(f"  [{(num_patches_per_side-1)*num_patches_per_side}] [{(num_patches_per_side-1)*num_patches_per_side+1}] ... [{total_patches-1}]")
+    
+    return save_path
+
+
 def main():
     # Find a sample basemap
     dataset_root = '../../../MMDataset/Gen_dataset_V1/Gen_dataset'
@@ -1381,6 +1625,19 @@ def main():
     print(f"  ")
     print(f"  Coverage per node:    {(roi_k/img_size)*100:.1f}% of image edge")
     print(f"  Image clarity:        HIGH (128x128 resolution)")
+    
+    # Also visualize 14x14 patch division
+    print("\n" + "="*60)
+    print("Visualizing 14x14 Patch Division...")
+    print("="*60)
+    
+    # Standard ViT config: 224x224 -> 14x14 patches of 16x16
+    visualize_14x14_patch_division(
+        basemap_path=basemap_path,
+        img_size=224,
+        patch_size=16,
+        num_patches_per_side=14
+    )
 
 
 if __name__ == '__main__':

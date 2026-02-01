@@ -58,44 +58,46 @@ class TrainingLogger:
             self.tb_writer.add_scalar('Train/Loss_Cls', metrics.get('loss_cls', 0), epoch)
             self.tb_writer.add_scalar('Train/Loss_Rank', metrics.get('loss_rank', 0), epoch)
             self.tb_writer.add_scalar('Train/Loss_Pairwise', metrics.get('loss_pairwise', 0), epoch)
+            self.tb_writer.add_scalar('Train/Loss_Cons', metrics.get('loss_cons', 0), epoch)
             
         except Exception as e:
             self.logger.warning(f"Failed to log training metrics to TensorBoard: {e}")
     
-    def log_val_metrics(self, metrics: Dict[str, float], epoch: int):
+    def log_val_metrics(self, metrics: Dict[str, float], epoch: int, prefix: str = "Val"):
         """
         Log validation metrics to TensorBoard.
         
         Args:
             metrics: Dictionary of validation metrics
             epoch: Current epoch number
+            prefix: Prefix for TensorBoard tags (default: "Val", can be "Val/seen_p20", etc.)
         """
         if self.tb_writer is None:
             return
         
         try:
             # Total loss
-            self.tb_writer.add_scalar('Val/Loss', metrics.get('loss', 0), epoch)
+            self.tb_writer.add_scalar(f'{prefix}/Loss', metrics.get('loss', 0), epoch)
             
             # Individual loss components (if provided)
             if 'loss_reg' in metrics:
-                self.tb_writer.add_scalar('Val/Loss_Reg', metrics['loss_reg'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/Loss_Reg', metrics['loss_reg'], epoch)
             if 'loss_cls' in metrics:
-                self.tb_writer.add_scalar('Val/Loss_Cls', metrics['loss_cls'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/Loss_Cls', metrics['loss_cls'], epoch)
             if 'loss_rank' in metrics:
-                self.tb_writer.add_scalar('Val/Loss_Rank', metrics['loss_rank'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/Loss_Rank', metrics['loss_rank'], epoch)
             if 'loss_pairwise' in metrics:
-                self.tb_writer.add_scalar('Val/Loss_Pairwise', metrics['loss_pairwise'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/Loss_Pairwise', metrics['loss_pairwise'], epoch)
             
             # Ranking metrics: Model vs Euclidean comparison
             if 'spearman_model' in metrics:
-                self.tb_writer.add_scalar('Val/Spearman_Model', metrics['spearman_model'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/Spearman_Model', metrics['spearman_model'], epoch)
             if 'spearman_euclidean' in metrics:
-                self.tb_writer.add_scalar('Val/Spearman_Euclidean', metrics['spearman_euclidean'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/Spearman_Euclidean', metrics['spearman_euclidean'], epoch)
             if 'topk5_model' in metrics:
-                self.tb_writer.add_scalar('Val/TopK5_Model', metrics['topk5_model'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/TopK5_Model', metrics['topk5_model'], epoch)
             if 'topk5_euclidean' in metrics:
-                self.tb_writer.add_scalar('Val/TopK5_Euclidean', metrics['topk5_euclidean'], epoch)
+                self.tb_writer.add_scalar(f'{prefix}/TopK5_Euclidean', metrics['topk5_euclidean'], epoch)
             
         except Exception as e:
             self.logger.warning(f"Failed to log validation metrics to TensorBoard: {e}")

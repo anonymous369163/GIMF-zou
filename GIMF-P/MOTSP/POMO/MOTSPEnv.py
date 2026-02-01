@@ -8,6 +8,7 @@ from MOTSP.MOTSProblemDef import (
     augment_xy_data_by_8_fold,
     apply_transform_to_coords,
     apply_transform_to_basemap,
+    apply_transform_to_satdino_fmap,
     get_random_transform_id
 )
 from BasemapManager import get_basemap_manager
@@ -312,22 +313,35 @@ class TSPEnv:
             self.current_satdino_fmap = None
 
         # Multimodal synchronized augmentation
-        # Apply the same random geometric transformation to both coordinates and basemap
-        # IMPORTANT: Use a local variable for the transformed basemap to avoid accumulating
-        # transformations across batches. self.basemap_resized should always remain the
-        # canonical (untransformed) basemap.
+        # Apply the same random geometric transformation to coordinates, basemap, and satdino_fmap
+        # IMPORTANT: Use local variables for the transformed data to avoid accumulating
+        # transformations across batches. self.basemap_resized and self.current_satdino_fmap
+        # should always remain the canonical (untransformed) versions.
         basemap_for_batch = self.basemap_resized  # Reference to canonical basemap
+        satdino_fmap_for_batch = self.current_satdino_fmap  # Reference to canonical satdino_fmap
         
-        if multimodal_augment and self.use_basemap and basemap_for_batch is not None:
+        if multimodal_augment:
+            # Generate a random transform once for all modalities
             transform_id = get_random_transform_id()
             
-            # Transform node coordinates
+            # Transform node coordinates (always)
             self.problems = apply_transform_to_coords(self.problems, transform_id)
             
-            # Transform basemap for this batch only (do NOT overwrite self.basemap_resized)
-            basemap_for_batch = apply_transform_to_basemap(
-                basemap_for_batch.clone(), transform_id
-            )
+            # Transform basemap for this batch only (if using basemap)
+            if self.use_basemap and basemap_for_batch is not None:
+                basemap_for_batch = apply_transform_to_basemap(
+                    basemap_for_batch.clone(), transform_id
+                )
+            
+            # Transform SatDINO feature map for this batch only (if using satdino)
+            # This ensures coords and satdino_fmap remain synchronized after augmentation
+            if satdino_fmap_for_batch is not None:
+                satdino_fmap_for_batch = apply_transform_to_satdino_fmap(
+                    satdino_fmap_for_batch.clone(), transform_id
+                )
+        
+        # Store the (possibly transformed) satdino_fmap for this batch
+        self.satdino_fmap_for_batch = satdino_fmap_for_batch
 
         # Image construction
         # Point representation is controlled by point_style parameter:
@@ -407,12 +421,15 @@ class TSPEnv:
 
         reward = None
         done = False
+        # Use satdino_fmap_for_batch (transformed version if augmentation is enabled)
+        # instead of current_satdino_fmap (original cached version)
+        satdino_fmap_to_return = getattr(self, 'satdino_fmap_for_batch', self.current_satdino_fmap)
         return Reset_State(
             self.problems, 
             self.xy_img, 
             self.euclid_distance_matrix, 
             self.current_satdino_emb,
-            self.current_satdino_fmap
+            satdino_fmap_to_return
         ), reward, done
 
     def pre_step(self):

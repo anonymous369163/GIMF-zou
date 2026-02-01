@@ -137,8 +137,14 @@ def extract_roi_patches(
     base = torch.stack([gx, gy], dim=-1)  # (B, N, 2)
     
     # Offsets for ROI sampling
-    dy = torch.linspace(-r, r-1, steps=roi_size, device=device, dtype=basemap.dtype) * (2.0 / max(1, H - 1))
-    dx = torch.linspace(-r, r-1, steps=roi_size, device=device, dtype=basemap.dtype) * (2.0 / max(1, W - 1))
+    # FIX: symmetric offsets that match (roi_size-1)/2, consistent with find_visible_nodes_in_roi()
+    # Previously used linspace(-r, r-1) which gave asymmetric range [-32, 31] for roi_size=64
+    # Now use arange - (roi_size-1)/2 to get symmetric range [-31.5, 31.5]
+    oy_pix = torch.arange(roi_size, device=device, dtype=basemap.dtype) - (roi_size - 1) / 2.0
+    ox_pix = torch.arange(roi_size, device=device, dtype=basemap.dtype) - (roi_size - 1) / 2.0
+    
+    dy = oy_pix * (2.0 / max(1, H - 1))
+    dx = ox_pix * (2.0 / max(1, W - 1))
     oy, ox = torch.meshgrid(dy, dx, indexing="ij")
     offset = torch.stack([ox, oy], dim=-1)  # (roi_size, roi_size, 2)
     
@@ -278,6 +284,12 @@ class SatDINOROIExtractor(nn.Module):
     
     The output is designed to match ROIPatchEmbedding output shape [B, N, num_patches, D]
     for direct fusion via addition.
+    
+    Anti-overfitting features:
+    - Instance Normalization: Normalizes each sample's features independently,
+      removing global style/lighting fingerprints that could leak map identity.
+    - Feature Dropout: Randomly drops feature dimensions to prevent reliance
+      on specific "fingerprint dimensions".
     """
     
     def __init__(
@@ -287,6 +299,9 @@ class SatDINOROIExtractor(nn.Module):
         roi_grid_size: int = 4,
         roi_size: int = 64,
         img_size: int = 128,
+        # Anti-overfitting parameters
+        use_instance_norm: bool = True,
+        feature_dropout: float = 0.3,
     ):
         """
         Args:
@@ -295,6 +310,8 @@ class SatDINOROIExtractor(nn.Module):
             roi_grid_size: Grid size for sampling ROI (4 = 4x4 = 16 points to match 16 patches)
             roi_size: ROI window size in original image pixels (for coordinate calculation)
             img_size: Original image size in pixels (for coordinate calculation)
+            use_instance_norm: If True, apply instance normalization to remove global style
+            feature_dropout: Dropout rate for input features (0.0 to disable)
         """
         super().__init__()
         
@@ -304,12 +321,17 @@ class SatDINOROIExtractor(nn.Module):
         self.num_patches = roi_grid_size ** 2  # 16
         self.roi_size = roi_size
         self.img_size = img_size
+        self.use_instance_norm = use_instance_norm
+        self.feature_dropout = feature_dropout
         
-        # Projection: satdino_dim -> embedding_dim
-        self.proj = nn.Sequential(
+        # Projection: satdino_dim -> embedding_dim with optional dropout
+        proj_layers = [
             nn.Linear(satdino_dim, embedding_dim),
             nn.LayerNorm(embedding_dim),
-        )
+        ]
+        if feature_dropout > 0:
+            proj_layers.append(nn.Dropout(feature_dropout))
+        self.proj = nn.Sequential(*proj_layers)
         
         # Positional embedding for sampled points within ROI
         # Shared structure with ROIPatchEmbedding for consistency
@@ -340,16 +362,19 @@ class SatDINOROIExtractor(nn.Module):
         device = satdino_fmap.device
         
         # ROI span in normalized coordinates [0, 1]
-        # roi_size pixels in img_size image corresponds to this fraction
-        roi_span = self.roi_size / self.img_size  # e.g., 64/128 = 0.5
-        half_span = roi_span / 2  # 0.25
+        # Use (roi_size-1)/(img_size-1) for consistency with extract_roi_patches() and find_visible_nodes_in_roi()
+        roi_span = (self.roi_size - 1) / max(1, self.img_size - 1)  # e.g., 63/127 ≈ 0.496
         
         # Build sampling grid for ROI
         # Create a grid of roi_grid_size x roi_grid_size points centered at each node
         
-        # Offsets within ROI in normalized [0, 1] space, centered at 0
-        # Range: [-half_span, half_span]
-        offsets = torch.linspace(-half_span, half_span, self.roi_grid_size, device=device)
+        # FIX: sample at patch centers, not at ROI boundaries
+        # Previously used linspace(-half_span, half_span, G) which samples at boundaries/corners
+        # For G=2, this gave [-half_span, half_span] = corners, not patch centers
+        # Now: centers in [-0.5, 0.5] (exclusive boundaries), then scale to ROI span
+        G = self.roi_grid_size
+        centers = (torch.arange(G, device=device, dtype=satdino_fmap.dtype) + 0.5) / G - 0.5  # [-0.25, 0.25] for G=2
+        offsets = centers * roi_span  # Scale to ROI span in normalized [0,1]
         grid_y, grid_x = torch.meshgrid(offsets, offsets, indexing='ij')  # (G, G)
         offsets_grid = torch.stack([grid_y, grid_x], dim=-1)  # (G, G, 2)
         offsets_flat = offsets_grid.view(1, 1, self.num_patches, 2)  # (1, 1, P, 2)
@@ -360,8 +385,9 @@ class SatDINOROIExtractor(nn.Module):
         # Sample points: (B, N, P, 2)
         sample_points = coords_expanded + offsets_flat  # Broadcasting
         
-        # Clamp to [0, 1] to handle boundary cases
-        sample_points = torch.clamp(sample_points, 0.0, 1.0)
+        # FIX: Remove clamp - let grid_sample handle out-of-bounds with padding_mode
+        # This ensures consistent boundary handling with extract_roi_patches()
+        # (Previously: clamp(0,1) + padding_mode='border' caused border replication)
         
         # Convert from [0, 1] to [-1, 1] for grid_sample
         # grid_sample expects (x=W, y=H) order, so swap coordinates
@@ -377,18 +403,30 @@ class SatDINOROIExtractor(nn.Module):
         
         # Sample from feature map
         # Output: (B, C, N*P, 1)
+        # FIX: Use padding_mode='zeros' and align_corners=True to match extract_roi_patches()
         sampled = F.grid_sample(
             satdino_fmap, 
             grid_flat,
             mode='bilinear',
-            padding_mode='border',
-            align_corners=False,
+            padding_mode='zeros',
+            align_corners=True,
         )
         
         # Reshape: (B, C, N*P, 1) -> (B, N, P, C)
         sampled = sampled.squeeze(-1)  # (B, C, N*P)
         sampled = sampled.view(B, C, N, self.num_patches)  # (B, C, N, P)
         sampled = sampled.permute(0, 2, 3, 1)  # (B, N, P, C)
+        
+        # [Anti-overfitting] Instance Normalization: normalize per sample
+        # This removes global style/lighting fingerprints that could leak map identity
+        # Each sample is normalized independently, so the model sees relative patterns
+        # instead of absolute feature values that could identify specific maps
+        if self.use_instance_norm:
+            # Compute per-sample mean and std across all patches and dimensions
+            # sampled: (B, N, P, C) -> compute stats over (N, P, C) for each batch item
+            mean = sampled.mean(dim=(1, 2, 3), keepdim=True)  # (B, 1, 1, 1)
+            std = sampled.std(dim=(1, 2, 3), keepdim=True).clamp_min(1e-5)  # (B, 1, 1, 1)
+            sampled = (sampled - mean) / std
         
         # Project to embedding_dim
         tokens = self.proj(sampled)  # (B, N, P, D)
@@ -803,6 +841,228 @@ class ROIEdgeHead(nn.Module):
         return out
 
 
+class DirectionalEdgeHead(nn.Module):
+    """
+    Direction-Aware Edge Head using Cross-Attention.
+    
+    Instead of mean-pooling all patches to get a fixed node embedding,
+    this head uses edge geometric features (direction) as Query to 
+    dynamically aggregate relevant patches from source and destination nodes.
+    
+    Key insight: When predicting edge i->j, we should focus on patches
+    in node i's ROI that are in the direction of j (potential obstacles),
+    rather than averaging all patches equally.
+    
+    Architecture:
+        1. Project edge geometry (dx, dy, dir_sin, dir_cos) to Query
+        2. Cross-Attention: Query attends to source node's patches
+        3. Cross-Attention: Query attends to destination node's patches  
+        4. Combine dynamic features + geometry for prediction
+    
+    Feature modes for improved generalization:
+        - 'full': [hi, hj, |hi-hj|, geom] - original, may overfit
+        - 'relative': [hi-hj, hi+hj, geom] - only relative relations, better generalization
+        - 'diff_only': [|hi-hj|, geom] - simplest, may lose direction info
+        - 'symmetric': [|hi-hj|, hi+hj, hi*hj, geom] - rich but no absolute values
+    """
+    
+    def __init__(
+        self,
+        embedding_dim: int = 128,
+        geom_dim: int = 5,
+        hidden_dim: int = 256,
+        num_bins: int = 16,
+        num_heads: int = 4,
+        dropout: float = 0.1,
+        feature_mode: str = 'full',  # 'full', 'relative', 'diff_only', 'symmetric'
+    ):
+        super().__init__()
+        self.embedding_dim = embedding_dim
+        self.num_bins = num_bins
+        self.num_heads = num_heads
+        self.feature_mode = feature_mode
+        
+        # 1. Project geometric features to Query
+        # geom_dim=5: (dx, dy, log_de, dir_sin, dir_cos)
+        self.geom_to_query = nn.Sequential(
+            nn.Linear(geom_dim, embedding_dim),
+            nn.LayerNorm(embedding_dim),
+            nn.GELU(),
+            nn.Linear(embedding_dim, embedding_dim),
+            nn.LayerNorm(embedding_dim),
+        )
+        
+        # 2. Cross-Attention for directional aggregation
+        # Query = edge direction, Key/Value = node patches
+        self.cross_attn_src = nn.MultiheadAttention(
+            embed_dim=embedding_dim, 
+            num_heads=num_heads, 
+            dropout=dropout, 
+            batch_first=True,
+        )
+        self.cross_attn_dst = nn.MultiheadAttention(
+            embed_dim=embedding_dim, 
+            num_heads=num_heads, 
+            dropout=dropout, 
+            batch_first=True,
+        )
+        
+        # 3. Layer norms for attention outputs
+        self.norm_src = nn.LayerNorm(embedding_dim)
+        self.norm_dst = nn.LayerNorm(embedding_dim)
+        
+        # 4. Edge prediction backbone
+        # Input dimension depends on feature_mode:
+        #   'full':      [hi, hj, |hi-hj|, geom] = 3*dim + geom
+        #   'relative':  [hi-hj, hi+hj, geom] = 2*dim + geom
+        #   'diff_only': [|hi-hj|, geom] = 1*dim + geom
+        #   'symmetric': [|hi-hj|, hi+hj, hi*hj, geom] = 3*dim + geom
+        if feature_mode == 'full':
+            input_dim = embedding_dim * 3 + geom_dim
+        elif feature_mode == 'relative':
+            input_dim = embedding_dim * 2 + geom_dim
+        elif feature_mode == 'diff_only':
+            input_dim = embedding_dim * 1 + geom_dim
+        elif feature_mode == 'symmetric':
+            input_dim = embedding_dim * 3 + geom_dim
+        else:
+            raise ValueError(f"Unknown feature_mode: {feature_mode}")
+        
+        self.backbone = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        
+        # 5. Regression head (log-detour)
+        self.reg_head = nn.Linear(hidden_dim, 1)
+        
+        # 6. Optional classification head
+        self.bin_head = nn.Linear(hidden_dim, num_bins) if num_bins > 0 else None
+    
+    def forward(
+        self,
+        patches: torch.Tensor,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        edge_geom: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Predict edge log-detour using direction-aware patch aggregation.
+        
+        Args:
+            patches: (B, N, P, D) patch features for all nodes
+                    P=16 patches per node (4x4 grid)
+            src: (B, E) source node indices
+            dst: (B, E) destination node indices
+            edge_geom: (B, E, G) geometric edge features
+                      G=5: (dx, dy, log_de, dir_sin, dir_cos)
+            
+        Returns:
+            pred: dict with 'reg' and optionally 'bin_logits'
+        """
+        B, N, P, D = patches.shape
+        _, E = src.shape
+        
+        # 1. Gather source and destination patches
+        # src_patches: (B, E, P, D)
+        src_patches = patches.gather(
+            1, src.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, P, D)
+        )
+        dst_patches = patches.gather(
+            1, dst.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, P, D)
+        )
+        
+        # 2. Project edge geometry to Query
+        # query: (B, E, D)
+        query = self.geom_to_query(edge_geom)
+        # Reshape for attention: (B, E, 1, D) - single query per edge
+        query_expanded = query.unsqueeze(2)  # (B, E, 1, D)
+        
+        # 3. Reshape for batch attention
+        # We need to process all edges in parallel
+        # Flatten batch and edges: (B*E, ...)
+        BE = B * E
+        query_flat = query_expanded.view(BE, 1, D)  # (B*E, 1, D)
+        src_patches_flat = src_patches.view(BE, P, D)  # (B*E, P, D)
+        dst_patches_flat = dst_patches.view(BE, P, D)  # (B*E, P, D)
+        
+        # 4. Cross-Attention for source node
+        # Query: edge direction -> Key/Value: source patches
+        # This focuses on patches in the direction of travel
+        h_src_attn, _ = self.cross_attn_src(
+            query_flat, src_patches_flat, src_patches_flat,
+            need_weights=False,
+        )  # (B*E, 1, D)
+        h_src = self.norm_src(h_src_attn.squeeze(1))  # (B*E, D)
+        
+        # 5. Cross-Attention for destination node
+        # Uses same query direction (looking from src toward dst)
+        h_dst_attn, _ = self.cross_attn_dst(
+            query_flat, dst_patches_flat, dst_patches_flat,
+            need_weights=False,
+        )  # (B*E, 1, D)
+        h_dst = self.norm_dst(h_dst_attn.squeeze(1))  # (B*E, D)
+        
+        # 6. Reshape back to (B, E, D)
+        h_src = h_src.view(B, E, D)
+        h_dst = h_dst.view(B, E, D)
+        
+        # 7. Build edge features based on feature_mode
+        # Different modes provide different inductive biases for generalization:
+        # - 'full': original, contains absolute features (may overfit)
+        # - 'relative': only relative relations, forces model to compare
+        # - 'diff_only': simplest, only difference
+        # - 'symmetric': rich interactions without absolute values
+        if self.feature_mode == 'full':
+            # Original: [hi, hj, |hi-hj|, geom]
+            features = torch.cat([
+                h_src, 
+                h_dst, 
+                (h_src - h_dst).abs(), 
+                edge_geom
+            ], dim=-1)  # (B, E, 3*D + G)
+        elif self.feature_mode == 'relative':
+            # Relative only: [hi-hj, hi+hj, geom]
+            # hi-hj: directional change from src to dst
+            # hi+hj: shared/common features between the two nodes
+            features = torch.cat([
+                h_src - h_dst,        # Directional difference (signed)
+                h_src + h_dst,        # Sum (symmetric, captures commonality)
+                edge_geom
+            ], dim=-1)  # (B, E, 2*D + G)
+        elif self.feature_mode == 'diff_only':
+            # Simplest: [|hi-hj|, geom]
+            features = torch.cat([
+                (h_src - h_dst).abs(), 
+                edge_geom
+            ], dim=-1)  # (B, E, D + G)
+        elif self.feature_mode == 'symmetric':
+            # Rich but no absolute values: [|hi-hj|, hi+hj, hi*hj, geom]
+            features = torch.cat([
+                (h_src - h_dst).abs(),  # Magnitude of difference
+                h_src + h_dst,          # Sum (symmetric)
+                h_src * h_dst,          # Element-wise product (interaction)
+                edge_geom
+            ], dim=-1)  # (B, E, 3*D + G)
+        else:
+            raise ValueError(f"Unknown feature_mode: {self.feature_mode}")
+        
+        # 8. Backbone
+        h = self.backbone(features)
+        
+        # 9. Predictions
+        out = {"reg": self.reg_head(h).squeeze(-1)}  # (B, E)
+        
+        if self.bin_head is not None:
+            out["bin_logits"] = self.bin_head(h)  # (B, E, num_bins)
+        
+        return out
+
+
 # ============================================================
 # Graph Encoder (for node initial embedding)
 # ============================================================
@@ -868,6 +1128,12 @@ class ROIPatchPretrainModel(nn.Module):
         5. Process graph nodes with GraphEncoderLayers
         6. Fuse: image patches attend to K nearest visible graph nodes
         7. Predict edge detour for visible node pairs
+    
+    Edge Head Options:
+        - ROIEdgeHead (default): Mean pooling over patches -> MLP
+        - DirectionalEdgeHead: Cross-attention with edge direction as query
+          This preserves spatial information by dynamically aggregating patches
+          based on edge direction (where to look for obstacles).
     """
     
     def __init__(
@@ -894,6 +1160,10 @@ class ROIPatchPretrainModel(nn.Module):
         # SatDINO parameters
         use_satdino: bool = False,
         satdino_dim: int = 384,
+        satdino_only: bool = False,  # If True, use only SatDINO tokens (no basemap)
+        # Directional edge head (new)
+        use_directional_head: bool = False,  # If True, use DirectionalEdgeHead
+        directional_num_heads: int = 4,  # Attention heads for DirectionalEdgeHead
     ):
         super().__init__()
         
@@ -904,22 +1174,27 @@ class ROIPatchPretrainModel(nn.Module):
         self.embedding_dim = embedding_dim
         self.topk_visible = topk_visible
         self.use_satdino = use_satdino
+        self.satdino_only = satdino_only
+        self.use_directional_head = use_directional_head
         
-        # ROI Patch Embedding (basemap branch)
-        self.roi_patch_embed = ROIPatchEmbedding(
-            roi_size=roi_size,
-            patch_size=patch_size,
-            in_channels=in_channels,
-            embedding_dim=embedding_dim,
-            use_point_channel=use_point_channel,
-            basemap_channel_start=basemap_channel_start,
-        )
+        # ROI Patch Embedding (basemap branch) - only needed if not satdino_only
+        self.roi_patch_embed = None
+        if not satdino_only:
+            self.roi_patch_embed = ROIPatchEmbedding(
+                roi_size=roi_size,
+                patch_size=patch_size,
+                in_channels=in_channels,
+                embedding_dim=embedding_dim,
+                use_point_channel=use_point_channel,
+                basemap_channel_start=basemap_channel_start,
+            )
         
-        # SatDINO ROI Feature Extractor (optional semantic branch)
-        # When enabled, extracts ROI features from precomputed SatDINO spatial feature map
-        # and fuses with basemap tokens via addition
+        # SatDINO ROI Feature Extractor
+        # Mode 1 (satdino_only=True): Use only SatDINO tokens as image tokens
+        # Mode 2 (satdino_only=False, use_satdino=True): Fuse SatDINO with basemap tokens
         self.satdino_extractor = None
-        if use_satdino:
+        self.satdino_fusion = None
+        if use_satdino or satdino_only:
             self.satdino_extractor = SatDINOROIExtractor(
                 satdino_dim=satdino_dim,
                 embedding_dim=embedding_dim,
@@ -927,6 +1202,15 @@ class ROIPatchPretrainModel(nn.Module):
                 roi_size=roi_size,
                 img_size=img_size,
             )
+            # Fusion MLP: only needed when fusing basemap + satdino (not satdino_only mode)
+            if use_satdino and not satdino_only:
+                self.satdino_fusion = nn.Sequential(
+                    nn.Linear(embedding_dim * 2, embedding_dim * 2),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                    nn.Linear(embedding_dim * 2, embedding_dim),
+                    nn.LayerNorm(embedding_dim),
+                )
         
         # Image Encoder (self-attention on patch tokens)
         self.img_encoder = nn.ModuleList([
@@ -949,12 +1233,24 @@ class ROIPatchPretrainModel(nn.Module):
         ])
         
         # Edge Prediction Head
-        self.edge_head = ROIEdgeHead(
-            embedding_dim=embedding_dim,
-            geom_dim=geom_dim,
-            num_bins=num_bins,
-            dropout=dropout,
-        )
+        if use_directional_head:
+            # DirectionalEdgeHead: preserves spatial structure via cross-attention
+            self.edge_head = DirectionalEdgeHead(
+                embedding_dim=embedding_dim,
+                geom_dim=geom_dim,
+                hidden_dim=embedding_dim * 2,
+                num_bins=num_bins,
+                num_heads=directional_num_heads,
+                dropout=dropout,
+            )
+        else:
+            # Original ROIEdgeHead: mean pooling over patches
+            self.edge_head = ROIEdgeHead(
+                embedding_dim=embedding_dim,
+                geom_dim=geom_dim,
+                num_bins=num_bins,
+                dropout=dropout,
+            )
     
     def encode_image(
         self,
@@ -965,6 +1261,11 @@ class ROIPatchPretrainModel(nn.Module):
         """
         Encode basemap into patch tokens per node, optionally fused with SatDINO features.
         
+        Modes:
+        1. satdino_only=True: Use only SatDINO tokens (ignores basemap)
+        2. use_satdino=True, satdino_only=False: Fuse basemap + SatDINO via concat+MLP
+        3. use_satdino=False: Use only basemap tokens
+        
         Args:
             basemap: (B, C, H, W) basemap tensor
             coords: (B, N, 2) node coordinates
@@ -972,29 +1273,37 @@ class ROIPatchPretrainModel(nn.Module):
                          Typically (B, 384, 14, 14) for vit_small
             
         Returns:
-            img_tokens: (B, N, P, D) patch tokens (fused with SatDINO if provided)
+            img_tokens: (B, N, P, D) patch tokens
         """
         B = basemap.size(0)
         N = coords.size(1)
         
-        # Extract ROI patches: (B, N, C, roi_size, roi_size)
-        roi_patches = extract_roi_patches(
-            basemap, coords,
-            roi_size=self.roi_size,
-            img_size=self.img_size,
-        )
-        
-        # Embed patches (basemap branch): (B, N, P, D)
-        img_tokens = self.roi_patch_embed(roi_patches)
-        
-        # Fuse with SatDINO features (semantic branch) if available
-        # This adds semantic information from pretrained SatDINO to complement
-        # the geometric information from basemap
-        if self.use_satdino and self.satdino_extractor is not None and satdino_fmap is not None:
+        # Mode 1: SatDINO only - use only SatDINO tokens, ignore basemap
+        if self.satdino_only:
+            if satdino_fmap is None:
+                raise ValueError("satdino_only=True but satdino_fmap is None")
             # Extract SatDINO ROI features: (B, N, P, D)
-            satdino_tokens = self.satdino_extractor(satdino_fmap, coords)
-            # Additive fusion: combines geometric (basemap) and semantic (SatDINO) features
-            img_tokens = img_tokens + satdino_tokens
+            img_tokens = self.satdino_extractor(satdino_fmap, coords)
+        else:
+            # Extract ROI patches: (B, N, C, roi_size, roi_size)
+            roi_patches = extract_roi_patches(
+                basemap, coords,
+                roi_size=self.roi_size,
+                img_size=self.img_size,
+            )
+            
+            # Embed patches (basemap branch): (B, N, P, D)
+            img_tokens = self.roi_patch_embed(roi_patches)
+            
+            # Mode 2: Fuse basemap + SatDINO via concatenation + MLP
+            if self.use_satdino and self.satdino_extractor is not None and satdino_fmap is not None:
+                # Extract SatDINO ROI features: (B, N, P, D)
+                satdino_tokens = self.satdino_extractor(satdino_fmap, coords)
+                # Concatenation + MLP fusion: preserves information from both modalities
+                # Concat: (B, N, P, D) + (B, N, P, D) -> (B, N, P, 2D)
+                fused = torch.cat([img_tokens, satdino_tokens], dim=-1)
+                # Project back: (B, N, P, 2D) -> (B, N, P, D)
+                img_tokens = self.satdino_fusion(fused)
         
         # Process with image encoder (self-attention on patches)
         # Reshape: (B, N, P, D) -> (B*N, P, D)
@@ -1085,11 +1394,15 @@ class ROIPatchPretrainModel(nn.Module):
         # Fuse with precomputed topk indices
         fused_img = self.fuse(img_tokens, graph_nodes, topk_indices, topk_valid_mask)
         
-        # Aggregate patches to node embeddings
-        node_emb = self.edge_head.aggregate_patches(fused_img)
-        
-        # Predict edges
-        pred = self.edge_head(node_emb, src, dst, edge_geom)
+        # Predict edges - different paths for different edge heads
+        if self.use_directional_head:
+            # DirectionalEdgeHead: pass patches directly for direction-aware aggregation
+            # fused_img: (B, N, P, D) -> edge_head handles per-edge patch selection
+            pred = self.edge_head(fused_img, src, dst, edge_geom)
+        else:
+            # ROIEdgeHead: aggregate patches to node embeddings first
+            node_emb = self.edge_head.aggregate_patches(fused_img)
+            pred = self.edge_head(node_emb, src, dst, edge_geom)
         
         return pred
     
@@ -1104,6 +1417,9 @@ class ROIPatchPretrainModel(nn.Module):
         """
         Get fused node embeddings (for downstream use).
         
+        Note: When use_directional_head=True, this returns mean-pooled embeddings
+        for compatibility. For edge-specific features, use forward() instead.
+        
         Args:
             basemap: (B, C, H, W) basemap tensor
             coords: (B, N, 2) node coordinates
@@ -1117,8 +1433,42 @@ class ROIPatchPretrainModel(nn.Module):
         img_tokens = self.encode_image(basemap, coords, satdino_fmap)
         graph_nodes = self.encode_graph(coords)
         fused_img = self.fuse(img_tokens, graph_nodes, topk_indices, topk_valid_mask)
-        node_emb = self.edge_head.aggregate_patches(fused_img)
+        
+        if self.use_directional_head:
+            # DirectionalEdgeHead doesn't have aggregate_patches, use mean pooling
+            node_emb = fused_img.mean(dim=2)  # (B, N, D)
+        else:
+            node_emb = self.edge_head.aggregate_patches(fused_img)
         return node_emb
+    
+    def get_fused_patches(
+        self,
+        basemap: torch.Tensor,
+        coords: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_valid_mask: torch.Tensor,
+        satdino_fmap: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Get fused patch features (for direction-aware downstream use).
+        
+        This is useful when you want to access the full spatial structure
+        of fused features, e.g., for DirectionalEdgeHead or visualization.
+        
+        Args:
+            basemap: (B, C, H, W) basemap tensor
+            coords: (B, N, 2) node coordinates
+            topk_indices: (B, N, K) precomputed indices of K nearest visible nodes
+            topk_valid_mask: (B, N, K) precomputed valid mask for topk
+            satdino_fmap: (B, C_s, H_f, W_f) optional SatDINO spatial feature map
+            
+        Returns:
+            fused_img: (B, N, P, D) fused patch features per node
+        """
+        img_tokens = self.encode_image(basemap, coords, satdino_fmap)
+        graph_nodes = self.encode_graph(coords)
+        fused_img = self.fuse(img_tokens, graph_nodes, topk_indices, topk_valid_mask)
+        return fused_img
 
 
 # ============================================================
@@ -1260,46 +1610,86 @@ def pairwise_margin_loss(
 def listnet_ranking_loss(
     pred_dist: torch.Tensor,
     gt_dist: torch.Tensor,
-    mask: torch.Tensor,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    edge_valid: torch.Tensor,
+    num_nodes: int,
     temperature: float = 0.1,
 ) -> torch.Tensor:
     """
-    ListNet Ranking Loss for distance prediction.
+    ListNet Ranking Loss computed per source node.
     
-    This loss encourages the model to predict correct relative ordering of distances,
-    not just accurate absolute values. It converts distances to probability distributions
-    via softmax and minimizes KL divergence between predicted and ground truth distributions.
+    For each source node i, ranks all its outgoing edges (i->j) separately,
+    then computes KL divergence between predicted and ground truth rankings.
+    
+    This is more meaningful than ranking all edges together because:
+    - We want to learn the relative ordering of neighbors for each node
+    - Comparing edges from different source nodes is not meaningful
     
     Args:
         pred_dist: (B, E) predicted distances (NOT log-detour, but actual distances)
         gt_dist: (B, E) ground truth distances
-        mask: (B, E) valid edge mask
-        temperature: softmax temperature (smaller = sharper distribution, focus on top-k)
+        src: (B, E) source node indices
+        dst: (B, E) destination node indices
+        edge_valid: (B, E) valid edge mask
+        num_nodes: number of nodes N
+        temperature: softmax temperature (smaller = sharper distribution)
     
     Returns:
-        KL divergence loss between predicted and ground truth rankings
+        Average KL divergence loss across all source nodes with valid edges
     """
-    if mask.sum() == 0:
+    B, E = pred_dist.shape
+    N = num_nodes
+    device = pred_dist.device
+    dtype = pred_dist.dtype
+    
+    if edge_valid.sum() == 0:
         return pred_dist.sum() * 0.0
     
-    # Distance -> Score: smaller distance = higher score (negate)
-    pred_score = -pred_dist.clone()
-    gt_score = -gt_dist.clone()
+    # 1. Convert to dense matrices (B, N, N)
+    # Invalid positions filled with inf (will become 0 after softmax of -dist)
+    pred_dense = torch.full((B, N, N), float('inf'), device=device, dtype=dtype)
+    gt_dense = torch.full((B, N, N), float('inf'), device=device, dtype=dtype)
     
-    # Mask invalid edges with -inf (will become 0 after softmax)
-    pred_score[~mask] = float('-inf')
-    gt_score[~mask] = float('-inf')
+    # Build batch index
+    batch_idx = torch.arange(B, device=device).unsqueeze(1).expand_as(src)
     
-    # Softmax to get probability distributions
+    # Fill valid edges only
+    valid_b = batch_idx[edge_valid]
+    valid_s = src[edge_valid]
+    valid_d = dst[edge_valid]
+    pred_dense[valid_b, valid_s, valid_d] = pred_dist[edge_valid]
+    gt_dense[valid_b, valid_s, valid_d] = gt_dist[edge_valid]
+    
+    # 2. Create mask for valid edges (B, N, N)
+    valid_mask = torch.zeros((B, N, N), device=device, dtype=torch.bool)
+    valid_mask[valid_b, valid_s, valid_d] = True
+    
+    # 3. Distance -> Score (negate, smaller distance = higher score)
+    pred_score = -pred_dense
+    gt_score = -gt_dense
+    
+    # Mask invalid with -inf for softmax
+    pred_score[~valid_mask] = float('-inf')
+    gt_score[~valid_mask] = float('-inf')
+    
+    # 4. Softmax per source node (along dim=-1, the neighbor dimension)
     pred_prob = F.softmax(pred_score / temperature, dim=-1)
     gt_prob = F.softmax(gt_score / temperature, dim=-1)
     
-    # KL divergence: KL(gt || pred) = sum(gt * log(gt / pred))
-    # Avoid log(0) by adding small epsilon
+    # 5. Compute KL divergence per row (per source node)
     eps = 1e-10
-    kl_div = (gt_prob * (torch.log(gt_prob + eps) - torch.log(pred_prob + eps))).sum(dim=-1)
+    kl_per_row = (gt_prob * (torch.log(gt_prob + eps) - torch.log(pred_prob + eps))).sum(dim=-1)  # (B, N)
     
-    return kl_div.mean()
+    # 6. Only average over source nodes that have at least 2 valid outgoing edges
+    # (ranking makes sense only with 2+ edges to compare)
+    valid_src_count = valid_mask.sum(dim=-1)  # (B, N)
+    valid_src_mask = valid_src_count >= 2  # (B, N)
+    
+    if valid_src_mask.sum() == 0:
+        return pred_dist.sum() * 0.0
+    
+    return kl_per_row[valid_src_mask].mean()
 
 
 def roi_mem_loss(
@@ -1314,6 +1704,9 @@ def roi_mem_loss(
     # Ranking loss parameters (optional)
     eu_edges: Optional[torch.Tensor] = None,
     gt_dist_edges: Optional[torch.Tensor] = None,
+    src: Optional[torch.Tensor] = None,
+    dst: Optional[torch.Tensor] = None,
+    num_nodes: int = 0,
     ranking_loss_weight: float = 0.0,
     ranking_temperature: float = 0.1,
     # Pairwise metric learning parameters (optional)
@@ -1334,6 +1727,9 @@ def roi_mem_loss(
         lambda_cls: weight for classification loss (Cross Entropy)
         eu_edges: (B,E) Euclidean distances for edges (for ranking loss)
         gt_dist_edges: (B,E) ground truth actual distances (for ranking loss)
+        src: (B,E) source node indices (for per-source ranking loss)
+        dst: (B,E) destination node indices (for per-source ranking loss)
+        num_nodes: number of nodes N (for per-source ranking loss)
         ranking_loss_weight: weight for ListNet ranking loss (0 = disabled)
         ranking_temperature: temperature for ListNet softmax
         pairwise_loss_weight: weight for Pairwise Margin Ranking loss (0 = disabled)
@@ -1383,11 +1779,15 @@ def roi_mem_loss(
         components['cls'] = loss_bin
         loss = loss + lambda_cls * loss_bin
 
-    # Ranking loss (optional) - helps model learn correct ordering of distances
+    # Ranking loss (optional) - helps model learn correct ordering of distances per source node
     if ranking_loss_weight > 0 and eu_edges is not None and gt_dist_edges is not None:
+        if src is None or dst is None or num_nodes == 0:
+            raise ValueError("src, dst, and num_nodes are required for ranking loss")
         # Restore predicted distance: pred_dist = exp(pred_log_detour) * euclidean_dist
         pred_dist = torch.exp(pred["reg"]) * eu_edges
-        loss_rank = listnet_ranking_loss(pred_dist, gt_dist_edges, mask, ranking_temperature)
+        loss_rank = listnet_ranking_loss(
+            pred_dist, gt_dist_edges, src, dst, mask, num_nodes, ranking_temperature
+        )
         components['rank'] = loss_rank
         loss = loss + ranking_loss_weight * loss_rank
 
@@ -1404,70 +1804,6 @@ def roi_mem_loss(
         return components
     
     return loss
-
-
-def build_visible_edges(
-    coords: torch.Tensor,
-    roi_size: int = 64,
-    img_size: int = 128,
-    include_self: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Build edges only between visible node pairs.
-    
-    Args:
-        coords: (B, N, 2) node coordinates
-        roi_size: ROI window size
-        img_size: full image size
-        include_self: whether to include self-loops
-        
-    Returns:
-        src: (B, E) source indices
-        dst: (B, E) destination indices
-        edge_mask: (B, N, N) visibility mask used
-    """
-    B, N, _ = coords.shape
-    device = coords.device
-    
-    # Get visibility mask
-    visible_mask = find_visible_nodes_in_roi(coords, roi_size, img_size)  # (B, N, N)
-    
-    if not include_self:
-        # Remove self-loops
-        eye = torch.eye(N, dtype=torch.bool, device=device)
-        visible_mask = visible_mask & ~eye.unsqueeze(0)
-    
-    # Convert to edge list
-    # For simplicity, we use dense representation and let the caller filter
-    # This returns the full set of visible edges
-    
-    # Find indices where visible_mask is True
-    # We'll return a fixed-size edge set by using the mask
-    src_list = []
-    dst_list = []
-    
-    for b in range(B):
-        src_b, dst_b = torch.where(visible_mask[b])
-        src_list.append(src_b)
-        dst_list.append(dst_b)
-    
-    # Pad to same size
-    max_edges = max(s.size(0) for s in src_list)
-    if max_edges == 0:
-        max_edges = 1  # At least 1 edge
-    
-    src_padded = torch.zeros(B, max_edges, dtype=torch.long, device=device)
-    dst_padded = torch.zeros(B, max_edges, dtype=torch.long, device=device)
-    edge_valid = torch.zeros(B, max_edges, dtype=torch.bool, device=device)
-    
-    for b in range(B):
-        E_b = src_list[b].size(0)
-        if E_b > 0:
-            src_padded[b, :E_b] = src_list[b]
-            dst_padded[b, :E_b] = dst_list[b]
-            edge_valid[b, :E_b] = True
-    
-    return src_padded, dst_padded, edge_valid
 
 
 # ============================================================
@@ -1707,3 +2043,652 @@ def compute_ranking_metrics_fast(
     }
     
     return results
+
+
+# ============================================================
+# Simplified SatDINO Edge Prediction Model
+# ============================================================
+# A much simpler architecture that:
+# 1. Extracts ROI patches from SatDINO feature map per node
+# 2. Applies self-attention within each ROI's patches
+# 3. Bilinear samples node center feature
+# 4. Uses MLP to predict edge log-detour
+# ============================================================
+
+class SatDINOROIPatchExtractor(nn.Module):
+    """
+    Extract ROI patches from SatDINO feature map for each node.
+    
+    SatDINO produces 14x14 spatial features for images.
+    For each node, we extract a grid of patches centered at the node position.
+    
+    Anti-overfitting features:
+    - Instance Normalization: Normalizes each sample's features independently,
+      removing global style/lighting fingerprints that could leak map identity.
+    """
+    
+    def __init__(
+        self,
+        satdino_dim: int = 384,
+        roi_grid_size: int = 4,
+        img_size: int = 128,
+        fmap_size: int = 14,
+        # Anti-overfitting parameters
+        use_instance_norm: bool = True,
+    ):
+        """
+        Args:
+            satdino_dim: SatDINO feature dimension (384 for vit_small)
+            roi_grid_size: Grid size for ROI patches (4 = 4x4 = 16 patches)
+            img_size: Original image size in pixels (128)
+            fmap_size: SatDINO feature map spatial size (14)
+            use_instance_norm: If True, apply instance normalization to remove global style
+        """
+        super().__init__()
+        
+        self.satdino_dim = satdino_dim
+        self.roi_grid_size = roi_grid_size
+        self.num_patches = roi_grid_size ** 2  # 16
+        self.img_size = img_size
+        self.fmap_size = fmap_size
+        self.use_instance_norm = use_instance_norm
+        
+        # ROI span in feature map coordinates
+        # ROI 64x64 in 128x128 image -> 7x7 in 14x14 feature map
+        # We sample roi_grid_size x roi_grid_size points within this area
+        self.roi_span_fmap = (64.0 / img_size) * fmap_size  # ~7 for 64/128*14
+        
+        # Positional embedding for patches within ROI
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches, satdino_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+    
+    def forward(
+        self,
+        satdino_fmap: torch.Tensor,
+        coords: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Extract ROI patches from SatDINO feature map.
+        
+        Args:
+            satdino_fmap: (B, C, H_f, W_f) SatDINO spatial feature map
+                         Typically (B, 384, 14, 14)
+            coords: (B, N, 2) node coordinates in [0, 1]
+                   Using IMAGE coordinate convention: coords[..., 0] = row (H), coords[..., 1] = col (W)
+        
+        Returns:
+            patches: (B, N, P, D) extracted patches with positional embedding
+            patch_positions: (B, N, P, 2) normalized positions of patches in [0, 1]
+        """
+        B, C, H_f, W_f = satdino_fmap.shape
+        N = coords.size(1)
+        device = satdino_fmap.device
+        dtype = satdino_fmap.dtype
+        
+        G = self.roi_grid_size
+        
+        # Build sampling grid for ROI
+        # Sample at patch centers within ROI span
+        # For G=4, sample at positions: -1.5, -0.5, 0.5, 1.5 (relative to center, in patch units)
+        half_span = self.roi_span_fmap / 2.0  # ~3.5 patches
+        
+        # Offsets in feature map coordinates (centered at 0)
+        # We want G evenly spaced points within [-half_span, half_span]
+        offsets_1d = torch.linspace(-half_span + half_span/G, half_span - half_span/G, G, 
+                                     device=device, dtype=dtype)
+        grid_y, grid_x = torch.meshgrid(offsets_1d, offsets_1d, indexing='ij')  # (G, G)
+        offsets_grid = torch.stack([grid_y, grid_x], dim=-1)  # (G, G, 2)
+        offsets_flat = offsets_grid.view(1, 1, self.num_patches, 2)  # (1, 1, P, 2)
+        
+        # Convert node coords to feature map coordinates
+        # coords in [0, 1] -> feature map in [0, H_f-1] for align_corners=True
+        node_fmap_pos = coords * (self.fmap_size - 1)  # (B, N, 2)
+        node_fmap_pos = node_fmap_pos.unsqueeze(2)  # (B, N, 1, 2)
+        
+        # Sample positions: node center + offsets
+        sample_fmap_pos = node_fmap_pos + offsets_flat  # (B, N, P, 2)
+        
+        # Convert to grid_sample coordinates [-1, 1]
+        # align_corners=True: coordinate 0 -> -1, coordinate (size-1) -> 1
+        grid_x = sample_fmap_pos[..., 1] / (W_f - 1) * 2.0 - 1.0  # W direction
+        grid_y = sample_fmap_pos[..., 0] / (H_f - 1) * 2.0 - 1.0  # H direction
+        grid = torch.stack([grid_x, grid_y], dim=-1)  # (B, N, P, 2)
+        
+        # Reshape for grid_sample: (B, N*P, 1, 2)
+        grid_flat = grid.view(B, N * self.num_patches, 1, 2)
+        
+        # Sample from feature map
+        # Output: (B, C, N*P, 1)
+        sampled = F.grid_sample(
+            satdino_fmap,
+            grid_flat,
+            mode='bilinear',
+            padding_mode='zeros',
+            align_corners=True,
+        )
+        
+        # Reshape: (B, C, N*P, 1) -> (B, N, P, C)
+        sampled = sampled.squeeze(-1)  # (B, C, N*P)
+        sampled = sampled.view(B, C, N, self.num_patches)  # (B, C, N, P)
+        patches = sampled.permute(0, 2, 3, 1)  # (B, N, P, C)
+        
+        # [Anti-overfitting] Instance Normalization: normalize per sample
+        # This removes global style/lighting fingerprints that could leak map identity
+        # Each sample is normalized independently, so the model sees relative patterns
+        # instead of absolute feature values that could identify specific maps
+        if self.use_instance_norm:
+            # Compute per-sample mean and std across all patches and dimensions
+            # patches: (B, N, P, C) -> compute stats over (N, P, C) for each batch item
+            mean = patches.mean(dim=(1, 2, 3), keepdim=True)  # (B, 1, 1, 1)
+            std = patches.std(dim=(1, 2, 3), keepdim=True).clamp_min(1e-5)  # (B, 1, 1, 1)
+            patches = (patches - mean) / std
+        
+        # Add positional embedding
+        patches = patches + self.pos_embed
+        
+        # Return patch positions in normalized [0, 1] for later bilinear sampling
+        patch_positions = sample_fmap_pos / (self.fmap_size - 1)  # (B, N, P, 2)
+        
+        return patches, patch_positions
+
+
+class ROISelfAttention(nn.Module):
+    """
+    Self-attention within ROI patches.
+    
+    Each node's ROI patches attend to each other independently.
+    This allows patches to share context within the ROI.
+    """
+    
+    def __init__(
+        self,
+        dim: int = 384,
+        num_layers: int = 2,
+        num_heads: int = 6,
+        dropout: float = 0.1,
+        mlp_ratio: float = 4.0,
+    ):
+        """
+        Args:
+            dim: Feature dimension
+            num_layers: Number of transformer layers
+            num_heads: Number of attention heads
+            dropout: Dropout rate
+            mlp_ratio: MLP hidden dim ratio
+        """
+        super().__init__()
+        
+        self.dim = dim
+        self.num_layers = num_layers
+        
+        # Use standard TransformerEncoderLayer
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=dim,
+            nhead=num_heads,
+            dim_feedforward=int(dim * mlp_ratio),
+            dropout=dropout,
+            activation='gelu',
+            batch_first=True,
+            norm_first=True,  # Pre-norm for better training stability
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        
+        self.norm = nn.LayerNorm(dim)
+    
+    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        """
+        Apply self-attention within each node's ROI patches.
+        
+        Args:
+            patches: (B, N, P, D) ROI patches per node
+            
+        Returns:
+            patches: (B, N, P, D) attention-enhanced patches
+        """
+        B, N, P, D = patches.shape
+        
+        # Reshape: (B, N, P, D) -> (B*N, P, D)
+        x = patches.view(B * N, P, D)
+        
+        # Apply transformer
+        x = self.transformer(x)
+        
+        # Final layer norm
+        x = self.norm(x)
+        
+        # Reshape back: (B*N, P, D) -> (B, N, P, D)
+        x = x.view(B, N, P, D)
+        
+        return x
+
+
+class NodeFeatureExtractor(nn.Module):
+    """
+    Extract node features by bilinear sampling at node center position.
+    
+    After ROI patches have been processed by self-attention,
+    we sample the feature at the exact node position using bilinear interpolation.
+    """
+    
+    def __init__(
+        self,
+        dim: int = 384,
+        roi_grid_size: int = 4,
+    ):
+        """
+        Args:
+            dim: Feature dimension
+            roi_grid_size: ROI grid size (for reshaping patches to 2D grid)
+        """
+        super().__init__()
+        
+        self.dim = dim
+        self.roi_grid_size = roi_grid_size
+        
+        # Optional projection layer
+        self.proj = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+        )
+    
+    def forward(
+        self,
+        patches: torch.Tensor,
+        patch_positions: torch.Tensor,
+        coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Extract node features via bilinear sampling.
+        
+        Args:
+            patches: (B, N, P, D) attention-enhanced ROI patches
+            patch_positions: (B, N, P, 2) normalized positions of patches in [0, 1]
+            coords: (B, N, 2) node coordinates in [0, 1]
+            
+        Returns:
+            node_features: (B, N, D) features at node positions
+        """
+        B, N, P, D = patches.shape
+        G = self.roi_grid_size
+        device = patches.device
+        
+        # Reshape patches to 2D grid: (B, N, P, D) -> (B*N, D, G, G)
+        patches_2d = patches.view(B * N, G, G, D).permute(0, 3, 1, 2)  # (B*N, D, G, G)
+        
+        # Get patch grid bounds for coordinate mapping
+        # patch_positions: (B, N, P, 2) contains actual positions of patches
+        # We need to map node coords to the local grid coordinate system
+        
+        # Reshape patch_positions to (B*N, G, G, 2)
+        patch_pos_2d = patch_positions.view(B * N, G, G, 2)
+        
+        # Get the bounds of the patch grid
+        # min and max across the G*G patches
+        patch_pos_flat = patch_pos_2d.view(B * N, G * G, 2)
+        pos_min = patch_pos_flat.min(dim=1, keepdim=True).values  # (B*N, 1, 2)
+        pos_max = patch_pos_flat.max(dim=1, keepdim=True).values  # (B*N, 1, 2)
+        
+        # Map node coords to local grid coords [-1, 1]
+        node_coords_flat = coords.view(B * N, 2)  # (B*N, 2)
+        
+        # Normalize to [-1, 1] within the patch grid bounds
+        # coords_local = (coords - pos_min) / (pos_max - pos_min) * 2 - 1
+        pos_range = (pos_max - pos_min).squeeze(1).clamp_min(1e-6)  # (B*N, 2)
+        pos_min_sq = pos_min.squeeze(1)  # (B*N, 2)
+        
+        coords_local = (node_coords_flat - pos_min_sq) / pos_range * 2.0 - 1.0  # (B*N, 2)
+        
+        # grid_sample expects (x, y) = (W, H), our coords are (row, col) = (H, W)
+        # So swap: grid[..., 0] = col (W), grid[..., 1] = row (H)
+        grid = torch.stack([coords_local[:, 1], coords_local[:, 0]], dim=-1)  # (B*N, 2)
+        grid = grid.view(B * N, 1, 1, 2)  # (B*N, 1, 1, 2)
+        
+        # Bilinear sample
+        sampled = F.grid_sample(
+            patches_2d,
+            grid,
+            mode='bilinear',
+            padding_mode='border',
+            align_corners=True,
+        )  # (B*N, D, 1, 1)
+        
+        # Reshape: (B*N, D, 1, 1) -> (B, N, D)
+        node_features = sampled.view(B, N, D)
+        
+        # Project
+        node_features = self.proj(node_features)
+        
+        return node_features
+
+
+class SimpleEdgeHead(nn.Module):
+    """
+    Simple MLP head for edge prediction.
+    
+    Takes node pair features and geometric features to predict log-detour.
+    """
+    
+    def __init__(
+        self,
+        dim: int = 384,
+        geom_dim: int = 5,
+        hidden_dim: int = 256,
+        num_bins: int = 16,
+        dropout: float = 0.1,
+    ):
+        """
+        Args:
+            dim: Node feature dimension
+            geom_dim: Geometric feature dimension (dx, dy, log_de, dir_sin, dir_cos)
+            hidden_dim: MLP hidden dimension
+            num_bins: Number of bins for optional classification head
+            dropout: Dropout rate
+        """
+        super().__init__()
+        
+        self.num_bins = num_bins
+        
+        # Input: [hi, hj, |hi-hj|, edge_geom] = 3*dim + geom_dim
+        input_dim = dim * 3 + geom_dim
+        
+        self.backbone = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        
+        # Regression head
+        self.reg_head = nn.Linear(hidden_dim, 1)
+        
+        # Optional classification head
+        self.bin_head = nn.Linear(hidden_dim, num_bins) if num_bins > 0 else None
+    
+    def forward(
+        self,
+        node_features: torch.Tensor,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        edge_geom: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Predict edge log-detour.
+        
+        Args:
+            node_features: (B, N, D) node features
+            src: (B, E) source node indices
+            dst: (B, E) destination node indices
+            edge_geom: (B, E, G) geometric edge features
+            
+        Returns:
+            pred: dict with 'reg' and optionally 'bin_logits'
+        """
+        B, N, D = node_features.shape
+        _, E = src.shape
+        
+        # Gather source and destination features
+        hi = node_features.gather(1, src.unsqueeze(-1).expand(-1, -1, D))  # (B, E, D)
+        hj = node_features.gather(1, dst.unsqueeze(-1).expand(-1, -1, D))  # (B, E, D)
+        
+        # Build edge features
+        x = torch.cat([hi, hj, (hi - hj).abs(), edge_geom], dim=-1)
+        
+        # MLP
+        h = self.backbone(x)
+        
+        # Predictions
+        out = {"reg": self.reg_head(h).squeeze(-1)}  # (B, E)
+        
+        if self.bin_head is not None:
+            out["bin_logits"] = self.bin_head(h)  # (B, E, num_bins)
+        
+        return out
+
+
+class SimpleSatDINOEdgeModel(nn.Module):
+    """
+    Simplified SatDINO-based Edge Prediction Model.
+    
+    Architecture:
+        1. Extract ROI patches from SatDINO feature map per node
+        2. Apply self-attention within each ROI's patches
+        3. Either:
+           a) Bilinear sample at node center -> MLP (default)
+           b) Direction-aware cross-attention -> MLP (use_directional_head=True)
+        4. MLP predicts edge log-detour from node pair features
+    
+    This is much simpler than ROIPatchPretrainModel:
+    - No GraphEncoder (coordinate-based self-attention)
+    - No FusionLayers (cross-modal attention)
+    - No ImageEncoder (global image self-attention)
+    - Only local ROI self-attention + MLP/DirectionalHead
+    
+    Edge Head Options:
+        - SimpleEdgeHead (default): Bilinear sample at node center -> MLP
+        - DirectionalEdgeHead: Cross-attention with edge direction as query
+          This preserves spatial information by dynamically aggregating patches
+          based on edge direction (where to look for obstacles).
+    """
+    
+    def __init__(
+        self,
+        # SatDINO parameters
+        satdino_dim: int = 384,
+        fmap_size: int = 14,
+        img_size: int = 128,
+        roi_grid_size: int = 4,
+        # Model parameters
+        embedding_dim: int = 256,
+        num_attn_layers: int = 2,
+        num_heads: int = 6,
+        dropout: float = 0.1,
+        # Edge prediction
+        geom_dim: int = 5,
+        num_bins: int = 16,
+        # Directional edge head (new)
+        use_directional_head: bool = False,  # If True, use DirectionalEdgeHead
+        directional_num_heads: int = 4,  # Attention heads for DirectionalEdgeHead
+        # Feature mode for improved generalization
+        feature_mode: str = 'relative',  # 'full', 'relative', 'diff_only', 'symmetric'
+        # Anti-overfitting parameters
+        use_instance_norm: bool = True,  # Instance norm on SatDINO features
+        feature_dropout: float = 0.4,  # Dropout after input projection (high to prevent fingerprint learning)
+    ):
+        """
+        Args:
+            satdino_dim: SatDINO feature dimension (384 for vit_small)
+            fmap_size: SatDINO feature map spatial size (14)
+            img_size: Original image size (128)
+            roi_grid_size: ROI patch grid size (4 = 4x4 = 16 patches)
+            embedding_dim: Internal embedding dimension
+            num_attn_layers: Number of self-attention layers
+            num_heads: Number of attention heads
+            dropout: Dropout rate
+            geom_dim: Geometric feature dimension
+            num_bins: Number of classification bins (0 to disable)
+            use_directional_head: If True, use DirectionalEdgeHead for direction-aware aggregation
+            directional_num_heads: Number of attention heads for DirectionalEdgeHead
+            feature_mode: Feature combination mode for edge prediction (only for DirectionalEdgeHead)
+                - 'full': [hi, hj, |hi-hj|, geom] - original, may overfit
+                - 'relative': [hi-hj, hi+hj, geom] - only relative relations, better generalization
+                - 'diff_only': [|hi-hj|, geom] - simplest, may lose direction info
+                - 'symmetric': [|hi-hj|, hi+hj, hi*hj, geom] - rich but no absolute values
+            use_instance_norm: If True, apply instance normalization on SatDINO features
+                to remove global style/lighting fingerprints that could leak map identity.
+            feature_dropout: High dropout rate (0.3-0.5) on input features to prevent
+                the model from relying on specific "fingerprint dimensions".
+        """
+        super().__init__()
+        
+        self.satdino_dim = satdino_dim
+        self.embedding_dim = embedding_dim
+        self.roi_grid_size = roi_grid_size
+        self.use_directional_head = use_directional_head
+        
+        # 1. ROI Patch Extractor with optional instance normalization
+        self.patch_extractor = SatDINOROIPatchExtractor(
+            satdino_dim=satdino_dim,
+            roi_grid_size=roi_grid_size,
+            img_size=img_size,
+            fmap_size=fmap_size,
+            use_instance_norm=use_instance_norm,
+        )
+        
+        # 2. Optional projection if embedding_dim != satdino_dim
+        # Added high dropout to prevent fingerprint learning
+        self.input_proj = None
+        if embedding_dim != satdino_dim:
+            proj_layers = [
+                nn.Linear(satdino_dim, embedding_dim),
+                nn.LayerNorm(embedding_dim),
+            ]
+            if feature_dropout > 0:
+                proj_layers.append(nn.Dropout(feature_dropout))
+            self.input_proj = nn.Sequential(*proj_layers)
+        
+        # 3. ROI Self-Attention
+        self.roi_attention = ROISelfAttention(
+            dim=embedding_dim,
+            num_layers=num_attn_layers,
+            num_heads=num_heads,
+            dropout=dropout,
+        )
+        
+        # 4. Node Feature Extractor (only needed for non-directional mode)
+        self.node_extractor = None
+        if not use_directional_head:
+            self.node_extractor = NodeFeatureExtractor(
+                dim=embedding_dim,
+                roi_grid_size=roi_grid_size,
+            )
+        
+        # 5. Edge Prediction Head
+        if use_directional_head:
+            # DirectionalEdgeHead: preserves spatial structure via cross-attention
+            self.edge_head = DirectionalEdgeHead(
+                embedding_dim=embedding_dim,
+                geom_dim=geom_dim,
+                hidden_dim=embedding_dim * 2,
+                num_bins=num_bins,
+                num_heads=directional_num_heads,
+                dropout=dropout,
+                feature_mode=feature_mode,  # Control feature combination for generalization
+            )
+        else:
+            # Original SimpleEdgeHead: bilinear sample -> MLP
+            self.edge_head = SimpleEdgeHead(
+                dim=embedding_dim,
+                geom_dim=geom_dim,
+                hidden_dim=embedding_dim * 2,
+                num_bins=num_bins,
+                dropout=dropout,
+            )
+    
+    def forward(
+        self,
+        satdino_fmap: torch.Tensor,
+        coords: torch.Tensor,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        edge_geom: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Full forward pass.
+        
+        Args:
+            satdino_fmap: (B, C, H_f, W_f) SatDINO spatial feature map
+                         Typically (B, 384, 14, 14)
+            coords: (B, N, 2) node coordinates in [0, 1]
+            src: (B, E) source node indices for edges
+            dst: (B, E) destination node indices for edges
+            edge_geom: (B, E, G) geometric edge features
+            
+        Returns:
+            pred: dict with 'reg' and optionally 'bin_logits'
+        """
+        # 1. Extract ROI patches
+        patches, patch_positions = self.patch_extractor(satdino_fmap, coords)
+        # patches: (B, N, P, D_satdino), patch_positions: (B, N, P, 2)
+        
+        # 2. Project to embedding dim if needed
+        if self.input_proj is not None:
+            patches = self.input_proj(patches)
+        # patches: (B, N, P, D_embed)
+        
+        # 3. ROI self-attention
+        patches = self.roi_attention(patches)
+        # patches: (B, N, P, D_embed)
+        
+        # 4. Edge prediction - different paths for different heads
+        if self.use_directional_head:
+            # DirectionalEdgeHead: pass patches directly for direction-aware aggregation
+            pred = self.edge_head(patches, src, dst, edge_geom)
+        else:
+            # SimpleEdgeHead: extract node features via bilinear sampling first
+            node_features = self.node_extractor(patches, patch_positions, coords)
+            # node_features: (B, N, D_embed)
+            pred = self.edge_head(node_features, src, dst, edge_geom)
+        
+        return pred
+    
+    def get_node_embeddings(
+        self,
+        satdino_fmap: torch.Tensor,
+        coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Get node embeddings (for downstream use).
+        
+        Note: When use_directional_head=True, this returns mean-pooled embeddings
+        for compatibility. For edge-specific features, use forward() instead.
+        
+        Args:
+            satdino_fmap: (B, C, H_f, W_f) SatDINO spatial feature map
+            coords: (B, N, 2) node coordinates in [0, 1]
+            
+        Returns:
+            node_features: (B, N, D) node embeddings
+        """
+        patches, patch_positions = self.patch_extractor(satdino_fmap, coords)
+        
+        if self.input_proj is not None:
+            patches = self.input_proj(patches)
+        
+        patches = self.roi_attention(patches)
+        
+        if self.use_directional_head:
+            # DirectionalEdgeHead doesn't have node_extractor, use mean pooling
+            node_features = patches.mean(dim=2)  # (B, N, D)
+        else:
+            node_features = self.node_extractor(patches, patch_positions, coords)
+        
+        return node_features
+    
+    def get_roi_patches(
+        self,
+        satdino_fmap: torch.Tensor,
+        coords: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Get ROI patch features (for direction-aware downstream use).
+        
+        This is useful when you want to access the full spatial structure
+        of ROI features, e.g., for DirectionalEdgeHead or visualization.
+        
+        Args:
+            satdino_fmap: (B, C, H_f, W_f) SatDINO spatial feature map
+            coords: (B, N, 2) node coordinates in [0, 1]
+            
+        Returns:
+            patches: (B, N, P, D) ROI patch features per node
+        """
+        patches, _ = self.patch_extractor(satdino_fmap, coords)
+        
+        if self.input_proj is not None:
+            patches = self.input_proj(patches)
+        
+        patches = self.roi_attention(patches)
+        
+        return patches

@@ -40,19 +40,11 @@ class MultiDatasetLoader:
             print(f"Loading dataset {i+1}/{self.num_datasets}: {ds['name']}...")
             data = np.load(ds['npz_path'], allow_pickle=True)
             
-            # Load Euclidean distance matrix if available (for correct detour calculation)
-            # IMPORTANT: Prefer 'euclid_dist_norm' (from precompute_euclid_distance.py) over 'euclidean_dist_norm' (from data generation)
-            # because euclid_dist_norm uses the same normalization as road distance (meta_distance_ref_m),
-            # while euclidean_dist_norm may use a different normalization (meta_distance_ref_3857).
-            euclid_dist_norm = None
-            if 'euclid_dist_norm' in data.files:
-                euclid_dist_norm = data['euclid_dist_norm']
-                print(f"  [OK] Loaded euclid_dist_norm (correctly normalized)")
-            elif 'euclidean_dist_norm' in data.files:
-                euclid_dist_norm = data['euclidean_dist_norm']
-                print(f"  [WARN] Using euclidean_dist_norm (may have different normalization). Run precompute_euclid_distance.py for correct normalization!")
-            else:
-                print(f"  [WARN] No Euclidean distance matrix found. Run precompute_euclid_distance.py first!")
+            # Load Euclidean distance matrix (required)
+            if 'euclidean_dist_norm' not in data.files:
+                raise ValueError(f"Dataset {ds['name']} missing 'euclidean_dist_norm' key in {ds['npz_path']}")
+            euclid_dist_norm = data['euclidean_dist_norm']
+            print(f"  [OK] Loaded euclidean_dist_norm")
             
             self.data_cache[i] = {
                 'name': ds['name'],
@@ -442,6 +434,56 @@ def apply_transform_to_basemap(basemap, transform_id):
     return result
 
 
+def apply_transform_to_satdino_fmap(satdino_fmap, transform_id):
+    """
+    Apply the same geometric transformation to SatDINO spatial feature map.
+    Must be used together with apply_transform_to_coords for consistency.
+    
+    Args:
+        satdino_fmap: torch.Tensor (C, H, W) - SatDINO spatial feature map, typically (384, 14, 14)
+        transform_id: int 0-7 specifying which transformation to apply
+    
+    Returns:
+        Transformed satdino_fmap: torch.Tensor with same shape as input
+        
+    Note:
+        The transformations are identical to apply_transform_to_basemap but handle
+        the (C, H, W) shape where C is the channel dimension (384 for SatDINO).
+        Transformations are applied to the spatial dimensions (H, W) only.
+    """
+    if transform_id == 0:
+        return satdino_fmap
+    
+    if satdino_fmap.dim() != 3:
+        raise ValueError(f"Expected satdino_fmap with 3 dims (C, H, W), got {satdino_fmap.dim()} dims")
+    
+    if transform_id == 1:
+        # Horizontal flip in coord space -> flip row (dim=-2) in image
+        result = torch.flip(satdino_fmap, dims=[-2])
+    elif transform_id == 2:
+        # Vertical flip in coord space -> flip col (dim=-1) in image
+        result = torch.flip(satdino_fmap, dims=[-1])
+    elif transform_id == 3:
+        # 180° rotation -> flip both dimensions
+        result = torch.flip(satdino_fmap, dims=[-2, -1])
+    elif transform_id == 4:
+        # Transpose (diagonal flip) - only on spatial dims
+        result = satdino_fmap.transpose(-2, -1)
+    elif transform_id == 5:
+        # Transpose + flip row (90° CCW equivalent)
+        result = torch.flip(satdino_fmap.transpose(-2, -1), dims=[-2])
+    elif transform_id == 6:
+        # Transpose + flip col (90° CW equivalent)
+        result = torch.flip(satdino_fmap.transpose(-2, -1), dims=[-1])
+    elif transform_id == 7:
+        # Transpose + 180° rotation
+        result = torch.flip(satdino_fmap.transpose(-2, -1), dims=[-2, -1])
+    else:
+        raise ValueError(f"Invalid transform_id: {transform_id}. Must be 0-7.")
+    
+    return result
+
+
 def get_random_transform_id():
     """
     Get a random transformation ID for data augmentation.
@@ -450,5 +492,184 @@ def get_random_transform_id():
         int: Random transform_id in range [0, 7]
     """
     return random.randint(0, 7)
+
+
+# ============================================================================
+# V2 Dataset Loaders for Mixed Problem Size Training
+# ============================================================================
+
+class MultiDatasetLoaderV2:
+    """
+    Enhanced MultiDatasetLoader that supports index-based instance selection.
+    
+    This loader works with dataset configs from build_datasets_with_random_split_v2(),
+    which specify which instances (by index) to use for each map.
+    """
+    
+    def __init__(self, datasets, switch_interval=50):
+        """
+        Initialize with a list of dataset configurations.
+        
+        Args:
+            datasets: List of dicts from build_datasets_with_random_split_v2(), each containing:
+                - 'name': Dataset name
+                - 'npz_path': Path to the NPZ file
+                - 'basemap_path': Path to the corresponding basemap
+                - 'indices': List of instance indices to use (if None, use all)
+                - 'satdino_fmap_path': Optional path to SatDINO feature map
+                - 'satdino_emb_path': Optional path to SatDINO embedding
+            switch_interval: Number of batches to use the same dataset before switching.
+        """
+        self.datasets = datasets
+        self.num_datasets = len(datasets)
+        self.switch_interval = switch_interval
+        
+        # Track current dataset and batch count for interval-based switching
+        self.current_dataset_idx = 0
+        self.batches_since_switch = 0
+        
+        # Load all NPZ data into memory
+        self.data_cache = {}
+        total_samples = 0
+        
+        for i, ds in enumerate(datasets):
+            print(f"Loading dataset {i+1}/{self.num_datasets}: {ds['name']}...")
+            data = np.load(ds['npz_path'], allow_pickle=True)
+            
+            # Get indices to use
+            indices = ds.get('indices', None)
+            if indices is None:
+                # Use all instances
+                total_instances = data['matched_node_norm'].shape[0]
+                indices = list(range(total_instances))
+            
+            # Extract only the specified indices
+            indices = np.array(indices)
+            
+            self.data_cache[i] = {
+                'name': ds['name'],
+                'problems': data['matched_node_norm'][indices],
+                'dist_matrix': data['undirected_dist_norm'][indices],
+                'euclid_dist': data['euclidean_dist_norm'][indices] if 'euclidean_dist_norm' in data.files else None,
+                'basemap_path': ds['basemap_path'],
+                'satdino_emb_path': ds.get('satdino_emb_path', None),
+                'satdino_fmap_path': ds.get('satdino_fmap_path', None),
+                'total_instances': len(indices),
+            }
+            total_samples += len(indices)
+            print(f"  Loaded {len(indices)} instances")
+        
+        self.total_samples = total_samples
+        print(f"All {self.num_datasets} datasets loaded successfully! Total: {total_samples} samples")
+    
+    def sample_batch(self, batch_size, strategy='random'):
+        """Sample a batch of problems."""
+        # Check if we need to switch to a new dataset
+        if self.batches_since_switch >= self.switch_interval:
+            self.current_dataset_idx = random.randint(0, self.num_datasets - 1)
+            self.batches_since_switch = 0
+        
+        self.batches_since_switch += 1
+        ds_idx = self.current_dataset_idx
+        ds = self.data_cache[ds_idx]
+        
+        # Random sampling within the dataset
+        total = ds['total_instances']
+        random_indices = np.random.randint(0, total, size=batch_size)
+        
+        problems = ds['problems'][random_indices]
+        dist_matrix = ds['dist_matrix'][random_indices]
+        
+        euclid_dist = None
+        if ds['euclid_dist'] is not None:
+            euclid_dist = torch.tensor(ds['euclid_dist'][random_indices], dtype=torch.float32)
+        
+        return (
+            torch.tensor(problems, dtype=torch.float32),
+            torch.tensor(dist_matrix, dtype=torch.float32),
+            euclid_dist,
+            ds['basemap_path'],
+            ds['satdino_emb_path'],
+            ds['satdino_fmap_path'],
+            ds['name']
+        )
+    
+    def get_total_samples(self):
+        """Return total number of samples across all datasets."""
+        return self.total_samples
+
+
+class MixedSizeDatasetLoader:
+    """
+    Loader that alternates between different problem sizes (e.g., p20 and p50).
+    
+    This is used for training on mixed problem sizes, alternating batches
+    between 20-node and 50-node TSP problems.
+    """
+    
+    def __init__(self, loader_p20: MultiDatasetLoaderV2, loader_p50: MultiDatasetLoaderV2):
+        """
+        Initialize with loaders for different problem sizes.
+        
+        Args:
+            loader_p20: MultiDatasetLoaderV2 for 20-node problems
+            loader_p50: MultiDatasetLoaderV2 for 50-node problems
+        """
+        self.loaders = {20: loader_p20, 50: loader_p50}
+        self.problem_sizes = [20, 50]
+        self.current_idx = 0
+        
+        # Track total samples
+        self.total_samples_p20 = loader_p20.get_total_samples() if loader_p20 else 0
+        self.total_samples_p50 = loader_p50.get_total_samples() if loader_p50 else 0
+        
+        print(f"[MixedSizeDatasetLoader] P20 samples: {self.total_samples_p20}")
+        print(f"[MixedSizeDatasetLoader] P50 samples: {self.total_samples_p50}")
+    
+    def sample_batch(self, batch_size, strategy='random'):
+        """
+        Sample a batch, alternating between problem sizes.
+        
+        Returns:
+            tuple: (problems, dist_matrix, euclid_dist, basemap_path, 
+                   satdino_emb_path, satdino_fmap_path, dataset_name, problem_size)
+        """
+        # Alternate between problem sizes
+        problem_size = self.problem_sizes[self.current_idx]
+        self.current_idx = (self.current_idx + 1) % len(self.problem_sizes)
+        
+        loader = self.loaders[problem_size]
+        if loader is None:
+            # Skip to next if this loader is empty
+            problem_size = self.problem_sizes[self.current_idx]
+            self.current_idx = (self.current_idx + 1) % len(self.problem_sizes)
+            loader = self.loaders[problem_size]
+        
+        result = loader.sample_batch(batch_size, strategy)
+        # Append problem_size to the result
+        return result + (problem_size,)
+    
+    def sample_batch_specific_size(self, batch_size, problem_size, strategy='random'):
+        """
+        Sample a batch of a specific problem size.
+        
+        Args:
+            batch_size: Number of instances
+            problem_size: 20 or 50
+            strategy: Sampling strategy
+            
+        Returns:
+            Same as sample_batch but for specific size
+        """
+        loader = self.loaders.get(problem_size)
+        if loader is None:
+            raise ValueError(f"No loader for problem_size={problem_size}")
+        
+        result = loader.sample_batch(batch_size, strategy)
+        return result + (problem_size,)
+    
+    def get_available_sizes(self):
+        """Return list of available problem sizes."""
+        return [size for size, loader in self.loaders.items() if loader is not None]
 
 
