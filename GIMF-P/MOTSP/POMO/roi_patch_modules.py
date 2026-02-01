@@ -296,7 +296,7 @@ class SatDINOROIExtractor(nn.Module):
         self,
         satdino_dim: int = 384,
         embedding_dim: int = 128,
-        roi_grid_size: int = 4,
+        roi_grid_size: int = 7,
         roi_size: int = 64,
         img_size: int = 128,
         # Anti-overfitting parameters
@@ -307,7 +307,7 @@ class SatDINOROIExtractor(nn.Module):
         Args:
             satdino_dim: SatDINO feature dimension (384 for vit_small)
             embedding_dim: Output embedding dimension (should match basemap embedding)
-            roi_grid_size: Grid size for sampling ROI (4 = 4x4 = 16 points to match 16 patches)
+            roi_grid_size: Grid size for sampling ROI (7 = 7x7 = 49 points to match ~7x7 ROI in 14x14 fmap)
             roi_size: ROI window size in original image pixels (for coordinate calculation)
             img_size: Original image size in pixels (for coordinate calculation)
             use_instance_norm: If True, apply instance normalization to remove global style
@@ -318,7 +318,7 @@ class SatDINOROIExtractor(nn.Module):
         self.satdino_dim = satdino_dim
         self.embedding_dim = embedding_dim
         self.roi_grid_size = roi_grid_size
-        self.num_patches = roi_grid_size ** 2  # 16
+        self.num_patches = roi_grid_size ** 2  # 49 for roi_grid_size=7
         self.roi_size = roi_size
         self.img_size = img_size
         self.use_instance_norm = use_instance_norm
@@ -368,13 +368,15 @@ class SatDINOROIExtractor(nn.Module):
         # Build sampling grid for ROI
         # Create a grid of roi_grid_size x roi_grid_size points centered at each node
         
-        # FIX: sample at patch centers, not at ROI boundaries
-        # Previously used linspace(-half_span, half_span, G) which samples at boundaries/corners
-        # For G=2, this gave [-half_span, half_span] = corners, not patch centers
-        # Now: centers in [-0.5, 0.5] (exclusive boundaries), then scale to ROI span
+        # Sample points covering the FULL ROI range
+        # Use linspace to place G sample points uniformly from -half_span to +half_span
+        # This ensures sampling coverage matches the neighbor selection range (half_roi_norm)
+        # 
+        # For G=7, roi_span=0.496: offsets = [-0.248, -0.165, -0.083, 0, 0.083, 0.165, 0.248]
+        # This covers the full ROI with 7x7=49 points, matching the ~7x7 ROI coverage in 14x14 fmap
         G = self.roi_grid_size
-        centers = (torch.arange(G, device=device, dtype=satdino_fmap.dtype) + 0.5) / G - 0.5  # [-0.25, 0.25] for G=2
-        offsets = centers * roi_span  # Scale to ROI span in normalized [0,1]
+        half_span = roi_span / 2  # Same as half_roi_norm used in find_visible_nodes_in_roi
+        offsets = torch.linspace(-half_span, half_span, G, device=device, dtype=satdino_fmap.dtype)
         grid_y, grid_x = torch.meshgrid(offsets, offsets, indexing='ij')  # (G, G)
         offsets_grid = torch.stack([grid_y, grid_x], dim=-1)  # (G, G, 2)
         offsets_flat = offsets_grid.view(1, 1, self.num_patches, 2)  # (1, 1, P, 2)
@@ -2070,7 +2072,7 @@ class SatDINOROIPatchExtractor(nn.Module):
     def __init__(
         self,
         satdino_dim: int = 384,
-        roi_grid_size: int = 4,
+        roi_grid_size: int = 7,
         img_size: int = 128,
         fmap_size: int = 14,
         # Anti-overfitting parameters
@@ -2079,7 +2081,7 @@ class SatDINOROIPatchExtractor(nn.Module):
         """
         Args:
             satdino_dim: SatDINO feature dimension (384 for vit_small)
-            roi_grid_size: Grid size for ROI patches (4 = 4x4 = 16 patches)
+            roi_grid_size: Grid size for ROI patches (7 = 7x7 = 49 patches to match ~7x7 ROI in 14x14 fmap)
             img_size: Original image size in pixels (128)
             fmap_size: SatDINO feature map spatial size (14)
             use_instance_norm: If True, apply instance normalization to remove global style
@@ -2273,7 +2275,7 @@ class NodeFeatureExtractor(nn.Module):
     def __init__(
         self,
         dim: int = 384,
-        roi_grid_size: int = 4,
+        roi_grid_size: int = 7,
     ):
         """
         Args:
@@ -2478,7 +2480,7 @@ class SimpleSatDINOEdgeModel(nn.Module):
         satdino_dim: int = 384,
         fmap_size: int = 14,
         img_size: int = 128,
-        roi_grid_size: int = 4,
+        roi_grid_size: int = 7,
         # Model parameters
         embedding_dim: int = 256,
         num_attn_layers: int = 2,
@@ -2501,7 +2503,7 @@ class SimpleSatDINOEdgeModel(nn.Module):
             satdino_dim: SatDINO feature dimension (384 for vit_small)
             fmap_size: SatDINO feature map spatial size (14)
             img_size: Original image size (128)
-            roi_grid_size: ROI patch grid size (4 = 4x4 = 16 patches)
+            roi_grid_size: ROI patch grid size (7 = 7x7 = 49 patches to match ~7x7 ROI in 14x14 fmap)
             embedding_dim: Internal embedding dimension
             num_attn_layers: Number of self-attention layers
             num_heads: Number of attention heads

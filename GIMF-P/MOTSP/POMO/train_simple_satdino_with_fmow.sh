@@ -1,18 +1,22 @@
 #!/bin/bash
-# Simplified SatDINO Edge Prediction Model with FMoW Unsupervised Data
+# Simplified SatDINO Edge Prediction Model with Feature-level VICReg
 # 
-# This script adds FMoW unsupervised data for increased visual variance.
-# The FMoW dataset (5000 images from 62 categories, 206 countries) provides
-# diverse satellite imagery to improve feature generalization.
+# This script uses Feature-level VICReg consistency loss for learning 
+# rotation-invariant visual features. Unlike output-level consistency,
+# VICReg works on node embeddings (pure visual features) which prevents
+# the model from taking "geometric shortcuts" via Euclidean distance.
 #
-# Key additions:
-# - fmow_root: Path to extracted FMoW feature maps
-# - lambda_fmow: Weight for FMoW unsupervised consistency loss
-# - fmow_batch_size: Batch size for FMoW data (independent of main batch)
+# Key features:
+# - Feature-level VICReg: Works on node_embeddings, not final predictions
+# - Variance regularization: Prevents representation collapse
+# - Covariance regularization: Decorrelates embedding dimensions
+# - FMoW data: Additional visual variance from diverse satellite imagery
 #
-# The FMoW consistency loss enforces geometric invariance on unseen image types,
-# helping the model learn more general visual features instead of overfitting
-# to the specific appearance of training maps.
+# VICReg parameters:
+# - vicreg_lambda_inv: Invariance loss weight (features match after rotation)
+# - vicreg_lambda_var: Variance loss weight (prevent collapse to constant)
+# - vicreg_lambda_cov: Covariance loss weight (decorrelate dimensions)
+# - vicreg_var_threshold: Target std threshold (1.0 for LayerNorm'd features)
 
 cd /home/yuepeng/code2/MMDM/GIMF-S/GIMF-P/MOTSP/POMO
 
@@ -49,28 +53,34 @@ roi_patch_pretrain.py \
     --roi_size 64 \
     --patch_size 16 \
     --fmap_size 14 \
+    --roi_grid_size 7 \
     --embedding_dim 128 \
     --num_attn_layers 2 \
     --num_heads 8 \
-    --dropout 0.1 \
+    --dropout 0.15 \
     --num_bins 16 \
     --max_edges_per_sample 100 \
     --use_directional_head 1 \
     --directional_num_heads 4 \
     --feature_mode relative \
     --use_instance_norm 1 \
-    --feature_dropout 0.4 \
-    --lambda_reg 1.0 \
+    --feature_dropout 0.2 \
+    --lambda_reg 0.1 \
     --lambda_cls 0.0 \
-    --ranking_loss_weight 0.5 \
+    --ranking_loss_weight 5.0 \
     --ranking_temperature 0.1 \
-    --pairwise_loss_weight 2.0 \
-    --pairwise_margin 0.1 \
+    --pairwise_loss_weight 0.0 \
+    --pairwise_margin 0.10 \
     --pairwise_epsilon 0.10 \
     --pairwise_delta 0.15 \
-    --pairwise_easy_ratio 0.25 \
+    --pairwise_easy_ratio 0.0 \
     --pairwise_easy_delta 0.3 \
-    --lambda_cons 30 \
+    --lambda_cons 1.0 \
+    --vicreg_lambda_inv 1.0 \
+    --vicreg_lambda_var 1.0 \
+    --vicreg_lambda_cov 0.04 \
+    --vicreg_var_threshold 1.0 \
+    --lambda_fmow 0.5 \
     --satdino_only 1 \
     --satdino_dim 384 \
     --dataset_root ../../../MMDataset/Gen_dataset_V2/Gen_dataset \
@@ -85,7 +95,6 @@ roi_patch_pretrain.py \
     --val_batches 50 \
     --save_dir ./runs_simple_satdino_fmow \
     --fmow_root ../../../MMDataset/fmow_unsupervised_5k \
-    --lambda_fmow 10.0 \
     --fmow_batch_size 32 \
     --fmow_cache_memory 1 \
     --script_path "$0"

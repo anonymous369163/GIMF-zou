@@ -625,41 +625,71 @@ def gather_edge_values(mat: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) 
 # Experiment Tracking Helpers
 # ============================================================
 
-def build_roi_experiment_config(args) -> dict:
-    """Build experiment configuration for ROI-based pretraining."""
-    return {
-        # Training basics
-        "distributed": getattr(args, 'distributed', False),
-        "epochs": args.epochs,
-        "batch_size": args.batch_size,
-        "lr": args.lr,
-        "weight_decay": args.weight_decay,
-        "clip_grad": getattr(args, 'clip_grad', 1.0),
-        # Image/ROI parameters
-        "img_size": args.img_size,
-        "roi_size": args.roi_size,
-        "patch_size": args.patch_size,
-        # Model architecture
-        "embedding_dim": args.embedding_dim,
-        "num_img_layers": args.num_img_layers,
-        "num_graph_layers": args.num_graph_layers,
-        "num_fusion_layers": args.num_fusion_layers,
-        "num_heads": args.num_heads,
-        "topk_visible": args.topk_visible,
-        # Edge prediction
-        "num_bins": args.num_bins,
-        "max_edges_per_sample": args.max_edges_per_sample,
-        # Dataset
-        "dataset_root": args.dataset_root,
-        "npz_suffix": getattr(args, 'npz_suffix', '_npz'),
-        "problem_size": args.problem_size,
-        "regions": ','.join(args.regions) if isinstance(args.regions, list) else args.regions,
-        "num_batches_per_epoch": getattr(args, 'num_batches_per_epoch', 200),
-        # Validation
-        "val_interval": args.val_interval,
-        "val_batches": getattr(args, 'val_batches', 50),
-        "save_dir": args.save_dir,
-    }
+def build_roi_experiment_config(args, use_all_args: bool = True) -> dict:
+    """
+    Build experiment configuration for ROI-based pretraining.
+    
+    Args:
+        args: Argument namespace from argparse
+        use_all_args: If True, extract all arguments from args automatically.
+                     If False, use the legacy fixed set of parameters.
+    
+    Returns:
+        Dictionary of configuration parameters
+    """
+    if use_all_args:
+        # Automatically extract all arguments from args
+        config = {}
+        for key, value in vars(args).items():
+            # Skip internal/private attributes
+            if key.startswith('_'):
+                continue
+            # Skip local_rank (DDP internal)
+            if key == 'local_rank':
+                continue
+            # Handle list values (like regions)
+            if isinstance(value, list):
+                value = ','.join(str(v) for v in value)
+            # Handle None values
+            if value is None:
+                value = ""
+            config[key] = value
+        return config
+    else:
+        # Legacy fixed parameter set (for backward compatibility)
+        return {
+            # Training basics
+            "distributed": getattr(args, 'distributed', False),
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "lr": args.lr,
+            "weight_decay": args.weight_decay,
+            "clip_grad": getattr(args, 'clip_grad', 1.0),
+            # Image/ROI parameters
+            "img_size": args.img_size,
+            "roi_size": args.roi_size,
+            "patch_size": args.patch_size,
+            # Model architecture
+            "embedding_dim": args.embedding_dim,
+            "num_img_layers": args.num_img_layers,
+            "num_graph_layers": args.num_graph_layers,
+            "num_fusion_layers": args.num_fusion_layers,
+            "num_heads": args.num_heads,
+            "topk_visible": args.topk_visible,
+            # Edge prediction
+            "num_bins": args.num_bins,
+            "max_edges_per_sample": args.max_edges_per_sample,
+            # Dataset
+            "dataset_root": args.dataset_root,
+            "npz_suffix": getattr(args, 'npz_suffix', '_npz'),
+            "problem_size": args.problem_size,
+            "regions": ','.join(args.regions) if isinstance(args.regions, list) else args.regions,
+            "num_batches_per_epoch": getattr(args, 'num_batches_per_epoch', 200),
+            # Validation
+            "val_interval": args.val_interval,
+            "val_batches": getattr(args, 'val_batches', 50),
+            "save_dir": args.save_dir,
+        }
 
 
 def build_roi_performance_metrics(
@@ -774,48 +804,72 @@ def apply_d8_transform(
     return coords_aug, fmap_aug
 
 
+def _off_diagonal(x: torch.Tensor) -> torch.Tensor:
+    """Extract off-diagonal elements of a square matrix."""
+    n, m = x.shape
+    assert n == m
+    return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
+
+
+def _get_model_raw(model: torch.nn.Module) -> torch.nn.Module:
+    """Unwrap DDP and torch.compile to get the raw model."""
+    if hasattr(model, 'module'):
+        # DDP wrapped
+        return model.module
+    elif hasattr(model, '_orig_mod'):
+        # torch.compile wrapped
+        if hasattr(model._orig_mod, 'module'):
+            # torch.compile wrapping DDP
+            return model._orig_mod.module
+        else:
+            return model._orig_mod
+    return model
+
+
 def calc_consistency_loss(
     model: torch.nn.Module,
     satdino_fmap: torch.Tensor,
     coords: torch.Tensor,
-    src: torch.Tensor,
-    dst: torch.Tensor,
-    euclid_dist: torch.Tensor,
-    pred_orig_reg: torch.Tensor,
-    edge_valid: torch.Tensor = None,
-) -> torch.Tensor:
+    lambda_inv: float = 1.0,
+    lambda_var: float = 1.0,
+    lambda_cov: float = 0.04,
+    var_threshold: float = 1.0,
+) -> tuple:
     """
-    Calculate unsupervised consistency loss using geometric transformations.
+    Feature-level VICReg consistency loss using geometric transformations.
     
-    This loss enforces that the model's predictions are invariant to geometric
-    transformations (rotations and flips) of the input. Since the actual travel
-    cost between two points doesn't change when we rotate the map, the model
-    should predict the same log-detour values regardless of the view orientation.
+    This loss enforces that the model's visual embeddings (node_embeddings) are
+    invariant to geometric transformations. Unlike output-level consistency loss,
+    this approach:
     
-    The original prediction serves as the "Teacher" signal (detached), and
-    the augmented view prediction is the "Student" that learns to be consistent.
+    1. Prevents "geometric shortcut" - model can't cheat by relying on euclid_dist
+       since node_embeddings are pure visual features without edge_geom.
+    2. Uses VICReg-style regularization to prevent representation collapse.
+    
+    VICReg Loss Components:
+        - Invariance: MSE between original and augmented node embeddings
+        - Variance: Encourage embedding dimensions to have high variance (prevent collapse)
+        - Covariance: Decorrelate embedding dimensions (prevent redundancy)
     
     Args:
-        model: The edge prediction model (can be DDP-wrapped or compiled)
+        model: The edge prediction model (must have get_node_embeddings method)
         satdino_fmap: (B, C, H, W) original SatDINO feature map
         coords: (B, N, 2) original node coordinates in [0, 1]
-        src: (B, E) source node indices for edges
-        dst: (B, E) destination node indices for edges
-        euclid_dist: (B, N, N) Euclidean distance matrix (rotation-invariant, reusable)
-        pred_orig_reg: (B, E) original view regression predictions (Teacher signal)
-        edge_valid: (B, E) optional edge validity mask
+        lambda_inv: Weight for invariance loss (default: 1.0)
+        lambda_var: Weight for variance loss (default: 1.0)
+        lambda_cov: Weight for covariance loss (default: 0.04)
+        var_threshold: Target std threshold for variance loss (default: 1.0)
+                      Embeddings are typically LayerNorm'd, so 1.0 is reasonable.
         
     Returns:
-        loss: Scalar tensor representing the consistency loss (MSE)
+        loss: Total VICReg loss scalar
+        loss_dict: Dictionary with individual loss components for logging
         
-    Note:
-        - Euclidean distances are rotation-invariant, so we can reuse the original
-          distance matrix. Only the direction features (dx, dy, sin, cos) need
-          to be recomputed based on transformed coordinates.
-        - We randomly select a non-identity transformation (1-7) for each call.
+    Reference:
+        Bardes et al., "VICReg: Variance-Invariance-Covariance Regularization
+        for Self-Supervised Learning", ICLR 2022
     """
     import torch.nn.functional as F
-    from roi_patch_modules import make_edge_geom_features
     
     # Randomly select a non-identity transformation (exclude 0 = identity)
     aug_id = random.randint(1, 7)
@@ -823,37 +877,60 @@ def calc_consistency_loss(
     # Apply geometric transformation on GPU
     coords_aug, fmap_aug = apply_d8_transform(coords, satdino_fmap, aug_id)
     
-    # Recompute edge geometry features based on transformed coordinates
-    # Note: euclid_dist is rotation-invariant and can be reused
-    edge_geom_aug = make_edge_geom_features(coords_aug, src, dst, euclid_dist)
+    # Get raw model (unwrap DDP/compile)
+    model_raw = _get_model_raw(model)
     
-    # Forward pass with augmented view (Student)
-    # Handle DDP wrapping and torch.compile wrapping
-    if hasattr(model, 'module'):
-        # DDP wrapped
-        pred_aug = model.module(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-    elif hasattr(model, '_orig_mod'):
-        # torch.compile wrapped
-        if hasattr(model._orig_mod, 'module'):
-            # torch.compile wrapping DDP
-            pred_aug = model._orig_mod.module(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-        else:
-            pred_aug = model._orig_mod(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-    else:
-        pred_aug = model(fmap_aug, coords_aug, src, dst, edge_geom_aug)
+    # Extract pure visual features (node embeddings) - NO edge_geom involved
+    # This forces the model to learn rotation-invariant visual features
+    # Shape: (B, N, D) where D is embedding_dim
+    feat_orig = model_raw.get_node_embeddings(satdino_fmap, coords)
+    feat_aug = model_raw.get_node_embeddings(fmap_aug, coords_aug)
     
-    pred_reg_aug = pred_aug['reg']
+    B, N, D = feat_orig.shape
     
-    # Teacher target: detach original prediction to stop gradients
-    target = pred_orig_reg.detach()
+    # Flatten to (B*N, D) for computing statistics
+    x = feat_orig.reshape(-1, D)  # (B*N, D)
+    y = feat_aug.reshape(-1, D)   # (B*N, D)
     
-    # Compute consistency loss (MSE)
-    if edge_valid is not None:
-        # Only compute loss on valid edges
-        valid_mask = edge_valid.float()
-        mse = (pred_reg_aug - target) ** 2
-        loss = (mse * valid_mask).sum() / valid_mask.sum().clamp(min=1.0)
-    else:
-        loss = F.mse_loss(pred_reg_aug, target)
+    # ==========================================
+    # 1. Invariance Loss (MSE)
+    # ==========================================
+    # Visual features should be the same after geometric transformation
+    loss_inv = F.mse_loss(x, y)
     
-    return loss
+    # ==========================================
+    # 2. Variance Loss (prevent collapse to constant)
+    # ==========================================
+    # Encourage each dimension to have std >= var_threshold
+    # This prevents the model from outputting constant values
+    std_x = torch.sqrt(x.var(dim=0) + 1e-4)  # (D,)
+    std_y = torch.sqrt(y.var(dim=0) + 1e-4)  # (D,)
+    loss_var = torch.mean(F.relu(var_threshold - std_x)) + torch.mean(F.relu(var_threshold - std_y))
+    
+    # ==========================================
+    # 3. Covariance Loss (prevent dimension collapse)
+    # ==========================================
+    # Decorrelate different dimensions to prevent redundancy
+    # This encourages the model to use all embedding dimensions effectively
+    x_centered = x - x.mean(dim=0)
+    y_centered = y - y.mean(dim=0)
+    
+    cov_x = (x_centered.T @ x_centered) / (x.shape[0] - 1)  # (D, D)
+    cov_y = (y_centered.T @ y_centered) / (y.shape[0] - 1)  # (D, D)
+    
+    # Only penalize off-diagonal elements (correlations between different dimensions)
+    loss_cov = _off_diagonal(cov_x).pow_(2).sum().div(D) + \
+               _off_diagonal(cov_y).pow_(2).sum().div(D)
+    
+    # ==========================================
+    # Total Loss
+    # ==========================================
+    loss = lambda_inv * loss_inv + lambda_var * loss_var + lambda_cov * loss_cov
+    
+    loss_dict = {
+        'inv': loss_inv.item(),
+        'var': loss_var.item(),
+        'cov': loss_cov.item(),
+    }
+    
+    return loss, loss_dict

@@ -201,85 +201,100 @@ def calc_fmow_consistency_loss(
     fmow_loader: FMoWUnsupervisedLoader,
     batch_size: int,
     problem_size: int = 20,
-    max_edges_per_sample: int = 50,  # Reduced from 100 to save memory
     device: str = 'cuda',
-) -> torch.Tensor:
+    lambda_inv: float = 1.0,
+    lambda_var: float = 1.0,
+    lambda_cov: float = 0.04,
+    var_threshold: float = 1.0,
+) -> tuple:
     """
-    Calculate consistency loss using FMoW unsupervised data.
+    Feature-level VICReg consistency loss using FMoW unsupervised data.
     
     This function samples FMoW feature maps and random coordinates,
-    then computes consistency loss by comparing predictions under
-    different geometric transformations.
+    then computes VICReg consistency loss on node embeddings (pure visual features).
     
-    Memory-optimized: Uses no_grad for teacher prediction to reduce VRAM usage.
+    Unlike output-level consistency, this approach:
+    1. Forces the visual encoder to learn rotation-invariant features
+    2. Cannot be "cheated" by geometric shortcuts (euclid_dist)
+    3. Uses VICReg regularization to prevent representation collapse
     
     Args:
-        model: The edge prediction model
+        model: The edge prediction model (must have get_node_embeddings method)
         fmow_loader: FMoW data loader
         batch_size: Number of samples
         problem_size: Number of nodes per sample
-        max_edges_per_sample: Maximum edges for edge prediction (reduced for memory)
         device: Compute device
+        lambda_inv: Weight for invariance loss (default: 1.0)
+        lambda_var: Weight for variance loss (default: 1.0)
+        lambda_cov: Weight for covariance loss (default: 0.04)
+        var_threshold: Target std threshold for variance loss (default: 1.0)
         
     Returns:
-        loss: Consistency loss scalar
+        loss: Total VICReg loss scalar
+        loss_dict: Dictionary with individual loss components for logging
     """
     import torch.nn.functional as F
-    from utils_pretrain import apply_d8_transform
-    from roi_patch_modules import make_edge_geom_features, pairwise_euclidean
+    from utils_pretrain import apply_d8_transform, _get_model_raw, _off_diagonal
     
     # Sample FMoW feature maps with random coordinates
     satdino_fmap, coords = fmow_loader.sample_with_random_coords(
         batch_size, problem_size
     )
     
-    # Build random edges (sample a subset of all possible edges)
-    B, N = coords.shape[:2]
-    all_edges = []
-    for i in range(N):
-        for j in range(N):
-            if i != j:
-                all_edges.append((i, j))
-    
-    # Sample random edges per batch
-    num_edges = min(max_edges_per_sample, len(all_edges))
-    sampled_edge_indices = np.random.choice(len(all_edges), size=num_edges, replace=False)
-    sampled_edges = [all_edges[i] for i in sampled_edge_indices]
-    
-    src = torch.tensor([e[0] for e in sampled_edges], device=device).unsqueeze(0).expand(B, -1)
-    dst = torch.tensor([e[1] for e in sampled_edges], device=device).unsqueeze(0).expand(B, -1)
-    
-    # Compute Euclidean distances
-    euclid_dist = pairwise_euclidean(coords)  # [B, N, N]
-    
-    # Edge geometry features
-    edge_geom = make_edge_geom_features(coords, src, dst, euclid_dist)
-    
-    # Random geometric transformation (prepare augmented inputs first)
+    # Random geometric transformation
     aug_id = np.random.randint(1, 8)  # 1-7 (exclude identity)
     coords_aug, fmap_aug = apply_d8_transform(coords, satdino_fmap, aug_id)
-    edge_geom_aug = make_edge_geom_features(coords_aug, src, dst, euclid_dist)
     
-    # Teacher prediction (original view) - no gradient needed
-    # This saves significant VRAM by not storing activations for backward
-    with torch.no_grad():
-        pred_orig = model(satdino_fmap, coords, src, dst, edge_geom)
-        target = pred_orig['reg'].clone()  # Clone to ensure it's detached
+    # Get raw model (unwrap DDP/compile)
+    model_raw = _get_model_raw(model)
     
-    # Clear some memory before student forward
-    # Note: del is sufficient - PyTorch's caching allocator will reuse the memory
-    # Do NOT use torch.cuda.empty_cache() here as it forces CUDA sync and hurts performance
-    del satdino_fmap, coords, edge_geom, pred_orig
+    # Extract pure visual features (node embeddings) - NO edge_geom involved
+    # Shape: (B, N, D) where D is embedding_dim
+    feat_orig = model_raw.get_node_embeddings(satdino_fmap, coords)
+    feat_aug = model_raw.get_node_embeddings(fmap_aug, coords_aug)
     
-    # Student prediction (augmented view) - needs gradient for learning
-    # This goes through model (including DDP wrapper) for proper gradient sync
-    pred_aug = model(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-    pred_aug_reg = pred_aug['reg']
+    B, N, D = feat_orig.shape
     
-    # Consistency loss: student should match teacher
-    loss = F.mse_loss(pred_aug_reg, target)
+    # Flatten to (B*N, D) for computing statistics
+    x = feat_orig.reshape(-1, D)  # (B*N, D)
+    y = feat_aug.reshape(-1, D)   # (B*N, D)
     
-    return loss
+    # ==========================================
+    # 1. Invariance Loss (MSE)
+    # ==========================================
+    loss_inv = F.mse_loss(x, y)
+    
+    # ==========================================
+    # 2. Variance Loss (prevent collapse to constant)
+    # ==========================================
+    std_x = torch.sqrt(x.var(dim=0) + 1e-4)  # (D,)
+    std_y = torch.sqrt(y.var(dim=0) + 1e-4)  # (D,)
+    loss_var = torch.mean(F.relu(var_threshold - std_x)) + torch.mean(F.relu(var_threshold - std_y))
+    
+    # ==========================================
+    # 3. Covariance Loss (prevent dimension collapse)
+    # ==========================================
+    x_centered = x - x.mean(dim=0)
+    y_centered = y - y.mean(dim=0)
+    
+    cov_x = (x_centered.T @ x_centered) / (x.shape[0] - 1)  # (D, D)
+    cov_y = (y_centered.T @ y_centered) / (y.shape[0] - 1)  # (D, D)
+    
+    loss_cov = _off_diagonal(cov_x).pow_(2).sum().div(D) + \
+               _off_diagonal(cov_y).pow_(2).sum().div(D)
+    
+    # ==========================================
+    # Total Loss
+    # ==========================================
+    loss = lambda_inv * loss_inv + lambda_var * loss_var + lambda_cov * loss_cov
+    
+    loss_dict = {
+        'inv': loss_inv.item(),
+        'var': loss_var.item(),
+        'cov': loss_cov.item(),
+    }
+    
+    return loss, loss_dict
 
 
 # Test code

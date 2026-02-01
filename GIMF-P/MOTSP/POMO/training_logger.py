@@ -142,16 +142,19 @@ class ExperimentTracker:
         self.run_name = run_name
         self.logger = logger or logging.getLogger(__name__)
     
-    def add_experiment(self, config: Dict[str, Any]):
+    def add_experiment(self, config: Dict[str, Any], script_path: str = None):
         """
         Add a new experiment to Excel tracking.
         
         Args:
             config: Dictionary containing experiment configuration
+            script_path: Optional path to bash script for automatic parameter extraction.
+                        If provided, parameters will be extracted from the script and
+                        merged with the config (config takes precedence).
         """
         try:
             from experiment_manager import add_experiment
-            add_experiment(self.run_name, config)
+            add_experiment(self.run_name, config, script_path=script_path)
             self.logger.info(f"Added experiment '{self.run_name}' to experiment_tracking.xlsx")
         except Exception as e:
             self.logger.warning(f"Failed to add experiment to Excel: {e}")

@@ -164,7 +164,8 @@ def validate(model, env, data_loader, args, device, logger, is_ddp=False, val_se
                 satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
             
             # Validate channel count on first batch to catch env/model mismatch early (full model only)
-            if batch_idx == 0 and args.model_type == "full":
+            # Skip check when satdino_only=1 since xy_img is not used by the model
+            if batch_idx == 0 and args.model_type == "full" and not args.satdino_only:
                 assert xy_img.shape[1] == args.in_channels, \
                     f"xy_img channels ({xy_img.shape[1]}) != args.in_channels ({args.in_channels}). " \
                     f"Check env_params['in_channels'] and args.use_point_channel consistency."
@@ -367,7 +368,8 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             satdino_fmap = fmap.unsqueeze(0).expand(args.batch_size, -1, -1, -1)
         
         # Validate channel count on first batch to catch env/model mismatch early (full model only)
-        if batch_idx == 0 and args.model_type == "full":
+        # Skip check when satdino_only=1 since xy_img is not used by the model
+        if batch_idx == 0 and args.model_type == "full" and not args.satdino_only:
             assert xy_img.shape[1] == args.in_channels, \
                 f"xy_img channels ({xy_img.shape[1]}) != args.in_channels ({args.in_channels}). " \
                 f"Check env_params['in_channels'] and args.use_point_channel consistency."
@@ -456,42 +458,54 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
             loss = loss_dict['total']
             
             # =======================================================
-            # Unsupervised Consistency Loss
+            # Feature-level VICReg Consistency Loss
             # =======================================================
-            # This loss enforces geometric invariance: predictions should be
-            # consistent when the map is rotated or flipped. This helps the model
-            # learn rotation-invariant visual features instead of memorizing coordinates.
+            # This loss enforces rotation-invariant visual feature learning using
+            # VICReg (Variance-Invariance-Covariance Regularization).
+            # 
+            # Key improvements over output-level consistency:
+            # 1. Works on node_embeddings (pure visual features), NOT final predictions
+            # 2. Cannot be "cheated" by geometric shortcuts (euclid_dist is not involved)
+            # 3. Uses VICReg regularization to prevent representation collapse
+            #
+            # VICReg Components:
+            # - Invariance: Features should match after geometric transformation
+            # - Variance: Each embedding dimension should have high variance
+            # - Covariance: Different dimensions should be decorrelated
             loss_cons = torch.tensor(0.0, device=device)
+            cons_details = {'inv': 0.0, 'var': 0.0, 'cov': 0.0}
             if args.lambda_cons > 0 and args.model_type == "simple":
                 # Only supported for simple model (SimpleSatDINOEdgeModel)
-                # which uses satdino_fmap directly
-                loss_cons = calc_consistency_loss(
+                # which has get_node_embeddings method
+                loss_cons, cons_details = calc_consistency_loss(
                     model=model,
                     satdino_fmap=satdino_fmap,
                     coords=coords,
-                    src=src,
-                    dst=dst,
-                    euclid_dist=eu,
-                    pred_orig_reg=pred['reg'],
-                    edge_valid=edge_valid,
+                    lambda_inv=args.vicreg_lambda_inv,
+                    lambda_var=args.vicreg_lambda_var,
+                    lambda_cov=args.vicreg_lambda_cov,
+                    var_threshold=args.vicreg_var_threshold,
                 )
                 loss = loss + args.lambda_cons * loss_cons
             
             # =======================================================
-            # FMoW Unsupervised Consistency Loss
+            # FMoW Feature-level VICReg Consistency Loss
             # =======================================================
             # This loss uses diverse satellite imagery (FMoW dataset) to improve
-            # feature generalization. It enforces geometric invariance on images
-            # the model hasn't seen during training, increasing visual variance.
+            # feature generalization with VICReg on unseen image types.
             loss_fmow = torch.tensor(0.0, device=device)
+            fmow_details = {'inv': 0.0, 'var': 0.0, 'cov': 0.0}
             if fmow_loader is not None and args.lambda_fmow > 0 and args.model_type == "simple":
-                loss_fmow = calc_fmow_consistency_loss(
+                loss_fmow, fmow_details = calc_fmow_consistency_loss(
                     model=model,
                     fmow_loader=fmow_loader,
                     batch_size=args.fmow_batch_size,
                     problem_size=current_problem_size,
-                    max_edges_per_sample=args.max_edges_per_sample,
                     device=device,
+                    lambda_inv=args.vicreg_lambda_inv,
+                    lambda_var=args.vicreg_lambda_var,
+                    lambda_cov=args.vicreg_lambda_cov,
+                    var_threshold=args.vicreg_var_threshold,
                 )
                 loss = loss + args.lambda_fmow * loss_fmow
             
@@ -530,8 +544,17 @@ def train_epoch(model, env, data_loader, optimizer, epoch, args, device, logger,
         n += 1
         
         if batch_idx % 20 == 0:
-            cons_str = f" cons={loss_cons.item():.4f}" if args.lambda_cons > 0 else ""
-            fmow_str = f" fmow={loss_fmow.item():.4f}" if (fmow_loader is not None and args.lambda_fmow > 0) else ""
+            # Show VICReg components for better monitoring
+            if args.lambda_cons > 0:
+                cons_val = loss_cons.item() if isinstance(loss_cons, torch.Tensor) else loss_cons
+                cons_str = f" cons={cons_val:.4f}(inv={cons_details['inv']:.4f},var={cons_details['var']:.4f},cov={cons_details['cov']:.4f})"
+            else:
+                cons_str = ""
+            if fmow_loader is not None and args.lambda_fmow > 0:
+                fmow_val = loss_fmow.item() if isinstance(loss_fmow, torch.Tensor) else loss_fmow
+                fmow_str = f" fmow={fmow_val:.4f}(inv={fmow_details['inv']:.4f},var={fmow_details['var']:.4f})"
+            else:
+                fmow_str = ""
             logger.info(f"[E{epoch:03d}][{batch_idx:04d}] loss={loss.item():.4f}{cons_str}{fmow_str}")
     
     return {
@@ -630,12 +653,26 @@ def main():
     parser.add_argument("--pairwise_easy_delta", type=float, default=0.3,
                         help="GT difference threshold for easy pairs")
     
-    # Unsupervised Consistency Loss (for better generalization to unseen maps)
+    # Feature-level VICReg Consistency Loss (for better generalization to unseen maps)
     parser.add_argument("--lambda_cons", type=float, default=0.0,
-                        help="Weight for unsupervised consistency loss (0 = disabled, 0.5-1.0 recommended). "
-                             "This loss enforces geometric invariance: model predictions should be consistent "
-                             "when the map is rotated or flipped. Helps prevent coordinate memorization and "
-                             "improves generalization to unseen maps. Only works with model_type='simple'.")
+                        help="Weight for feature-level VICReg consistency loss (0 = disabled, 0.5-1.0 recommended). "
+                             "This loss enforces rotation-invariant visual feature learning using VICReg. "
+                             "Works on node_embeddings (pure visual features) to prevent geometric shortcuts. "
+                             "Only works with model_type='simple'.")
+    
+    # VICReg hyperparameters (shared by both consistency losses)
+    parser.add_argument("--vicreg_lambda_inv", type=float, default=1.0,
+                        help="VICReg invariance loss weight (default: 1.0). "
+                             "MSE between original and augmented visual features.")
+    parser.add_argument("--vicreg_lambda_var", type=float, default=1.0,
+                        help="VICReg variance loss weight (default: 1.0). "
+                             "Prevents embedding dimensions from collapsing to constant.")
+    parser.add_argument("--vicreg_lambda_cov", type=float, default=0.04,
+                        help="VICReg covariance loss weight (default: 0.04). "
+                             "Decorrelates embedding dimensions to prevent redundancy.")
+    parser.add_argument("--vicreg_var_threshold", type=float, default=1.0,
+                        help="Target std threshold for variance loss (default: 1.0). "
+                             "Embeddings are typically LayerNorm'd, so 1.0 is reasonable.")
     
     # FMoW Unsupervised Data (for increased visual variance in training)
     parser.add_argument("--fmow_root", type=str, default='',
@@ -666,6 +703,9 @@ def main():
                         help="Number of self-attention layers for simple model (default: 2)")
     parser.add_argument("--fmap_size", type=int, default=14,
                         help="SatDINO feature map spatial size (default: 14)")
+    parser.add_argument("--roi_grid_size", type=int, default=7,
+                        help="ROI sampling grid size (default: 7 to match ~7x7 coverage in 14x14 fmap). "
+                             "This determines how many points are sampled per ROI dimension.")
     
     # Directional Edge Head (preserves spatial structure via cross-attention)
     parser.add_argument("--use_directional_head", type=int, default=0,
@@ -903,11 +943,12 @@ def main():
         feature_info = f", feature_mode={args.feature_mode}" if args.use_directional_head else ""
         logger.info(f"Using SimpleSatDINOEdgeModel (ROI self-attention only, {head_type}{feature_info})")
         logger.info(f"Anti-overfitting: instance_norm={args.use_instance_norm}, feature_dropout={args.feature_dropout}")
+        logger.info(f"ROI grid size: {args.roi_grid_size}x{args.roi_grid_size} = {args.roi_grid_size**2} patches per node")
         model = SimpleSatDINOEdgeModel(
             satdino_dim=args.satdino_dim,
             fmap_size=args.fmap_size,
             img_size=args.img_size,
-            roi_grid_size=args.roi_size // args.patch_size,  # 64/16 = 4
+            roi_grid_size=args.roi_grid_size,  # 7 to match ~7x7 ROI coverage in 14x14 fmap
             embedding_dim=args.embedding_dim,
             num_attn_layers=args.num_attn_layers,
             num_heads=args.num_heads,
@@ -978,10 +1019,11 @@ def main():
     scaler = GradScaler('cuda')
     logger.info("Mixed precision training (AMP) enabled with GradScaler")
     
-    # Add experiment to Excel
+    # Add experiment to Excel (with automatic parameter extraction from bash script)
     if is_main_process(rank) and experiment_tracker is not None:
-        experiment_config = build_roi_experiment_config(args)
-        experiment_tracker.add_experiment(experiment_config)
+        experiment_config = build_roi_experiment_config(args, use_all_args=True)
+        script_path = getattr(args, 'script_path', None)
+        experiment_tracker.add_experiment(experiment_config, script_path=script_path)
     
     # FMoW Unsupervised Data Loader (optional, for visual variance training)
     fmow_loader = None
