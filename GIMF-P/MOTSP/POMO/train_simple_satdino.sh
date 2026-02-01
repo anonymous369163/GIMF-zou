@@ -84,13 +84,13 @@ roi_patch_pretrain.py \
     --lambda_cls 0.0 \
     --ranking_loss_weight 0.5 \
     --ranking_temperature 0.1 \
-    --pairwise_loss_weight 1.0 \
+    --pairwise_loss_weight 2.0 \
     --pairwise_margin 0.1 \
     --pairwise_epsilon 0.10 \
     --pairwise_delta 0.15 \
-    --pairwise_easy_ratio 0.25 \
+    --pairwise_easy_ratio 0.0    \
     --pairwise_easy_delta 0.3 \
-    --lambda_cons 100 \
+    --lambda_cons 30 \
     --satdino_only 1 \
     --satdino_dim 384 \
     --dataset_root ../../../MMDataset/Gen_dataset_V2/Gen_dataset \

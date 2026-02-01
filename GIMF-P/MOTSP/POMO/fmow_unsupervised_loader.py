@@ -201,7 +201,7 @@ def calc_fmow_consistency_loss(
     fmow_loader: FMoWUnsupervisedLoader,
     batch_size: int,
     problem_size: int = 20,
-    max_edges_per_sample: int = 100,
+    max_edges_per_sample: int = 50,  # Reduced from 100 to save memory
     device: str = 'cuda',
 ) -> torch.Tensor:
     """
@@ -211,12 +211,14 @@ def calc_fmow_consistency_loss(
     then computes consistency loss by comparing predictions under
     different geometric transformations.
     
+    Memory-optimized: Uses no_grad for teacher prediction to reduce VRAM usage.
+    
     Args:
         model: The edge prediction model
         fmow_loader: FMoW data loader
         batch_size: Number of samples
         problem_size: Number of nodes per sample
-        max_edges_per_sample: Maximum edges for edge prediction
+        max_edges_per_sample: Maximum edges for edge prediction (reduced for memory)
         device: Compute device
         
     Returns:
@@ -253,34 +255,29 @@ def calc_fmow_consistency_loss(
     # Edge geometry features
     edge_geom = make_edge_geom_features(coords, src, dst, euclid_dist)
     
-    # Original forward pass
-    pred_orig = model(satdino_fmap, coords, src, dst, edge_geom)
-    pred_orig_reg = pred_orig['reg']
-    
-    # Random geometric transformation
+    # Random geometric transformation (prepare augmented inputs first)
     aug_id = np.random.randint(1, 8)  # 1-7 (exclude identity)
     coords_aug, fmap_aug = apply_d8_transform(coords, satdino_fmap, aug_id)
-    
-    # Recompute edge geometry for augmented coords
     edge_geom_aug = make_edge_geom_features(coords_aug, src, dst, euclid_dist)
     
-    # Augmented forward pass
-    # Handle model wrapping (DDP, compile)
-    if hasattr(model, 'module'):
-        pred_aug = model.module(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-    elif hasattr(model, '_orig_mod'):
-        if hasattr(model._orig_mod, 'module'):
-            pred_aug = model._orig_mod.module(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-        else:
-            pred_aug = model._orig_mod(fmap_aug, coords_aug, src, dst, edge_geom_aug)
-    else:
-        pred_aug = model(fmap_aug, coords_aug, src, dst, edge_geom_aug)
+    # Teacher prediction (original view) - no gradient needed
+    # This saves significant VRAM by not storing activations for backward
+    with torch.no_grad():
+        pred_orig = model(satdino_fmap, coords, src, dst, edge_geom)
+        target = pred_orig['reg'].clone()  # Clone to ensure it's detached
     
+    # Clear some memory before student forward
+    # Note: del is sufficient - PyTorch's caching allocator will reuse the memory
+    # Do NOT use torch.cuda.empty_cache() here as it forces CUDA sync and hurts performance
+    del satdino_fmap, coords, edge_geom, pred_orig
+    
+    # Student prediction (augmented view) - needs gradient for learning
+    # This goes through model (including DDP wrapper) for proper gradient sync
+    pred_aug = model(fmap_aug, coords_aug, src, dst, edge_geom_aug)
     pred_aug_reg = pred_aug['reg']
     
-    # Consistency loss: predictions should match under transformations
-    # Teacher (original) is detached
-    loss = F.mse_loss(pred_aug_reg, pred_orig_reg.detach())
+    # Consistency loss: student should match teacher
+    loss = F.mse_loss(pred_aug_reg, target)
     
     return loss
 

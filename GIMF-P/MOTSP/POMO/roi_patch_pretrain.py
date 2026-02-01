@@ -24,6 +24,7 @@ sys.path.insert(0, "../..")
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.amp import autocast, GradScaler
 
@@ -780,6 +781,7 @@ def main():
         # V2 Dataset: mixed problem sizes with seen/unseen validation
         logger.info(f"Using V2 dataset with mixed problem sizes (p20/p50)")
         
+        # 1. Get dataset config lists (paths only, no actual data loading yet)
         datasets_v2 = build_datasets_with_random_split_v2(
             dataset_root=args.dataset_root,
             split_seed=args.seed,
@@ -789,14 +791,48 @@ def main():
             val_seen_total=args.val_seen_total,
         )
         
-        # Create loaders for each dataset type
+        # 2. [DDP Optimization] Data Sharding for training sets
+        # Each GPU only loads 1/world_size of the training data
+        # This reduces IO contention and memory usage by world_size times
+        if is_ddp:
+            def shard_list(lst, r, ws):
+                """Shard a list across ranks: each rank gets lst[rank::world_size]"""
+                if not lst:
+                    return []
+                return lst[r::ws]
+            
+            logger.info(f"[DDP Sharding] Rank {rank}/{world_size} - Applying dataset sharding")
+            
+            # Shard training sets
+            if datasets_v2['train_p20']:
+                orig_len = len(datasets_v2['train_p20'])
+                datasets_v2['train_p20'] = shard_list(datasets_v2['train_p20'], rank, world_size)
+                logger.info(f"  Train P20: {orig_len} -> {len(datasets_v2['train_p20'])} datasets")
+            
+            if datasets_v2['train_p50']:
+                orig_len = len(datasets_v2['train_p50'])
+                datasets_v2['train_p50'] = shard_list(datasets_v2['train_p50'], rank, world_size)
+                logger.info(f"  Train P50: {orig_len} -> {len(datasets_v2['train_p50'])} datasets")
+            
+            # Validation sets: only load on rank 0
+            # Other ranks set to empty to save memory
+            if rank != 0:
+                datasets_v2['val_seen_p20'] = []
+                datasets_v2['val_seen_p50'] = []
+                datasets_v2['val_unseen_p20'] = []
+                datasets_v2['val_unseen_p50'] = []
+                logger.info("  Validation sets: cleared (non-zero rank)")
+            else:
+                logger.info("  Validation sets: kept full (rank 0)")
+        
+        # 3. Create loaders (actual NPZ loading happens here)
         train_loader_p20 = MultiDatasetLoaderV2(datasets_v2['train_p20'], switch_interval=1) if datasets_v2['train_p20'] else None
         train_loader_p50 = MultiDatasetLoaderV2(datasets_v2['train_p50'], switch_interval=1) if datasets_v2['train_p50'] else None
         
         # Mixed size training loader
         train_loader = MixedSizeDatasetLoader(train_loader_p20, train_loader_p50)
         
-        # Validation loaders
+        # Validation loaders (only created on rank 0 in DDP mode)
         if datasets_v2['val_seen_p20']:
             val_loaders_v2['seen_p20'] = MultiDatasetLoaderV2(datasets_v2['val_seen_p20'], switch_interval=1)
         if datasets_v2['val_seen_p50']:
@@ -806,8 +842,9 @@ def main():
         if datasets_v2['val_unseen_p50']:
             val_loaders_v2['unseen_p50'] = MultiDatasetLoaderV2(datasets_v2['val_unseen_p50'], switch_interval=1)
         
-        logger.info(f"V2 Validation loaders: {list(val_loaders_v2.keys())}")
-        logger.info(f"Unseen maps: {datasets_v2['unseen_map_names']}")
+        if is_main_process(rank):
+            logger.info(f"V2 Validation loaders: {list(val_loaders_v2.keys())}")
+            logger.info(f"Unseen maps: {datasets_v2['unseen_map_names']}")
         
         # For backward compatibility, use seen_p20 as default val_loader
         val_loader = val_loaders_v2.get('seen_p20', train_loader_p20)
@@ -930,8 +967,10 @@ def main():
     # PyTorch Compile: JIT compilation for faster training (PyTorch 2.0+)
     # mode="reduce-overhead" is optimized for training with dynamic shapes
     # Note: First epoch will be slower due to compilation overhead
-    model = torch.compile(model, mode="reduce-overhead")
-    logger.info("PyTorch compile enabled (mode=reduce-overhead)")
+    # DISABLED: torch.compile may cause SIGSEGV with DDP + dist.barrier()
+    # Uncomment to enable: model = torch.compile(model, mode="reduce-overhead")
+    # logger.info("PyTorch compile enabled (mode=reduce-overhead)")
+    logger.info("PyTorch compile DISABLED (DDP compatibility)")
     
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     
@@ -982,65 +1021,74 @@ def main():
                 training_logger.log_learning_rate(optimizer.param_groups[0]['lr'], epoch)
             
             if epoch % args.val_interval == 0:
-                if use_v2 and val_loaders_v2:
-                    # V2: Validate on all validation sets separately
-                    # Results are recorded to TensorBoard as:
-                    #   - Val/seen_p20/Loss, Val/seen_p20/Spearman_Model, ...
-                    #   - Val/seen_p50/Loss, Val/seen_p50/Spearman_Model, ...
-                    #   - Val/unseen_p20/Loss, Val/unseen_p20/Spearman_Model, ...
-                    #   - Val/unseen_p50/Loss, Val/unseen_p50/Spearman_Model, ...
-                    all_val_losses = []
-                    all_val_metrics = {}
-                    
-                    for val_name, val_ldr in val_loaders_v2.items():
-                        # Determine problem_size from val_name
-                        if 'p20' in val_name:
-                            ps = 20
-                        elif 'p50' in val_name:
-                            ps = 50
-                        else:
-                            ps = args.problem_size
+                # [DDP Optimization] Validation only on rank 0
+                # Other ranks wait at the barrier below
+                if is_main_process(rank):
+                    if use_v2 and val_loaders_v2:
+                        # V2: Validate on all validation sets separately
+                        # Results are recorded to TensorBoard as:
+                        #   - Val/seen_p20/Loss, Val/seen_p20/Spearman_Model, ...
+                        #   - Val/seen_p50/Loss, Val/seen_p50/Spearman_Model, ...
+                        #   - Val/unseen_p20/Loss, Val/unseen_p20/Spearman_Model, ...
+                        #   - Val/unseen_p50/Loss, Val/unseen_p50/Spearman_Model, ...
+                        all_val_losses = []
+                        all_val_metrics = {}
                         
-                        val_metrics_item = validate(
-                            model, env, val_ldr, args, device, logger, is_ddp, 
-                            use_amp=True, problem_size=ps, val_name=f"VAL_{val_name.upper()}"
-                        )
+                        for val_name, val_ldr in val_loaders_v2.items():
+                            # Determine problem_size from val_name
+                            if 'p20' in val_name:
+                                ps = 20
+                            elif 'p50' in val_name:
+                                ps = 50
+                            else:
+                                ps = args.problem_size
+                            
+                            val_metrics_item = validate(
+                                model, env, val_ldr, args, device, logger, is_ddp=False,  # Set is_ddp=False since only rank 0 validates
+                                use_amp=True, problem_size=ps, val_name=f"VAL_{val_name.upper()}"
+                            )
+                            
+                            # Store metrics with val_name prefix
+                            all_val_metrics[val_name] = val_metrics_item
+                            
+                            # Log to TensorBoard with specific prefix (e.g., "Val/seen_p20")
+                            if training_logger is not None:
+                                training_logger.log_val_metrics(val_metrics_item, epoch, prefix=f"Val/{val_name}")
+                            
+                            all_val_losses.append(val_metrics_item['loss'])
                         
-                        # Store metrics with val_name prefix
-                        all_val_metrics[val_name] = val_metrics_item
+                        # Use average of all validation losses as the primary metric
+                        val = sum(all_val_losses) / len(all_val_losses) if all_val_losses else float('inf')
+                        val_metrics = {'loss': val, 'avg_all_val_loss': val}
                         
-                        # Log to TensorBoard with specific prefix (e.g., "Val/seen_p20")
+                        # Also log the average loss
                         if training_logger is not None:
-                            training_logger.log_val_metrics(val_metrics_item, epoch, prefix=f"Val/{val_name}")
+                            training_logger.log_val_metrics({'loss': val}, epoch, prefix="Val/avg")
+                    else:
+                        # V1: Single validation set
+                        val_metrics = validate(model, env, val_loader, args, device, logger, is_ddp=False, use_amp=True)
+                        val = val_metrics['loss']
                         
-                        all_val_losses.append(val_metrics_item['loss'])
+                        if training_logger is not None:
+                            training_logger.log_val_metrics(val_metrics, epoch)
                     
-                    # Use average of all validation losses as the primary metric
-                    val = sum(all_val_losses) / len(all_val_losses) if all_val_losses else float('inf')
-                    val_metrics = {'loss': val, 'avg_all_val_loss': val}
-                    
-                    # Also log the average loss
-                    if training_logger is not None:
-                        training_logger.log_val_metrics({'loss': val}, epoch, prefix="Val/avg")
-                else:
-                    # V1: Single validation set
-                    val_metrics = validate(model, env, val_loader, args, device, logger, is_ddp, use_amp=True)
-                    val = val_metrics['loss']
-                    
-                    if training_logger is not None:
-                        training_logger.log_val_metrics(val_metrics, epoch)
+                    # Save best checkpoint (only rank 0)
+                    if val < best_val:
+                        best_val = val
+                        best_epoch = epoch
+                        best_val_metrics = val_metrics.copy()
+                        ckpt = {
+                            "epoch": epoch,
+                            "model": model_raw.state_dict(),
+                            "args": vars(args),
+                        }
+                        torch.save(ckpt, os.path.join(save_dir, "best.pt"))
+                        logger.info(f"Saved best checkpoint at epoch {epoch} (val={val:.4f})")
                 
-                if val < best_val and is_main_process(rank):
-                    best_val = val
-                    best_epoch = epoch
-                    best_val_metrics = val_metrics.copy()
-                    ckpt = {
-                        "epoch": epoch,
-                        "model": model_raw.state_dict(),
-                        "args": vars(args),
-                    }
-                    torch.save(ckpt, os.path.join(save_dir, "best.pt"))
-                    logger.info(f"Saved best checkpoint at epoch {epoch} (val={val:.4f})")
+                # DDP Barrier: Ensure all ranks sync after validation
+                # Prevents non-zero ranks from racing ahead while rank 0 validates
+                if is_ddp:
+                    dist.barrier()
             
             if epoch % max(10, args.val_interval) == 0 and is_main_process(rank):
                 torch.save({"model": model_raw.state_dict(), "epoch": epoch}, 
