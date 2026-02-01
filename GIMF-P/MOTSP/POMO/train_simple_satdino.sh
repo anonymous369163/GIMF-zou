@@ -1,38 +1,28 @@
 #!/bin/bash
-# Simplified SatDINO Edge Prediction Model with Feature-level VICReg
+# Simplified SatDINO Edge Prediction Model - Pure Regression
 # 
-# This is a minimal configuration with only:
+# This is a minimal configuration with ONLY:
 # - Regression Loss (Smooth L1): Predicts log(detour_ratio)
-# - Feature-level VICReg Loss: Enforces rotation-invariant visual feature learning
 #
-# No other losses are used (no classification, ranking, or pairwise losses).
-# No external unsupervised data (FMoW) is used.
+# No other losses are used:
+# - No classification loss
+# - No ranking/pairwise losses
+# - No unsupervised/consistency losses (VICReg disabled)
+# - No external unsupervised data (FMoW)
 #
 # =============================================================================
 # Loss Configuration:
 # =============================================================================
-# L_total = lambda_reg * L_reg + lambda_cons * L_vicreg
+# L_total = lambda_reg * L_reg
 #
 # L_reg: Smooth L1 loss on log(road_dist / euclid_dist)
-# L_vicreg: Feature-level VICReg on node_embeddings (pure visual features)
-#   - Invariance: Features should match after geometric transformation
-#   - Variance: Prevent representation collapse (each dim has std >= 1)
-#   - Covariance: Decorrelate embedding dimensions
-#
-# =============================================================================
-# VICReg Parameters:
-# =============================================================================
-# - vicreg_lambda_inv: Weight for invariance loss (default: 1.0)
-# - vicreg_lambda_var: Weight for variance loss (default: 1.0)
-# - vicreg_lambda_cov: Weight for covariance loss (default: 0.04)
-# - vicreg_var_threshold: Target std threshold (default: 1.0)
 #
 # =============================================================================
 # Anti-Overfitting Features:
 # =============================================================================
 # - Instance Normalization: Removes global style/lighting fingerprints
 # - High Feature Dropout (0.4): Prevents fingerprint dimension reliance
-# - VICReg: Forces rotation-invariant visual features (no geometric shortcuts)
+# - ROI grid size 7: Matches ~7x7 ROI coverage in 14x14 fmap
 
 cd /home/yuepeng/code2/MMDM/GIMF-S/GIMF-P/MOTSP/POMO
 
@@ -85,11 +75,7 @@ roi_patch_pretrain.py \
     --lambda_cls 0.0 \
     --ranking_loss_weight 0.0 \
     --pairwise_loss_weight 0.0 \
-    --lambda_cons 1.0 \
-    --vicreg_lambda_inv 1.0 \
-    --vicreg_lambda_var 1.0 \
-    --vicreg_lambda_cov 0.04 \
-    --vicreg_var_threshold 1.0 \
+    --lambda_cons 0.0 \
     --satdino_only 1 \
     --satdino_dim 384 \
     --dataset_root ../../../MMDataset/Gen_dataset_V2/Gen_dataset \
