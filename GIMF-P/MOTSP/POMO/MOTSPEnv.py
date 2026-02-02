@@ -21,6 +21,7 @@ class Reset_State:
     euclid_distance_matrix: torch.Tensor = None  # (batch, problem, problem) - precomputed Euclidean distance
     satdino_emb: torch.Tensor = None   # [384] - precomputed SatDINO cls_token for global context
     satdino_fmap: torch.Tensor = None  # [384, 14, 14] - precomputed SatDINO spatial feature map for corridor sampling
+    roadnet_gt: torch.Tensor = None    # (H, W) or (B, H, W) - aligned roadnet/basemap for auxiliary supervision (NOT input)
 
 @dataclass
 class Step_State:
@@ -342,6 +343,8 @@ class TSPEnv:
         
         # Store the (possibly transformed) satdino_fmap for this batch
         self.satdino_fmap_for_batch = satdino_fmap_for_batch
+        # Store the (possibly transformed) basemap/roadnet GT for this batch (for auxiliary supervision)
+        self.basemap_for_batch = basemap_for_batch
 
         # Image construction
         # Point representation is controlled by point_style parameter:
@@ -424,12 +427,14 @@ class TSPEnv:
         # Use satdino_fmap_for_batch (transformed version if augmentation is enabled)
         # instead of current_satdino_fmap (original cached version)
         satdino_fmap_to_return = getattr(self, 'satdino_fmap_for_batch', self.current_satdino_fmap)
+        roadnet_gt_to_return = getattr(self, 'basemap_for_batch', None)
         return Reset_State(
             self.problems, 
             self.xy_img, 
             self.euclid_distance_matrix, 
             self.current_satdino_emb,
-            satdino_fmap_to_return
+            satdino_fmap_to_return,
+            roadnet_gt_to_return
         ), reward, done
 
     def pre_step(self):

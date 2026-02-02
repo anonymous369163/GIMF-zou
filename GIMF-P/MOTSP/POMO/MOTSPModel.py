@@ -592,8 +592,12 @@ class TSPModel(nn.Module):
         For large-scale problems (N > edge_sparse_threshold), uses sparse mode
         to only compute edge predictions for top-k Euclidean neighbors.
         """
-        # Encode nodes
-        self.encoded_nodes = self.encoder(reset_state.problems, reset_state.xy_img)
+        # Encode nodes (optionally with SatDINO vision stream)
+        self.encoded_nodes = self.encoder(
+            reset_state.problems,
+            reset_state.xy_img,
+            satdino_fmap=getattr(reset_state, 'satdino_fmap', None),
+        )
         self.decoder.set_kv(self.encoded_nodes, node_size=reset_state.problems.size(1))
 
         self.edge_pred = None
@@ -1242,6 +1246,45 @@ class TSP_Encoder(nn.Module):
         
         # Cache for corridor feature map (used by edge head for corridor sampling)
         self.cached_corridor_fmap: Optional[torch.Tensor] = None
+
+        # ================================================================
+        # SatDINO Vision Stream + Local Visual Anchoring (for costmap-aux fusion)
+        # ================================================================
+        self.use_satdino_tokens = bool(self.model_params.get('use_precomputed_satdino', False))
+        self.satdino_dim = int(self.model_params.get('satdino_dim', 384))
+        # Project SatDINO patch tokens (384) to embedding_dim
+        self.satdino_token_proj = nn.Sequential(
+            nn.Linear(self.satdino_dim, embedding_dim),
+            nn.LayerNorm(embedding_dim),
+        )
+        # Fixed 14x14 pos embedding for SatDINO fmap tokens
+        self.satdino_pos_emb = nn.Parameter(torch.zeros(1, 14 * 14, embedding_dim))
+        nn.init.trunc_normal_(self.satdino_pos_emb, std=0.02)
+
+        # Local anchoring: sample satdino_fmap at node coords and inject into node stream
+        self.local_anchor_proj = nn.Sequential(
+            nn.Linear(self.satdino_dim, embedding_dim),
+            nn.LayerNorm(embedding_dim),
+        )
+        self.local_anchor_alpha = nn.Parameter(torch.tensor(0.10))
+
+        # Aux cost-map head (light decoder) from SatDINO fmap -> seg_logits at img_size
+        self.enable_costmap_head = bool(self.model_params.get('costmap_aux_enable', False))
+        self.costmap_out_size = int(self.model_params.get('img_size', 128))
+        # A lightweight upsampling decoder: 14 -> 28 -> 56 -> 112 -> interpolate to img_size
+        # Keep channels small to limit overhead.
+        self.costmap_decoder = nn.Sequential(
+            nn.Conv2d(self.satdino_dim, 128, kernel_size=1),
+            nn.GELU(),
+            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),   # 14 -> 28
+            nn.GELU(),
+            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),    # 28 -> 56
+            nn.GELU(),
+            nn.ConvTranspose2d(32, 16, kernel_size=4, stride=2, padding=1),    # 56 -> 112
+            nn.GELU(),
+            nn.Conv2d(16, 1, kernel_size=1),
+        )
+        self._seg_logits: Optional[torch.Tensor] = None
         
         # ================================================================
         # Scheme A: basemap -> node-level semantic feature injection
@@ -1848,7 +1891,7 @@ class TSP_Encoder(nn.Module):
 
         return tok
 
-    def forward(self, data, img):
+    def forward(self, data, img, satdino_fmap: Optional[torch.Tensor] = None):
         """Encode nodes and (optionally) basemap context.
 
         Args:
@@ -1872,7 +1915,68 @@ class TSP_Encoder(nn.Module):
         # Initialize roi_token for per-layer injection
         roi_token = None
         
-        if self.use_node_basemap:
+        # ============================================================
+        # SatDINO token path (preferred when satdino_fmap is provided)
+        # - No GT basemap in input
+        # - img tokens come from satdino_fmap
+        # - optional local anchoring injects node-aligned satdino features
+        # ============================================================
+        if self.use_satdino_tokens and satdino_fmap is not None:
+            # Env returns satdino_fmap as (C, Hf, Wf); expand to (B, C, Hf, Wf) to match batch.
+            expected_B = int(data.size(0))
+            if satdino_fmap.dim() == 3:
+                satdino_fmap = satdino_fmap.unsqueeze(0).expand(expected_B, -1, -1, -1)
+            elif satdino_fmap.dim() == 4:
+                if int(satdino_fmap.size(0)) != expected_B:
+                    if int(satdino_fmap.size(0)) == 1:
+                        satdino_fmap = satdino_fmap.expand(expected_B, -1, -1, -1)
+                    else:
+                        raise ValueError(
+                            f"satdino_fmap batch size {int(satdino_fmap.size(0))} != data batch size {expected_B}; "
+                            f"satdino_fmap shape={tuple(satdino_fmap.shape)}"
+                        )
+            else:
+                raise ValueError(
+                    f"satdino_fmap must be a 3D (C,H,W) or 4D (B,C,H,W) tensor, "
+                    f"got dim={satdino_fmap.dim()} shape={tuple(satdino_fmap.shape)}"
+                )
+
+            # satdino_fmap: (B, 384, 14, 14)
+            B, C, Hf, Wf = satdino_fmap.shape
+            # Img tokens: (B, Hf*Wf, C) -> (B, Hf*Wf, E)
+            tok = satdino_fmap.flatten(2).transpose(1, 2).contiguous()
+            out_img = self.satdino_token_proj(tok)
+            if out_img.size(1) == self.satdino_pos_emb.size(1):
+                out_img = out_img + self.satdino_pos_emb
+            else:
+                # Fallback: no pos emb if size mismatch
+                pass
+
+            # Local Visual Anchoring: grid_sample at node coords
+            coords01 = data[..., 0:2]  # (B, N, 2) in [0,1], (H, W) order
+            gx = coords01[..., 1] * 2 - 1  # x
+            gy = coords01[..., 0] * 2 - 1  # y
+            grid = torch.stack([gx, gy], dim=-1)  # (B, N, 2)
+            grid = grid.view(B, -1, 1, 2)  # (B, N, 1, 2)
+            sampled = F.grid_sample(satdino_fmap, grid, mode='bilinear', align_corners=False, padding_mode='border')
+            local_feat = sampled.squeeze(-1).transpose(1, 2).contiguous()  # (B, N, C)
+            alpha = torch.sigmoid(self.local_anchor_alpha)
+            embedded_input = embedded_input + alpha * self.local_anchor_proj(local_feat)
+
+            # Cache corridor fmap for edge head (optional): use satdino_fmap directly
+            self.cached_corridor_fmap = satdino_fmap
+
+            # Aux cost-map head
+            if self.enable_costmap_head:
+                seg_logits = self.costmap_decoder(satdino_fmap)  # (B,1,~112,~112)
+                if tuple(seg_logits.shape[-2:]) != (self.costmap_out_size, self.costmap_out_size):
+                    seg_logits = F.interpolate(seg_logits, size=(self.costmap_out_size, self.costmap_out_size),
+                                               mode='bilinear', align_corners=False)
+                self._seg_logits = seg_logits
+            else:
+                self._seg_logits = None
+
+        elif self.use_node_basemap:
             # Single objective: use objective-0 coords for sampling
             coords01 = data[..., 0:2]
 
@@ -2021,6 +2125,7 @@ class TSP_Encoder(nn.Module):
         else:
             # Original path: full patch embedding + img transformer
             out_img = self.embedding_patch(img)
+            self._seg_logits = None
 
         # ------------------------------------------------------------
         # Encode node tokens (and optionally img tokens)
@@ -2079,6 +2184,10 @@ class TSP_Encoder(nn.Module):
         else:
             # Normal mode: return concat of node and img tokens
             return torch.cat((out, out_img), dim=1)
+
+    def get_seg_logits(self) -> Optional[torch.Tensor]:
+        """Return latest auxiliary cost-map logits computed during forward (or None)."""
+        return self._seg_logits
 
 
 

@@ -14,6 +14,9 @@ from utils.utils import *
 
 import numpy as np
 
+# Cost-map auxiliary loss
+import torch.nn.functional as F
+
 # TensorBoard support
 from torch.utils.tensorboard import SummaryWriter
 
@@ -467,6 +470,8 @@ class TSPTrainer:
                 self.tb_writer.add_scalar('Train/Edge_Symmetry_Loss', epoch_metrics['edge_sym_loss_avg'], epoch)
             if 'edge_huber_loss_avg' in epoch_metrics:
                 self.tb_writer.add_scalar('Train/Edge_Huber_Loss', epoch_metrics['edge_huber_loss_avg'], epoch)
+            if 'costmap_loss_avg' in epoch_metrics:
+                self.tb_writer.add_scalar('Train/Costmap_Loss', epoch_metrics['costmap_loss_avg'], epoch)
             if epoch_metrics.get('in_pretrain', False):
                 self.tb_writer.add_scalar('Train/In_Pretrain', 1.0, epoch)
             else:
@@ -598,6 +603,7 @@ class TSPTrainer:
         edge_rank_loss_AM = AverageMeter()
         edge_sym_loss_AM = AverageMeter()
         edge_huber_loss_AM = AverageMeter()
+        costmap_loss_AM = AverageMeter()
         in_pretrain_count = 0
         
         # Gate statistics for monitoring basemap injection
@@ -636,6 +642,8 @@ class TSPTrainer:
                 edge_sym_loss_AM.update(batch_metrics['edge_sym_loss'], batch_size)
             if 'edge_huber_loss' in batch_metrics:
                 edge_huber_loss_AM.update(batch_metrics['edge_huber_loss'], batch_size)
+            if 'costmap_loss' in batch_metrics:
+                costmap_loss_AM.update(batch_metrics['costmap_loss'], batch_size)
             if batch_metrics.get('in_pretrain', 0) > 0:
                 in_pretrain_count += 1
             
@@ -663,6 +671,8 @@ class TSPTrainer:
                     self.tb_writer.add_scalar('Batch/Edge_Symmetry_Loss', batch_metrics['edge_sym_loss'], self.global_step)
                 if 'edge_huber_loss' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Edge_Huber_Loss', batch_metrics['edge_huber_loss'], self.global_step)
+                if 'costmap_loss' in batch_metrics:
+                    self.tb_writer.add_scalar('Batch/Costmap_Loss', batch_metrics['costmap_loss'], self.global_step)
                 # Gate statistics for monitoring basemap injection
                 if 'gate_mean' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Gate_Mean', batch_metrics['gate_mean'], self.global_step)
@@ -694,6 +704,7 @@ class TSPTrainer:
             'edge_rank_loss_avg': edge_rank_loss_AM.avg if edge_rank_loss_AM.count > 0 else 0.0,
             'edge_sym_loss_avg': edge_sym_loss_AM.avg if edge_sym_loss_AM.count > 0 else 0.0,
             'edge_huber_loss_avg': edge_huber_loss_AM.avg if edge_huber_loss_AM.count > 0 else 0.0,
+            'costmap_loss_avg': costmap_loss_AM.avg if costmap_loss_AM.count > 0 else 0.0,
             'in_pretrain': in_pretrain_count > 0,
             # Gate statistics for monitoring basemap injection
             'gate_mean_avg': gate_mean_AM.avg if gate_mean_AM.count > 0 else None,
@@ -747,6 +758,50 @@ class TSPTrainer:
         
         self.model.decoder.assign(pref)
         self.model.pre_forward(reset_state)
+
+        # ------------------------------------------------------------
+        # Cost-map auxiliary loss (optional, GT=roadnet_*.png)
+        # ------------------------------------------------------------
+        costmap_cfg = self.trainer_params.get('costmap_aux', {})
+        costmap_enable = bool(costmap_cfg.get('enable', False))
+        lambda_costmap = float(costmap_cfg.get('lambda_costmap', 0.0))
+        loss_costmap = torch.tensor(0.0, device=reset_state.problems.device)
+
+        if costmap_enable and lambda_costmap > 0:
+            seg_logits = None
+            if hasattr(self.model, 'encoder') and hasattr(self.model.encoder, 'get_seg_logits'):
+                seg_logits = self.model.encoder.get_seg_logits()
+            if seg_logits is None:
+                raise RuntimeError("costmap_aux enabled but model did not produce seg_logits. "
+                                   "Ensure encoder received satdino_fmap and costmap head is enabled.")
+
+            roadnet_gt = getattr(reset_state, 'roadnet_gt', None)
+            if roadnet_gt is None:
+                raise RuntimeError("costmap_aux enabled but reset_state.roadnet_gt is None. "
+                                   "Ensure env loads roadnet PNG and returns it via Reset_State.")
+            # roadnet_gt expected as (H,W) or (1,H,W) or (B,H,W); convert to (B,1,H,W)
+            if roadnet_gt.dim() == 2:
+                gt = roadnet_gt.unsqueeze(0).unsqueeze(0)
+            elif roadnet_gt.dim() == 3:
+                gt = roadnet_gt.unsqueeze(1)
+            else:
+                gt = roadnet_gt
+            gt = gt.to(device=seg_logits.device, dtype=seg_logits.dtype)
+
+            # Match batch dimension: GT may be a single map shared by the whole batch
+            if gt.size(0) == 1 and seg_logits.size(0) > 1:
+                gt = gt.expand(seg_logits.size(0), -1, -1, -1).contiguous()
+            elif gt.size(0) != seg_logits.size(0):
+                raise ValueError(
+                    f"roadnet_gt batch mismatch: gt={tuple(gt.shape)} seg_logits={tuple(seg_logits.shape)}"
+                )
+
+            # Ensure shapes match
+            if tuple(gt.shape[-2:]) != tuple(seg_logits.shape[-2:]):
+                gt = F.interpolate(gt, size=seg_logits.shape[-2:], mode='area')
+            gt = torch.clamp(gt, 0.0, 1.0)
+            gt_cost = 1.0 - gt
+            loss_costmap = F.binary_cross_entropy_with_logits(seg_logits, gt_cost)
 
         # ------------------------------------------------------------
         # Edge-aware auxiliary losses (optional)
@@ -840,6 +895,8 @@ class TSPTrainer:
             lam_sym = float(edge_sym_cfg.get('weight', 0.1))
             lam_huber = float(edge_huber_cfg.get('weight', 0.1))
             loss_mean = lam_sup * loss_edge_sup + lam_rank * loss_edge_rank + lam_sym * loss_edge_sym + lam_huber * loss_edge_huber
+            if costmap_enable and lambda_costmap > 0:
+                loss_mean = loss_mean + lambda_costmap * loss_costmap
 
             # Backward & step
             self.model.zero_grad()
@@ -862,6 +919,7 @@ class TSPTrainer:
                 'edge_rank_loss': float(loss_edge_rank.item()),
                 'edge_sym_loss': float(loss_edge_sym.item()),
                 'edge_huber_loss': float(loss_edge_huber.item()),
+                'costmap_loss': float(loss_costmap.item()) if (costmap_enable and lambda_costmap > 0) else 0.0,
                 'in_pretrain': 1.0,
             }
 
@@ -914,6 +972,10 @@ class TSPTrainer:
             lam_sym = float(edge_sym_cfg.get('weight', 0.0))
             lam_huber = float(edge_huber_cfg.get('weight', 0.0))
             loss_mean = loss_mean + lam_sup * loss_edge_sup + lam_rank * loss_edge_rank + lam_sym * loss_edge_sym + lam_huber * loss_edge_huber
+
+        # Add cost-map auxiliary loss
+        if costmap_enable and lambda_costmap > 0:
+            loss_mean = loss_mean + lambda_costmap * loss_costmap
         
         # Collect advantage statistics for TensorBoard
         advantage_std = tch_advantage.std().item()
@@ -960,6 +1022,7 @@ class TSPTrainer:
             'edge_rank_loss': float(loss_edge_rank.item()),
             'edge_sym_loss': float(loss_edge_sym.item()),
             'edge_huber_loss': float(loss_edge_huber.item()),
+            'costmap_loss': float(loss_costmap.item()) if (costmap_enable and lambda_costmap > 0) else 0.0,
             'in_pretrain': 0.0,
         }
         

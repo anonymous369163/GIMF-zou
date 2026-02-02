@@ -21,8 +21,8 @@ parser.add_argument('--early_stop_patience', type=int, default=0, help='Early st
 parser.add_argument('--save_best_model', type=int, default=1, help='Save best model based on validation gap (default: 1)')
 
 # Dataset settings
-parser.add_argument('--dataset_root', type=str, default='../../../MMDataset/Gen_dataset',
-                    help='Root directory of dataset (default: ../../../MMDataset/Gen_dataset)')
+parser.add_argument('--dataset_root', type=str, default='../../../MMDataset/Gen_dataset_V2/Gen_dataset',
+                    help='Root directory of dataset (default: ../../../MMDataset/Gen_dataset_V2/Gen_dataset)')
 parser.add_argument('--problem_size', type=int, default=20,
                     help='Problem size (number of nodes), e.g., 20 or 50 (default: 20)')
 parser.add_argument('--npz_suffix', type=str, default='p20',
@@ -44,12 +44,18 @@ parser.add_argument('--point_style', type=str, default='white_on_black',
                     choices=['white_on_black', 'black_on_white'], help='Point representation style')
 parser.add_argument('--point_dilation', type=str, default='3x3', 
                     choices=['3x3', '1x1'], help='Point dilation size')
-parser.add_argument('--basemap_normalize', type=str, default='zscore', 
+parser.add_argument('--basemap_normalize', type=str, default='none',
                     choices=['none', 'zscore'], help='Basemap normalization method')
 parser.add_argument('--basemap_norm_clip', type=float, default=3.0, help='Clip value after zscore (default: 3.0)')
 parser.add_argument('--use_distance_matrix', type=int, default=1, help='Use roadnet distance matrix (default: 1)')
 parser.add_argument('--multimodal_augment', type=int, default=1, 
                     help='Enable multimodal augmentation: synchronized random transforms on coords and basemap (default: 1)')
+
+# Cost-map auxiliary supervision (GT=roadnet_*.png), Vision stream from SatDINO fmap (no GT basemap in input)
+parser.add_argument('--costmap_aux_enable', type=int, default=1,
+                    help='Enable cost-map auxiliary loss using roadnet_*.png GT (default: 1)')
+parser.add_argument('--lambda_costmap', type=float, default=1.0,
+                    help='Weight for cost-map auxiliary loss (default: 1.0)')
 
 # Model settings
 parser.add_argument('--encoder_layer_num', type=int, default=6, help='Number of encoder layers (default: 6)')
@@ -380,7 +386,9 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
-            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
+            # For costmap auxiliary supervision, we prefer high-quality roadnet_*.png
+            roadnet_files = glob.glob(os.path.join(subfolder, 'roadnet_*.png'))
+            basemap_files = roadnet_files if roadnet_files else glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:
                 print(f"Warning: Missing files in {subfolder} (looking for *_{npz_suffix}.npz)")
@@ -391,6 +399,9 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
             # - satdino_fmap_*.npy: spatial feature map [384, 14, 14] - corridor sampling
             satdino_emb_files = glob.glob(os.path.join(subfolder, 'satdino_emb_*.npy'))
             satdino_fmap_files = glob.glob(os.path.join(subfolder, 'satdino_fmap_*.npy'))
+            if args.costmap_aux_enable and (not satdino_fmap_files):
+                print(f"Warning: Missing satdino_fmap_*.npy in {subfolder} (required for costmap_aux_enable=1)")
+                continue
             
             # Extract location info from folder name for dataset name
             parts = folder_name.split('_')
@@ -466,7 +477,8 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
-            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
+            roadnet_files = glob.glob(os.path.join(subfolder, 'roadnet_*.png'))
+            basemap_files = roadnet_files if roadnet_files else glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
             if not npz_files or not basemap_files:
                 continue
@@ -474,6 +486,8 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
             # Find SatDINO embedding files (optional, for precomputed features)
             satdino_emb_files = glob.glob(os.path.join(subfolder, 'satdino_emb_*.npy'))
             satdino_fmap_files = glob.glob(os.path.join(subfolder, 'satdino_fmap_*.npy'))
+            if args.costmap_aux_enable and (not satdino_fmap_files):
+                continue
             
             parts = folder_name.split('_')
             if len(parts) >= 3:
@@ -613,7 +627,9 @@ env_params = {
     'problem_size': args.problem_size,
     'pomo_size': args.problem_size,  # POMO size equals problem size
     'num_objectives': 1,
-    'use_basemap': bool(args.use_basemap),  # Enable basemap as additional channel
+    # NOTE: In costmap-aux mode, basemap/roadnet is loaded ONLY for auxiliary supervision
+    # and is NOT fed into model input (xy_img stays points-only with in_channels=1).
+    'use_basemap': bool(args.use_basemap or args.costmap_aux_enable),
     
     # Point representation configuration
     'point_style': args.point_style,  # 'white_on_black' or 'black_on_white'
@@ -639,7 +655,7 @@ env_params = {
     'use_satdino_global': bool(args.use_satdino_global),
     
     # SatDINO precomputed features: use offline satdino_fmap [384, 14, 14] for corridor/three-branch
-    'use_precomputed_satdino': bool(args.use_precomputed_satdino),
+    'use_precomputed_satdino': bool(args.use_precomputed_satdino or args.costmap_aux_enable),
 }
 
 model_params = {
@@ -653,7 +669,10 @@ model_params = {
     'eval_type': 'argmax',
     'hyper_hidden_dim': 256,
     'num_objectives': 1,  # Single objective!
-    'in_channels': 2 if args.use_basemap else 1,  # 2 channels with basemap, 1 without
+    # Enable auxiliary cost-map head in encoder (required when costmap_aux is enabled in trainer)
+    'costmap_aux_enable': bool(args.costmap_aux_enable),
+    # CRITICAL: points-only input when costmap_aux_enable=1 (avoid GT leakage)
+    'in_channels': 1 if args.costmap_aux_enable else (2 if args.use_basemap else 1),
     'patch_size': args.patch_size,
     'pixel_density': args.pixel_density,  # 56 for 256x256, 10 for 48x48  todo: import params  origin: 56
     'fusion_layer_num': args.fusion_layer_num,
@@ -694,7 +713,7 @@ model_params = {
     # SatDINO precomputed features (推荐)
     # 使用离线预计算的 satdino_fmap [384, 14, 14] 用于 corridor sampling 和 three-branch fusion
     # 需要先运行 precompute_satdino_embeddings.py
-    'use_precomputed_satdino': bool(args.use_precomputed_satdino),
+    'use_precomputed_satdino': bool(args.use_precomputed_satdino or args.costmap_aux_enable),
     
     # SatDINO pretrained model (实时计算，不推荐)
     # 运行 SatDINO backbone 实时提取特征，需要更多显存
@@ -831,7 +850,13 @@ if num_objectives == 1:
             f"Single objective with in_channels={in_channels} requires basemap (set use_basemap=True)"
         print(f"Using {in_channels}-channel input: Channel 0=Points, Channel 1+=Basemap")
     else:
-        print(f"Using {in_channels}-channel input: Points only (no basemap)")
+        if args.costmap_aux_enable:
+            print(f"Using {in_channels}-channel input: Points only (GT roadnet loaded for aux loss only)")
+            assert env_params.get('use_basemap', False), "costmap_aux_enable=1 requires use_basemap=True to load roadnet GT"
+            assert env_params.get('use_precomputed_satdino', False), "costmap_aux_enable=1 requires use_precomputed_satdino=True"
+            assert args.basemap_normalize == 'none', "costmap_aux_enable=1 requires basemap_normalize=none (GT must be 0~1 mask)"
+        else:
+            print(f"Using {in_channels}-channel input: Points only (no basemap)")
 else:
     # Multi-objective: in_channels must equal num_objectives
     assert in_channels == num_objectives, \
@@ -923,6 +948,12 @@ trainer_params = {
     
     # Save all command-line arguments for TensorBoard logging
     'cli_args': vars(args),  # Convert argparse.Namespace to dict
+
+    # Cost-map auxiliary task (GT=roadnet_*.png)
+    'costmap_aux': {
+        'enable': bool(args.costmap_aux_enable),
+        'lambda_costmap': float(args.lambda_costmap),
+    },
 }
 
 # Generate logger desc based on dataset and model configuration
