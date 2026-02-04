@@ -111,3 +111,5 @@ GIMF-P/MOTSP/POMO/runs_simple_satdino
 GIMF-P/MOTSP/POMO/runs_simple_satdino_fmow
 GIMF-P/MOTSP/POMO/runs_compare
 GIMF-P/MOTSP/POMO/runs_costmap
+MOTSP/POMO/result/
+MOTSP/POMO/result/20260204_154641_train__tsp_n20_single_obj_402loc_28.67340+32.03966+beijing+28more_blackW3x3_roadnet_aux_bias_off/checkpoint_motsp_best.pt
