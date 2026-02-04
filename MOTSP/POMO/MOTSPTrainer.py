@@ -25,9 +25,7 @@ class OptimalSolutionValidator:
     """
     Validator for computing optimality gap using pre-computed optimal solutions.
     
-    Supports two sources of optimal solutions:
-    1. Exact DP solutions from separate *_optimal_undirected_exact_dp.npz files (preferred)
-    2. OR-Tools solutions embedded in the dataset NPZ files (fallback)
+    Uses OR-Tools/Gurobi solutions embedded in the dataset NPZ files.
     """
     def __init__(self, datasets_config, script_dir, logger):
         """
@@ -55,34 +53,16 @@ class OptimalSolutionValidator:
             # Load source data
             src_data = np.load(source_path, allow_pickle=True)
             
-            # Check for separate exact DP optimal solution file first
-            base_name = os.path.basename(source_path).replace('.npz', '')
-            optimal_path = os.path.join(os.path.dirname(source_path), 
-                                        f'{base_name}_optimal_undirected_exact_dp.npz')
-            
-            if os.path.exists(optimal_path):
-                # Use exact DP solutions (preferred)
-                opt_data = np.load(optimal_path, allow_pickle=True)
-                sample_indices = opt_data['sample_indices']
-                self.optimal_data[name] = {
-                    'sample_indices': sample_indices,
-                    'optimal_tours': opt_data['optimal_tours'],
-                    'optimal_distances_norm': opt_data['optimal_distances_norm'],
-                }
-                logger.info(f'Loaded {len(sample_indices)} exact DP optimal solutions for {name}')
-            elif 'tsp_obj_norm' in src_data.files or 'tsp_obj_norm_undirected' in src_data.files:
-                # Fallback to OR-Tools/Gurobi solutions embedded in dataset
-                # Support both old field names (tsp_obj_norm) and new field names (tsp_obj_norm_undirected)
-                obj_key = 'tsp_obj_norm' if 'tsp_obj_norm' in src_data.files else 'tsp_obj_norm_undirected'
-                route_key = 'tsp_route_idx' if 'tsp_route_idx' in src_data.files else 'tsp_route_idx_undirected'
-                num_samples = len(src_data[obj_key])
+            # Use OR-Tools/Gurobi solutions embedded in dataset NPZ files
+            if 'tsp_obj_norm_undirected' in src_data.files:
+                num_samples = len(src_data['tsp_obj_norm_undirected'])
                 sample_indices = np.arange(num_samples)
                 self.optimal_data[name] = {
                     'sample_indices': sample_indices,
-                    'optimal_tours': src_data[route_key][:, :-1] if route_key in src_data.files else None,
-                    'optimal_distances_norm': src_data[obj_key],
+                    'optimal_tours': src_data['tsp_route_idx_undirected'][:, :-1] if 'tsp_route_idx_undirected' in src_data.files else None,
+                    'optimal_distances_norm': src_data['tsp_obj_norm_undirected'],
                 }
-                logger.info(f'Loaded {num_samples} optimal solutions for {name} (using {obj_key})')
+                logger.info(f'Loaded {num_samples} optimal solutions for {name}')
             else:
                 logger.warning(f'No optimal solution available for {name}, skipping')
                 continue
