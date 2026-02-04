@@ -1,0 +1,37 @@
+---
+description: 
+alwaysApply: true
+---
+
+# Python Environment Setup
+
+## Conda Environment Activation
+
+Before running any Python file in this project, you MUST first activate the conda environment `satdino`.
+
+### Activation Command
+
+```bash
+conda activate satdino
+```
+
+### Usage Example
+
+When executing Python scripts, always ensure the environment is activated first:
+
+```bash
+conda activate satdino && python your_script.py
+```
+
+Or in separate commands:
+
+```bash
+conda activate satdino
+python your_script.py
+```
+
+### Important Notes
+
+- This rule applies to ALL Python file executions in this workspace
+- Always verify the environment is activated before running training, testing, or any other Python scripts
+- If you encounter module import errors, first check if the correct conda environment is activated
