@@ -17,6 +17,9 @@ import numpy as np
 # Cost-map auxiliary loss
 import torch.nn.functional as F
 
+# Distillation
+import copy
+
 # TensorBoard support
 from torch.utils.tensorboard import SummaryWriter
 
@@ -165,6 +168,51 @@ class TSPTrainer:
         self.optimizer = Optimizer(self.model.parameters(), **self.optimizer_params['optimizer'])
         self.scheduler = Scheduler(self.optimizer, **self.optimizer_params['scheduler'])
 
+        # ------------------------------------------------------------
+        # Teacher -> Student distillation (optional)
+        # Teacher: typically trained with use_distance_in_encoder=True (has GT road distances)
+        # Student: typically trained with use_distance_in_encoder=False (no GT distances)
+        # ------------------------------------------------------------
+        self.distill_cfg = trainer_params.get('distill', {})
+        self.distill_enable = bool(self.distill_cfg.get('enable', False))
+        self.teacher_model = None
+        if self.distill_enable:
+            teacher_ckpt_path = self.distill_cfg.get('teacher_ckpt_path', None)
+            if teacher_ckpt_path is None or str(teacher_ckpt_path).strip() == "":
+                raise ValueError("distill.enable=True but distill.teacher_ckpt_path is empty.")
+
+            # Build teacher model params from student params (minimal divergence)
+            teacher_params = copy.deepcopy(self.model_params)
+            # Force-enable distance injection for teacher by default (can still load a student ckpt if desired)
+            teacher_params['use_distance_in_encoder'] = bool(self.distill_cfg.get('teacher_use_distance_in_encoder', True))
+            # Optionally override teacher distance feature mode (defaults to student's setting)
+            if 'teacher_distance_use_stats' in self.distill_cfg:
+                teacher_params['distance_use_stats'] = bool(self.distill_cfg.get('teacher_distance_use_stats', True))
+
+            self.teacher_model = Model(**teacher_params)
+
+            # Load teacher checkpoint
+            checkpoint = torch.load(teacher_ckpt_path, map_location=device)
+            state_dict = checkpoint.get('model_state_dict', checkpoint)
+            incompatible = self.teacher_model.load_state_dict(state_dict, strict=False)
+            if len(incompatible.missing_keys) > 0 or len(incompatible.unexpected_keys) > 0:
+                self.logger.warning(
+                    f"[Distill] Teacher load_state_dict strict=False. "
+                    f"missing_keys={len(incompatible.missing_keys)}, unexpected_keys={len(incompatible.unexpected_keys)}"
+                )
+
+            # Freeze teacher
+            self.teacher_model.eval()
+            for p in self.teacher_model.parameters():
+                p.requires_grad_(False)
+
+            self.logger.info(
+                f"[Distill] Enabled. teacher_ckpt_path={teacher_ckpt_path} "
+                f"lambda={float(self.distill_cfg.get('lambda', 0.0))} "
+                f"loss={self.distill_cfg.get('loss_type', 'mse')} "
+                f"scope={self.distill_cfg.get('scope', 'node')}"
+            )
+
         # Restore
         self.start_epoch = 1
         model_load = trainer_params['model_load']
@@ -192,6 +240,48 @@ class TSPTrainer:
         
         # Log all configurations to TensorBoard
         self._log_config_to_tensorboard()
+
+    @staticmethod
+    def _compute_distill_loss(
+        student_tokens: torch.Tensor,
+        teacher_tokens: torch.Tensor,
+        loss_type: str = 'mse',
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        """
+        Compute distillation loss between student and teacher token embeddings.
+
+        Args:
+            student_tokens: (B, T, E)
+            teacher_tokens: (B, T, E)
+            loss_type: 'mse' | 'cosine' | 'rel_mse'
+            normalize: If True, L2-normalize embeddings before loss
+        """
+        if student_tokens.shape != teacher_tokens.shape:
+            raise ValueError(
+                f"Distill token shape mismatch: student={tuple(student_tokens.shape)} teacher={tuple(teacher_tokens.shape)}"
+            )
+
+        s = student_tokens
+        t = teacher_tokens
+        if normalize:
+            s = F.normalize(s, p=2, dim=-1)
+            t = F.normalize(t, p=2, dim=-1)
+
+        loss_type = str(loss_type).lower()
+        if loss_type == 'mse':
+            return F.mse_loss(s, t)
+        if loss_type == 'cosine':
+            # 1 - cosine similarity averaged over (B,T)
+            return (1.0 - F.cosine_similarity(s, t, dim=-1)).mean()
+        if loss_type == 'rel_mse':
+            # Relation distillation: match pairwise similarity matrices (B,T,T)
+            # Complexity O(B*T^2), OK for T<=50.
+            sim_s = torch.matmul(s, s.transpose(1, 2))
+            sim_t = torch.matmul(t, t.transpose(1, 2))
+            return F.mse_loss(sim_s, sim_t)
+
+        raise ValueError(f"Unknown distill loss_type={loss_type}. Expected one of: mse, cosine, rel_mse")
 
         # Custom dataset management
         self.use_custom_dataset = env_params.get('use_custom_dataset', False)
@@ -791,6 +881,34 @@ class TSPTrainer:
         self.model.pre_forward(reset_state)
 
         # ------------------------------------------------------------
+        # Teacher forward (frozen) for distillation (optional)
+        # ------------------------------------------------------------
+        loss_distill = torch.tensor(0.0, device=reset_state.problems.device)
+        if self.distill_enable and self.teacher_model is not None:
+            # By default, skip distillation during edge-only pretrain stage (can be overridden)
+            apply_in_pretrain = bool(self.distill_cfg.get('apply_in_pretrain', False))
+            # We compute teacher encoding now (before RL rollout) to avoid interfering with student sampling
+            with torch.no_grad():
+                self.teacher_model.pre_forward(reset_state)
+
+            scope = str(self.distill_cfg.get('scope', 'node')).lower()  # 'node' or 'all'
+            node_size = int(reset_state.problems.size(1))
+            if scope == 'all':
+                s_tok = self.model.encoded_nodes
+                t_tok = self.teacher_model.encoded_nodes
+            else:
+                # Default: distill only node tokens (exclude image/global tokens)
+                s_tok = self.model.encoded_nodes[:, :node_size, :]
+                t_tok = self.teacher_model.encoded_nodes[:, :node_size, :]
+
+            loss_distill = self._compute_distill_loss(
+                s_tok,
+                t_tok,
+                loss_type=self.distill_cfg.get('loss_type', 'mse'),
+                normalize=bool(self.distill_cfg.get('normalize', True)),
+            )
+
+        # ------------------------------------------------------------
         # Cost-map auxiliary loss (optional, GT=roadnet_*.png)
         # ------------------------------------------------------------
         costmap_cfg = self.trainer_params.get('costmap_aux', {})
@@ -887,6 +1005,11 @@ class TSPTrainer:
             loss_mean = lam_sup * loss_edge_sup + lam_sym * loss_edge_sym
             if costmap_enable and lambda_costmap > 0:
                 loss_mean = loss_mean + lambda_costmap * loss_costmap
+            # Optional: allow distillation during pretrain stage
+            if self.distill_enable and bool(self.distill_cfg.get('apply_in_pretrain', False)):
+                lam_kd = float(self.distill_cfg.get('lambda', 0.0))
+                if lam_kd > 0:
+                    loss_mean = loss_mean + lam_kd * loss_distill
 
             # Backward & step
             self.model.zero_grad()
@@ -908,6 +1031,7 @@ class TSPTrainer:
                 'edge_sup_loss': float(loss_edge_sup.item()),
                 'edge_sym_loss': float(loss_edge_sym.item()),
                 'costmap_loss': float(loss_costmap.item()) if (costmap_enable and lambda_costmap > 0) else 0.0,
+                'distill_loss': float(loss_distill.item()) if self.distill_enable else 0.0,
                 'in_pretrain': 1.0,
             }
 
@@ -962,6 +1086,12 @@ class TSPTrainer:
         # Add cost-map auxiliary loss
         if costmap_enable and lambda_costmap > 0:
             loss_mean = loss_mean + lambda_costmap * loss_costmap
+
+        # Add distillation loss (teacher -> student)
+        if self.distill_enable and self.teacher_model is not None:
+            lam_kd = float(self.distill_cfg.get('lambda', 0.0))
+            if lam_kd > 0:
+                loss_mean = loss_mean + lam_kd * loss_distill
         
         # Collect advantage statistics for TensorBoard
         advantage_std = tch_advantage.std().item()
@@ -1007,6 +1137,7 @@ class TSPTrainer:
             'edge_sup_loss': float(loss_edge_sup.item()),
             'edge_sym_loss': float(loss_edge_sym.item()),
             'costmap_loss': float(loss_costmap.item()) if (costmap_enable and lambda_costmap > 0) else 0.0,
+            'distill_loss': float(loss_distill.item()) if self.distill_enable else 0.0,
             'in_pretrain': 0.0,
         }
         

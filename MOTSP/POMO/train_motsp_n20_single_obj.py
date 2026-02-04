@@ -141,6 +141,28 @@ parser.add_argument('--satdino_ckpt_path', type=str,
 parser.add_argument('--script_path', type=str, default=None,
                     help='Path to the bash script that launched this training (will be copied to result/src/)')
 
+# ------------------------------------------------------------
+# Teacher -> Student Distillation (optional)
+# ------------------------------------------------------------
+parser.add_argument('--distill_enable', type=int, default=0,
+                    help='Enable teacher->student distillation (default: 0)')
+parser.add_argument('--distill_teacher_ckpt_path', type=str, default='',
+                    help='Teacher checkpoint path (checkpoint_motsp-*.pt). Required when distill_enable=1')
+parser.add_argument('--distill_lambda', type=float, default=0.1,
+                    help='Weight for distillation loss (default: 0.1)')
+parser.add_argument('--distill_loss_type', type=str, default='mse', choices=['mse', 'cosine', 'rel_mse'],
+                    help='Distillation loss type: mse | cosine | rel_mse (default: mse)')
+parser.add_argument('--distill_scope', type=str, default='node', choices=['node', 'all'],
+                    help='Which tokens to distill: node (default) or all (node+img tokens)')
+parser.add_argument('--distill_normalize', type=int, default=1,
+                    help='L2-normalize embeddings before distillation loss (default: 1)')
+parser.add_argument('--distill_apply_in_pretrain', type=int, default=0,
+                    help='Apply distillation also in edge-only pretrain stage (default: 0)')
+parser.add_argument('--distill_teacher_use_distance_in_encoder', type=int, default=1,
+                    help='Force teacher use_distance_in_encoder (default: 1). Set 0 to load a non-distance teacher.')
+parser.add_argument('--distill_teacher_distance_use_stats', type=int, default=-1,
+                    help='Override teacher distance_use_stats: -1=inherit student, 0/1 to force (default: -1)')
+
 args = parser.parse_args()
 
 ##########################################################################################
@@ -735,6 +757,22 @@ trainer_params = {
         'enable': bool(args.edge_sym_enable),
         'weight': args.edge_sym_weight,
         'reduction': 'mean',
+    },
+
+    # Teacher -> Student distillation
+    'distill': {
+        'enable': bool(args.distill_enable),
+        'teacher_ckpt_path': args.distill_teacher_ckpt_path,
+        'lambda': float(args.distill_lambda),
+        'loss_type': args.distill_loss_type,
+        'scope': args.distill_scope,
+        'normalize': bool(args.distill_normalize),
+        'apply_in_pretrain': bool(args.distill_apply_in_pretrain),
+        'teacher_use_distance_in_encoder': bool(args.distill_teacher_use_distance_in_encoder),
+        # If -1: inherit student; else force bool
+        **({} if int(args.distill_teacher_distance_use_stats) < 0 else {
+            'teacher_distance_use_stats': bool(int(args.distill_teacher_distance_use_stats))
+        }),
     },
 
     'logging': {
