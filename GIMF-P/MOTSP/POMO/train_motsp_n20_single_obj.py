@@ -56,6 +56,13 @@ parser.add_argument('--costmap_aux_enable', type=int, default=1,
                     help='Enable cost-map auxiliary loss using roadnet_*.png GT (default: 1)')
 parser.add_argument('--lambda_costmap', type=float, default=1.0,
                     help='Weight for cost-map auxiliary loss (default: 1.0)')
+parser.add_argument('--lambda_decay', type=str, default='none',
+                    choices=['none', 'cosine', 'linear', 'exponential', 'step'],
+                    help='Decay schedule for lambda_costmap: none, cosine, linear, exponential, step (default: none)')
+parser.add_argument('--lambda_min', type=float, default=0.001,
+                    help='Minimum lambda value after decay (default: 0.001)')
+parser.add_argument('--lambda_warmup_epochs', type=int, default=0,
+                    help='Warmup epochs: gradually increase lambda from 0 to lambda_costmap (default: 0)')
 
 # Model settings
 parser.add_argument('--encoder_layer_num', type=int, default=6, help='Number of encoder layers (default: 6)')
@@ -66,6 +73,17 @@ parser.add_argument('--adaptive_patch_size', type=int, default=1, help='Enable a
 parser.add_argument('--target_patches_per_dim', type=int, default=6, help='Target patches per dimension when adaptive (default: 6, means 6x6=36 patches)')
 parser.add_argument('--use_edge_head', type=int, default=1, help='Enable edge prediction head (default: 1)')
 parser.add_argument('--use_edge_bias', type=int, default=0, help='Enable edge bias in decoder (default: 0, 不影响路径选择)')
+# 方案B: 距离矩阵注入到Encoder
+parser.add_argument('--use_distance_in_encoder', type=int, default=0,
+                    help='Enable distance matrix injection into encoder embedding (方案B: 将路网距离矩阵注入到encoder embedding, default: 0)')
+parser.add_argument('--distance_use_stats', type=int, default=1,
+                    help='Use statistical features (mean/min/max) instead of full distance matrix (default: 1, more stable)')
+
+# 方案B变体: 在attention score中加距离bias（方式1）
+parser.add_argument('--use_distance_in_attention', type=int, default=0,
+                    help='Enable distance matrix bias in encoder attention scores (方案B变体: 在attention中加距离bias, default: 0)')
+parser.add_argument('--distance_attention_beta', type=float, default=1.0,
+                    help='Beta coefficient for distance attention bias: score = QK^T/sqrt(d) - beta * D (default: 1.0, range 1~5 recommended)')
 parser.add_argument('--edge_head_use_roi', type=int, default=0,
                     help='Use node ROI embeddings in edge head (0=off, 1=on, default: 0)')
 parser.add_argument('--edge_head_roi_dim', type=int, default=None,
@@ -682,6 +700,10 @@ model_params = {
     # Edge-aware auxiliary module
     'use_edge_head': bool(args.use_edge_head),
     'use_edge_bias': bool(args.use_edge_bias),  # 禁用edge_bias，避免干扰RL决策
+    'use_distance_in_encoder': bool(args.use_distance_in_encoder),  # 方案B: 将距离矩阵注入到encoder embedding
+    'distance_use_stats': bool(args.distance_use_stats),  # 使用统计特征(mean/min/max)而非完整距离矩阵
+    'use_distance_in_attention': bool(args.use_distance_in_attention),  # 方案B变体: 在attention score中加距离bias
+    'distance_attention_beta': float(args.distance_attention_beta),  # Beta系数: score = QK^T/sqrt(d) - beta * D
     'edge_head_hidden_dim': 256,
     'edge_head_use_euclid': True,
     'edge_head_use_roi': bool(args.edge_head_use_roi),
@@ -953,6 +975,9 @@ trainer_params = {
     'costmap_aux': {
         'enable': bool(args.costmap_aux_enable),
         'lambda_costmap': float(args.lambda_costmap),
+        'lambda_decay': args.lambda_decay,
+        'lambda_min': float(args.lambda_min),
+        'lambda_warmup_epochs': int(args.lambda_warmup_epochs),
     },
 }
 

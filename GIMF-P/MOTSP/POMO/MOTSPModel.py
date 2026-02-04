@@ -593,10 +593,16 @@ class TSPModel(nn.Module):
         to only compute edge predictions for top-k Euclidean neighbors.
         """
         # Encode nodes (optionally with SatDINO vision stream)
+        # 方案B: 传递距离矩阵到encoder（如果启用）
+        distance_matrix = None
+        if self.model_params.get('use_distance_in_encoder', False):
+            distance_matrix = getattr(reset_state, 'distance_matrix', None)
+        
         self.encoded_nodes = self.encoder(
             reset_state.problems,
             reset_state.xy_img,
             satdino_fmap=getattr(reset_state, 'satdino_fmap', None),
+            distance_matrix=distance_matrix,  # 方案B: 距离矩阵注入到encoder
         )
         self.decoder.set_kv(self.encoded_nodes, node_size=reset_state.problems.size(1))
 
@@ -1240,6 +1246,36 @@ class TSP_Encoder(nn.Module):
 
         coord_dim = 2 * num_objectives
         self.embedding = nn.Linear(coord_dim, embedding_dim)
+        
+        # ================================================================
+        # 方案B: 距离矩阵注入到Encoder
+        # ================================================================
+        self.use_distance_in_encoder = bool(self.model_params.get('use_distance_in_encoder', False))
+        # 方案B变体: 在attention score中加距离bias（方式1）
+        self.use_distance_in_attention = bool(self.model_params.get('use_distance_in_attention', False))
+        if self.use_distance_in_attention:
+            self.distance_attention_beta = float(self.model_params.get('distance_attention_beta', 1.0))
+        
+        if self.use_distance_in_encoder:
+            # 将距离矩阵转换为node特征
+            # 对每个node i，使用到所有其他节点的距离作为特征
+            # 输入: distance_matrix (B, N, N) -> 输出: (B, N, E)
+            # 方案：使用MLP将距离矩阵的每一行投影到embedding维度
+            self.distance_proj = nn.Sequential(
+                nn.Linear(1, embedding_dim // 4),  # 先投影到较小维度
+                nn.ReLU(),
+                nn.Linear(embedding_dim // 4, embedding_dim),  # 再投影到embedding维度
+                nn.LayerNorm(embedding_dim)
+            )
+            # 或者：直接使用距离矩阵的统计特征（mean, min, max等）
+            # 这里使用更简单的方式：对每个节点，取到其他节点的距离的统计特征
+            self.distance_stat_proj = nn.Sequential(
+                nn.Linear(3, embedding_dim),  # mean, min, max of distances
+                nn.LayerNorm(embedding_dim)
+            )
+            # 选择使用哪种方式（默认使用统计特征，更稳定）
+            self.distance_use_stats = bool(self.model_params.get('distance_use_stats', True))
+            self.distance_alpha = nn.Parameter(torch.tensor(0.1))  # 可学习的融合权重
         
         # Patch embedding for image branch
         self.embedding_patch = PatchEmbedding(**model_params)
@@ -1891,12 +1927,14 @@ class TSP_Encoder(nn.Module):
 
         return tok
 
-    def forward(self, data, img, satdino_fmap: Optional[torch.Tensor] = None):
+    def forward(self, data, img, satdino_fmap: Optional[torch.Tensor] = None, distance_matrix: Optional[torch.Tensor] = None):
         """Encode nodes and (optionally) basemap context.
 
         Args:
             data: (B, N, 2*num_objectives) node coords in [0,1]
             img:  (B, C, H, W) xy_img from env
+            satdino_fmap: (B, 384, 14, 14) optional SatDINO feature map
+            distance_matrix: (B, N, N) optional road distance matrix for encoder injection (方案B)
 
         Scheme A (use_node_basemap=True):
             - Sample basemap/segmentation outputs at node coords (node-aligned semantic feature)
@@ -1905,6 +1943,70 @@ class TSP_Encoder(nn.Module):
             - Skip PatchEmbedding and layers_img
         """
         embedded_input = self.embedding(data)
+        
+        # ============ 方案B: 距离矩阵注入到Encoder ============
+        if self.use_distance_in_encoder and distance_matrix is not None:
+            B, N = data.shape[:2]
+            
+            if distance_matrix.dim() == 2:
+                # (N, N) -> expand to (B, N, N)
+                distance_matrix = distance_matrix.unsqueeze(0).expand(B, -1, -1)
+            
+            if self.distance_use_stats:
+                # 方法1: 使用统计特征（mean, min, max）
+                # 对每个节点i，计算到其他节点的距离的统计量
+                # 排除自己到自己的距离（设为inf或mask掉）
+                dist_masked = distance_matrix.clone()
+                eye_mask = torch.eye(N, device=distance_matrix.device, dtype=torch.bool).unsqueeze(0)  # (1, N, N)
+                dist_masked = dist_masked.masked_fill(eye_mask, float('inf'))
+                
+                # 计算统计量（排除对角线）
+                # Mean: 排除inf后求平均
+                dist_valid = dist_masked.masked_fill(eye_mask, 0)  # 将对角线设为0
+                dist_sum = dist_valid.sum(dim=-1)  # (B, N)
+                dist_mean = dist_sum / (N - 1)  # (B, N) - 除以(N-1)因为排除了自己
+                
+                # Min/Max: 需要排除inf
+                dist_min = dist_masked.masked_fill(eye_mask, float('inf')).min(dim=-1)[0]  # (B, N)
+                dist_max = dist_masked.masked_fill(eye_mask, float('-inf')).max(dim=-1)[0]  # (B, N)
+                
+                # 组合统计特征
+                dist_stats = torch.stack([dist_mean, dist_min, dist_max], dim=-1)  # (B, N, 3)
+                dist_emb = self.distance_stat_proj(dist_stats)  # (B, N, E)
+            else:
+                # 方法2: 直接使用距离矩阵的每一行
+                # 将距离矩阵reshape并投影
+                dist_flat = distance_matrix.unsqueeze(-1)  # (B, N, N, 1)
+                dist_emb = self.distance_proj(dist_flat)  # (B, N, N, E)
+                dist_emb = dist_emb.mean(dim=2)  # (B, N, E) - 平均池化
+            
+            # 融合到node embedding（可学习的权重）
+            alpha = torch.sigmoid(self.distance_alpha)
+            embedded_input = embedded_input + alpha * dist_emb
+        
+        # ============ 方案B变体: 在attention score中加距离bias ============
+        # 缓存距离矩阵用于attention bias（如果启用）
+        self._cached_distance_bias = None
+        if self.use_distance_in_attention and distance_matrix is not None:
+            B, N = data.shape[:2]
+            if distance_matrix.dim() == 2:
+                distance_matrix = distance_matrix.unsqueeze(0).expand(B, -1, -1)
+            
+            # 1) bias公式: -β * D (距离越远，attention越低)
+            # 2) 形状: (B, N, N) - 会在multi_head_attention中broadcast到(B, H, N, N)
+            # 3) 对角线处理: 将D_ii设为0（self-attention不加bias）
+            dist_bias = -self.distance_attention_beta * distance_matrix
+            eye_mask = torch.eye(N, device=distance_matrix.device, dtype=torch.bool).unsqueeze(0)  # (1, N, N)
+            dist_bias = dist_bias.masked_fill(eye_mask, 0.0)  # 对角线设为0
+            
+            # 4) 数值尺度控制: 归一化bias，避免把softmax"打死"
+            # 如果bias的std太大，进行缩放
+            bias_std = dist_bias.std()
+            if bias_std > 5.0:  # 如果bias std太大，缩放到合理范围
+                scale_factor = 5.0 / bias_std
+                dist_bias = dist_bias * scale_factor
+            
+            self._cached_distance_bias = dist_bias  # (B, N, N)
         # Clear cached ROI token and corridor feature map each forward to avoid stale tensors
         self.cached_node_roi = None
         self.cached_corridor_fmap = None
@@ -2131,8 +2233,10 @@ class TSP_Encoder(nn.Module):
         # Encode node tokens (and optionally img tokens)
         # ------------------------------------------------------------
         out = embedded_input
+        # 获取距离bias（如果启用）
+        distance_bias = getattr(self, '_cached_distance_bias', None)
         for i in range(self.model_params['encoder_layer_num'] - self.model_params['fusion_layer_num']):
-            out = self.layers[i](out)
+            out = self.layers[i](out, distance_bias=distance_bias)
             
             # Per-layer injection of node ROI image token into node stream (pre-fusion)
             # This ensures image information persists through graph reasoning layers
@@ -2252,14 +2356,19 @@ class EncoderLayer(nn.Module):
         self.feedForward = Feed_Forward_Module(**model_params)
         self.addAndNormalization2 = Add_And_Normalization_Module(**model_params)
 
-    def forward(self, input1):
+    def forward(self, input1, distance_bias=None):
+        """
+        Args:
+            input1: (B, N, E) input embeddings
+            distance_bias: (B, N, N) optional distance matrix bias for attention
+        """
         head_num = self.model_params['head_num']
 
         q = reshape_by_heads(self.Wq(input1), head_num=head_num)
         k = reshape_by_heads(self.Wk(input1), head_num=head_num)
         v = reshape_by_heads(self.Wv(input1), head_num=head_num)
 
-        out_concat = multi_head_attention(q, k, v)
+        out_concat = multi_head_attention(q, k, v, distance_bias=distance_bias)
         multi_head_out = self.multi_head_combine(out_concat)
 
         out1 = self.addAndNormalization1(input1, multi_head_out)
@@ -2476,7 +2585,13 @@ class TSP_Decoder(nn.Module):
         # Inject edge bias as explicit logit correction (before masking)
         if self.edge_bias is not None and current_node is not None:
             B, P, N = ninf_mask.shape
-            bias_row = self.edge_bias.gather(1, current_node.unsqueeze(-1).expand(B, P, N))
+            # edge_bias: (B, N, N) - bias from node i to node j
+            # current_node: (B, P) - current node index for each POMO
+            # We need: (B, P, N) - bias from current_node to all N nodes for each POMO
+            # Use gather to select rows: edge_bias[b, current_node[b, p], :] for all b, p
+            # Gather from dim=1 (the "from node" dimension) using current_node as indices
+            current_node_expanded = current_node.unsqueeze(-1).expand(-1, -1, N)  # (B, P, N)
+            bias_row = self.edge_bias.gather(1, current_node_expanded)  # (B, P, N)
             score_clipped = score_clipped + bias_row
 
         score_masked = score_clipped + ninf_mask
@@ -2497,7 +2612,16 @@ def reshape_by_heads(qkv, head_num):
     return q_transposed
 
 
-def multi_head_attention(q, k, v, rank2_ninf_mask=None, rank3_ninf_mask=None):
+def multi_head_attention(q, k, v, rank2_ninf_mask=None, rank3_ninf_mask=None, distance_bias=None):
+    """
+    Multi-head attention with optional distance bias.
+    
+    Args:
+        q, k, v: (B, H, N, d) query, key, value tensors
+        rank2_ninf_mask: (B, N) or (B, input_s) mask
+        rank3_ninf_mask: (B, N, input_s) mask
+        distance_bias: (B, N, N) optional distance matrix bias to add to attention scores
+    """
     batch_s = q.size(0)
     head_num = q.size(1)
     n = q.size(2)
@@ -2507,6 +2631,12 @@ def multi_head_attention(q, k, v, rank2_ninf_mask=None, rank3_ninf_mask=None):
 
     score = torch.matmul(q, k.transpose(2, 3))
     score_scaled = score / torch.sqrt(torch.tensor(key_dim, dtype=torch.float, device=score.device))
+
+    # Add distance bias if provided: -β * D (distance越远，attention越低)
+    if distance_bias is not None:
+        # distance_bias: (B, N, N) -> broadcast to (B, H, N, N)
+        distance_bias_expanded = distance_bias[:, None, :, :]  # (B, 1, N, N)
+        score_scaled = score_scaled + distance_bias_expanded
 
     if rank2_ninf_mask is not None:
         score_scaled = score_scaled + rank2_ninf_mask[:, None, None, :].expand(batch_s, head_num, n, input_s)

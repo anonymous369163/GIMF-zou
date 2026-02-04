@@ -22,6 +22,7 @@ class Reset_State:
     satdino_emb: torch.Tensor = None   # [384] - precomputed SatDINO cls_token for global context
     satdino_fmap: torch.Tensor = None  # [384, 14, 14] - precomputed SatDINO spatial feature map for corridor sampling
     roadnet_gt: torch.Tensor = None    # (H, W) or (B, H, W) - aligned roadnet/basemap for auxiliary supervision (NOT input)
+    distance_matrix: torch.Tensor = None  # (batch, problem, problem) - road distance matrix for encoder injection (方案B)
 
 @dataclass
 class Step_State:
@@ -428,13 +429,16 @@ class TSPEnv:
         # instead of current_satdino_fmap (original cached version)
         satdino_fmap_to_return = getattr(self, 'satdino_fmap_for_batch', self.current_satdino_fmap)
         roadnet_gt_to_return = getattr(self, 'basemap_for_batch', None)
+        # Include distance_matrix in reset_state for encoder injection (方案B)
+        distance_matrix_to_return = self.distance_matrix if self.use_distance_matrix else None
         return Reset_State(
             self.problems, 
             self.xy_img, 
             self.euclid_distance_matrix, 
             self.current_satdino_emb,
             satdino_fmap_to_return,
-            roadnet_gt_to_return
+            roadnet_gt_to_return,
+            distance_matrix=distance_matrix_to_return
         ), reward, done
 
     def pre_step(self):

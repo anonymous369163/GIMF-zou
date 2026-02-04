@@ -713,6 +713,76 @@ class TSPTrainer:
 
         return score_AM_obj1.avg, score_AM_obj2.avg, loss_AM.avg, epoch_metrics
 
+    def _get_lambda_costmap_decayed(self, lambda_base: float, epoch: int, costmap_cfg: dict) -> float:
+        """
+        Apply decay schedule to lambda_costmap.
+        
+        Supported decay types:
+        - 'none' or not specified: no decay, return lambda_base
+        - 'cosine': cosine annealing from lambda_base to lambda_min
+        - 'linear': linear decay from lambda_base to lambda_min
+        - 'exponential': exponential decay
+        - 'step': step decay at specific epochs
+        
+        Args:
+            lambda_base: Base lambda value from config
+            epoch: Current epoch (1-indexed)
+            costmap_cfg: Costmap config dict
+        
+        Returns:
+            Decayed lambda value
+        """
+        if lambda_base <= 0:
+            return lambda_base
+        
+        decay_type = costmap_cfg.get('lambda_decay', 'none')
+        if decay_type == 'none' or not decay_type:
+            return lambda_base
+        
+        total_epochs = self.trainer_params.get('epochs', 200)
+        lambda_min = float(costmap_cfg.get('lambda_min', 0.0))
+        warmup_epochs = int(costmap_cfg.get('lambda_warmup_epochs', 0))
+        
+        # Warmup phase: gradually increase from 0 to lambda_base
+        if epoch <= warmup_epochs and warmup_epochs > 0:
+            return lambda_base * (epoch / warmup_epochs)
+        
+        # Adjust epoch for decay calculation (after warmup)
+        decay_start_epoch = max(1, warmup_epochs + 1)
+        if epoch < decay_start_epoch:
+            return lambda_base
+        
+        # Calculate progress in decay phase [0, 1]
+        decay_epochs = total_epochs - decay_start_epoch + 1
+        progress = (epoch - decay_start_epoch + 1) / decay_epochs
+        progress = min(1.0, max(0.0, progress))
+        
+        if decay_type == 'cosine':
+            # Cosine annealing: smooth decay
+            lambda_current = lambda_min + (lambda_base - lambda_min) * (1 + np.cos(np.pi * progress)) / 2
+        elif decay_type == 'linear':
+            # Linear decay
+            lambda_current = lambda_base - (lambda_base - lambda_min) * progress
+        elif decay_type == 'exponential':
+            # Exponential decay: lambda = lambda_base * decay_rate^progress
+            decay_rate = float(costmap_cfg.get('lambda_decay_rate', 0.95))
+            lambda_current = lambda_base * (decay_rate ** (progress * decay_epochs))
+            lambda_current = max(lambda_min, lambda_current)
+        elif decay_type == 'step':
+            # Step decay at specific epochs
+            step_epochs = costmap_cfg.get('lambda_step_epochs', [50, 100, 150])
+            step_factors = costmap_cfg.get('lambda_step_factors', [0.5, 0.25, 0.1])
+            lambda_current = lambda_base
+            for step_epoch, factor in zip(step_epochs, step_factors):
+                if epoch >= step_epoch:
+                    lambda_current = lambda_base * factor
+            lambda_current = max(lambda_min, lambda_current)
+        else:
+            # Unknown decay type, return base value
+            return lambda_base
+        
+        return float(lambda_current)
+
     def _train_one_batch(self, batch_size, epoch: int):
 
         # Prep
@@ -764,7 +834,13 @@ class TSPTrainer:
         # ------------------------------------------------------------
         costmap_cfg = self.trainer_params.get('costmap_aux', {})
         costmap_enable = bool(costmap_cfg.get('enable', False))
-        lambda_costmap = float(costmap_cfg.get('lambda_costmap', 0.0))
+        lambda_costmap_base = float(costmap_cfg.get('lambda_costmap', 0.0))
+        
+        # Apply decay schedule if configured
+        lambda_costmap = self._get_lambda_costmap_decayed(
+            lambda_costmap_base, epoch, costmap_cfg
+        )
+        
         loss_costmap = torch.tensor(0.0, device=reset_state.problems.device)
 
         if costmap_enable and lambda_costmap > 0:
