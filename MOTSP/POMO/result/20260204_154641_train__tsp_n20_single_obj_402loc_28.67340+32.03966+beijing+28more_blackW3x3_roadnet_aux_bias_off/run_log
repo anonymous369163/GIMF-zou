@@ -577,3 +577,50 @@
 [2026-02-04 15:53:38] MOTSPTrainer.py(675) : Epoch   6: Train (100%)  Obj1 Score: 7.2489, Obj2 Score: 7.2489,  Loss: -0.3167
 [2026-02-04 15:53:38] MOTSPTrainer.py(482) : Epoch   6/200: Time Est.: Elapsed[6.80m], Remain[3.66h]
 [2026-02-04 15:53:38] MOTSPTrainer.py(421) : =================================================================
+[2026-02-04 15:54:45] MOTSPTrainer.py(675) : Epoch   7: Train (100%)  Obj1 Score: 7.2046, Obj2 Score: 7.2046,  Loss: -0.2743
+[2026-02-04 15:54:45] MOTSPTrainer.py(482) : Epoch   7/200: Time Est.: Elapsed[7.91m], Remain[3.63h]
+[2026-02-04 15:54:45] MOTSPTrainer.py(421) : =================================================================
+[2026-02-04 15:55:51] MOTSPTrainer.py(675) : Epoch   8: Train (100%)  Obj1 Score: 7.1038, Obj2 Score: 7.1038,  Loss: -0.2369
+[2026-02-04 15:55:51] MOTSPTrainer.py(482) : Epoch   8/200: Time Est.: Elapsed[9.02m], Remain[3.61h]
+[2026-02-04 15:55:51] MOTSPTrainer.py(421) : =================================================================
+[2026-02-04 15:56:58] MOTSPTrainer.py(675) : Epoch   9: Train (100%)  Obj1 Score: 7.2807, Obj2 Score: 7.2807,  Loss: -0.2206
+[2026-02-04 15:56:58] MOTSPTrainer.py(482) : Epoch   9/200: Time Est.: Elapsed[10.13m], Remain[3.58h]
+[2026-02-04 15:56:58] MOTSPTrainer.py(421) : =================================================================
+[2026-02-04 15:58:07] MOTSPTrainer.py(675) : Epoch  10: Train (100%)  Obj1 Score: 7.2239, Obj2 Score: 7.2239,  Loss: -0.2060
+[2026-02-04 15:58:07] MOTSPTrainer.py(482) : Epoch  10/200: Time Est.: Elapsed[11.28m], Remain[3.57h]
+[2026-02-04 15:58:07] MOTSPTrainer.py(489) : Running optimality gap validation at epoch 10...
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   haikou_loc_19.913736_110.305372: Gap=8.39%, Model=9.1639, Optimal=8.4443
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   nanning_loc_22.904082_108.345379: Gap=6.27%, Model=9.3337, Optimal=8.7747
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   guangzhou_loc_23.283974_113.264105: Gap=5.58%, Model=6.8000, Optimal=6.4386
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   kunming_loc_24.903460_102.594142: Gap=5.18%, Model=8.0601, Optimal=7.6597
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   fuzhou_loc_26.089257_119.334663: Gap=4.22%, Model=6.2519, Optimal=5.9938
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   guiyang_loc_26.619210_106.702085: Gap=12.57%, Model=10.2048, Optimal=9.0665
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   changsha_loc_28.223696_113.069101: Gap=3.48%, Model=6.2626, Optimal=6.0473
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   28.673401__loc_28.700347_115.809786: Gap=2.74%, Model=5.9527, Optimal=5.7921
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   chongqing_loc_29.639547_106.615909: Gap=7.71%, Model=8.5618, Optimal=7.9425
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   lasa_loc_29.576496_91.024297: Gap=8.79%, Model=6.1645, Optimal=5.6602
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   hangzhou_loc_30.337145_120.190647: Gap=2.84%, Model=6.2343, Optimal=6.0608
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   wuhan_loc_30.569116_114.328999: Gap=4.07%, Model=5.7879, Optimal=5.5581
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   chengdu_loc_30.576516_104.034531: Gap=4.78%, Model=6.7922, Optimal=6.4773
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   shanghai_loc_31.321000_121.464542: Gap=2.71%, Model=5.6471, Optimal=5.4970
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   hefei_loc_31.924968_117.184884: Gap=4.46%, Model=6.6232, Optimal=6.3399
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   32.039665__loc_32.120478_118.751433: Gap=11.44%, Model=8.3715, Optimal=7.5108
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   xian_loc_34.296833_108.979791: Gap=2.89%, Model=5.8668, Optimal=5.7004
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   zhengzhou_loc_34.773545_113.723694: Gap=2.63%, Model=5.4931, Optimal=5.3513
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   lanzhou_loc_36.058217_103.742715: Gap=3.48%, Model=7.5389, Optimal=7.2842
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   xining_loc_36.655298_101.665056: Gap=10.56%, Model=11.9582, Optimal=10.7881
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   jinan_loc_36.702054_117.055837: Gap=2.99%, Model=6.0922, Optimal=5.9143
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   taiyuan_loc_37.768898_112.514262: Gap=6.57%, Model=7.4571, Optimal=6.9895
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   shijiazhuang_loc_38.069749_114.617551: Gap=7.89%, Model=7.2460, Optimal=6.6922
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   yinchuan_loc_38.457282_106.191675: Gap=3.47%, Model=5.6165, Optimal=5.4268
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   tianjin_loc_39.105657_117.094974: Gap=6.41%, Model=6.7933, Optimal=6.3732
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   beijing_loc_39.987158_116.285903: Gap=3.51%, Model=6.6046, Optimal=6.3770
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   hohhot_loc_40.720964_111.786816: Gap=15.00%, Model=8.7491, Optimal=7.5880
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   shenyang_loc_41.716007_123.374510: Gap=11.03%, Model=8.0122, Optimal=7.2089
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   urumqi_loc_43.939379_87.689802: Gap=3.57%, Model=6.2870, Optimal=6.0700
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   changchun_loc_43.806297_125.283362: Gap=3.16%, Model=5.8241, Optimal=5.6368
+[2026-02-04 15:58:20] MOTSPTrainer.py(501) :   harbin_loc_45.776943_126.749194: Gap=3.29%, Model=7.6134, Optimal=7.3721
+[2026-02-04 15:58:20] MOTSPTrainer.py(508) :   Average Gap: 5.86%
+[2026-02-04 15:58:20] MOTSPTrainer.py(527) :   *** New best model saved! Gap: 5.86% (epoch 10) ***
+[2026-02-04 15:58:20] MOTSPTrainer.py(553) : Saving trained_model
+[2026-02-04 15:58:20] MOTSPTrainer.py(421) : =================================================================
