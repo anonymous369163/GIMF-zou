@@ -32,8 +32,6 @@ from datetime import datetime
 import logging
 import logging.config
 import numpy as np
-import matplotlib.pyplot as plt
-import json
 import shutil
 
 process_start_time = datetime.now()
@@ -233,66 +231,6 @@ def util_print_log_array(logger, result_log: LogData):
 
     for key in result_log.get_keys():
         logger.info('{} = {}'.format(key+'_list', result_log.get(key)))
-
-
-def util_save_log_image_with_label(result_file_prefix,
-                                   img_params,
-                                   result_log: LogData,
-                                   labels=None):
-    dirname = os.path.dirname(result_file_prefix)
-    if not os.path.exists(dirname):
-        os.makedirs(dirname)
-
-    _build_log_image_plt(img_params, result_log, labels)
-
-    if labels is None:
-        labels = result_log.get_keys()
-    file_name = '_'.join(labels)
-    fig = plt.gcf()
-    fig.savefig('{}-{}.jpg'.format(result_file_prefix, file_name))
-    plt.close(fig)
-
-
-def _build_log_image_plt(img_params,
-                         result_log: LogData,
-                         labels=None):
-    assert type(result_log) == LogData, 'use LogData Class for result_log.'
-
-    # Read json
-    folder_name = img_params['json_foldername']
-    file_name = img_params['filename']
-    log_image_config_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), folder_name, file_name)
-
-    with open(log_image_config_file, 'r') as f:
-        config = json.load(f)
-
-    figsize = (config['figsize']['x'], config['figsize']['y'])
-    plt.figure(figsize=figsize)
-
-    if labels is None:
-        labels = result_log.get_keys()
-    for label in labels:
-        plt.plot(*result_log.getXY(label), label=label)
-
-    ylim_min = config['ylim']['min']
-    ylim_max = config['ylim']['max']
-    if ylim_min is None:
-        ylim_min = plt.gca().dataLim.ymin
-    if ylim_max is None:
-        ylim_max = plt.gca().dataLim.ymax
-    plt.ylim(ylim_min, ylim_max)
-
-    xlim_min = config['xlim']['min']
-    xlim_max = config['xlim']['max']
-    if xlim_min is None:
-        xlim_min = plt.gca().dataLim.xmin
-    if xlim_max is None:
-        xlim_max = plt.gca().dataLim.xmax
-    plt.xlim(xlim_min, xlim_max)
-
-    plt.rc('legend', **{'fontsize': 18})
-    plt.legend()
-    plt.grid(config["grid"])
 
 
 def copy_all_src(dst_root):

@@ -216,10 +216,10 @@ class TSPTrainer:
         # Custom dataset management
         self.use_custom_dataset = env_params.get('use_custom_dataset', False)
         
-        # Multimodal synchronized augmentation (transform coords + basemap together)
+        # Multimodal synchronized augmentation (transform coords + satdino together)
         self.multimodal_augment = env_params.get('multimodal_augment', False)
         if self.multimodal_augment:
-            self.logger.info('Multimodal augmentation ENABLED: will apply synchronized random transforms to coords and basemap')
+            self.logger.info('Multimodal augmentation ENABLED: will apply synchronized random transforms to coords and satdino')
         
         if self.use_custom_dataset:
             datasets = env_params.get('datasets', [])
@@ -364,10 +364,7 @@ class TSPTrainer:
             important_keys = [
                 'epochs', 'batch_size', 'lr', 'seed',
                 'use_basemap', 'use_distance_matrix',
-                'use_node_basemap', 'use_global_tokens', 'use_basemap_gate',
-                'basemap_roi_embed', 'basemap_roi_k', 'basemap_scales',
-                'global_grid', 'global_pool',
-                'edge_sup_enable', 'edge_rank_enable', 'edge_sup_weight', 'edge_rank_weight',
+                'edge_sup_enable', 'edge_sup_weight',
                 'patch_size', 'pixel_density',
             ]
             for key in important_keys:
@@ -464,12 +461,8 @@ class TSPTrainer:
             # Edge-aware auxiliary losses (epoch-level)
             if 'edge_sup_loss_avg' in epoch_metrics:
                 self.tb_writer.add_scalar('Train/Edge_Supervised_Loss', epoch_metrics['edge_sup_loss_avg'], epoch)
-            if 'edge_rank_loss_avg' in epoch_metrics:
-                self.tb_writer.add_scalar('Train/Edge_Ranking_Loss', epoch_metrics['edge_rank_loss_avg'], epoch)
             if 'edge_sym_loss_avg' in epoch_metrics:
                 self.tb_writer.add_scalar('Train/Edge_Symmetry_Loss', epoch_metrics['edge_sym_loss_avg'], epoch)
-            if 'edge_huber_loss_avg' in epoch_metrics:
-                self.tb_writer.add_scalar('Train/Edge_Huber_Loss', epoch_metrics['edge_huber_loss_avg'], epoch)
             if 'costmap_loss_avg' in epoch_metrics:
                 self.tb_writer.add_scalar('Train/Costmap_Loss', epoch_metrics['costmap_loss_avg'], epoch)
             if epoch_metrics.get('in_pretrain', False):
@@ -600,9 +593,7 @@ class TSPTrainer:
         
         # Edge-aware auxiliary loss metrics
         edge_sup_loss_AM = AverageMeter()
-        edge_rank_loss_AM = AverageMeter()
         edge_sym_loss_AM = AverageMeter()
-        edge_huber_loss_AM = AverageMeter()
         costmap_loss_AM = AverageMeter()
         in_pretrain_count = 0
         
@@ -636,12 +627,8 @@ class TSPTrainer:
             # Update edge-aware auxiliary loss metrics
             if 'edge_sup_loss' in batch_metrics:
                 edge_sup_loss_AM.update(batch_metrics['edge_sup_loss'], batch_size)
-            if 'edge_rank_loss' in batch_metrics:
-                edge_rank_loss_AM.update(batch_metrics['edge_rank_loss'], batch_size)
             if 'edge_sym_loss' in batch_metrics:
                 edge_sym_loss_AM.update(batch_metrics['edge_sym_loss'], batch_size)
-            if 'edge_huber_loss' in batch_metrics:
-                edge_huber_loss_AM.update(batch_metrics['edge_huber_loss'], batch_size)
             if 'costmap_loss' in batch_metrics:
                 costmap_loss_AM.update(batch_metrics['costmap_loss'], batch_size)
             if batch_metrics.get('in_pretrain', 0) > 0:
@@ -665,12 +652,8 @@ class TSPTrainer:
                 # Edge-aware auxiliary losses
                 if 'edge_sup_loss' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Edge_Supervised_Loss', batch_metrics['edge_sup_loss'], self.global_step)
-                if 'edge_rank_loss' in batch_metrics:
-                    self.tb_writer.add_scalar('Batch/Edge_Ranking_Loss', batch_metrics['edge_rank_loss'], self.global_step)
                 if 'edge_sym_loss' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Edge_Symmetry_Loss', batch_metrics['edge_sym_loss'], self.global_step)
-                if 'edge_huber_loss' in batch_metrics:
-                    self.tb_writer.add_scalar('Batch/Edge_Huber_Loss', batch_metrics['edge_huber_loss'], self.global_step)
                 if 'costmap_loss' in batch_metrics:
                     self.tb_writer.add_scalar('Batch/Costmap_Loss', batch_metrics['costmap_loss'], self.global_step)
                 # Gate statistics for monitoring basemap injection
@@ -701,9 +684,7 @@ class TSPTrainer:
             'advantage_mean_avg': advantage_mean_AM.avg if advantage_mean_AM.count > 0 else 0.0,
             # Edge-aware auxiliary losses
             'edge_sup_loss_avg': edge_sup_loss_AM.avg if edge_sup_loss_AM.count > 0 else 0.0,
-            'edge_rank_loss_avg': edge_rank_loss_AM.avg if edge_rank_loss_AM.count > 0 else 0.0,
             'edge_sym_loss_avg': edge_sym_loss_AM.avg if edge_sym_loss_AM.count > 0 else 0.0,
-            'edge_huber_loss_avg': edge_huber_loss_AM.avg if edge_huber_loss_AM.count > 0 else 0.0,
             'costmap_loss_avg': costmap_loss_AM.avg if costmap_loss_AM.count > 0 else 0.0,
             'in_pretrain': in_pretrain_count > 0,
             # Gate statistics for monitoring basemap injection
@@ -883,26 +864,20 @@ class TSPTrainer:
         # Edge-aware auxiliary losses (optional)
         # ------------------------------------------------------------
         edge_sup_cfg = self.trainer_params.get('edge_supervised', {})
-        edge_rank_cfg = self.trainer_params.get('edge_ranking', {})
         pretrain_cfg = self.trainer_params.get('edge_pretrain', {})
 
         # Default: disabled unless explicitly enabled
         edge_sup_enable = bool(edge_sup_cfg.get('enable', False))
-        edge_rank_enable = bool(edge_rank_cfg.get('enable', False))
 
         # Compute edge losses only if we have a distance matrix (roadnet supervision)
         loss_edge_sup = torch.tensor(0.0, device=reset_state.problems.device)
-        loss_edge_rank = torch.tensor(0.0, device=reset_state.problems.device)
         loss_edge_sym = torch.tensor(0.0, device=reset_state.problems.device)
-        loss_edge_huber = torch.tensor(0.0, device=reset_state.problems.device)
         
-        # Get symmetry and huber loss config
+        # Get symmetry loss config
         edge_sym_cfg = self.trainer_params.get('edge_sym_loss', {})
-        edge_huber_cfg = self.trainer_params.get('edge_huber_loss', {})
         edge_sym_enable = bool(edge_sym_cfg.get('enable', False))
-        edge_huber_enable = bool(edge_huber_cfg.get('enable', False))
 
-        if (edge_sup_enable or edge_rank_enable or edge_sym_enable or edge_huber_enable) and getattr(self.env, 'distance_matrix', None) is not None:
+        if (edge_sup_enable or edge_sym_enable) and getattr(self.env, 'distance_matrix', None) is not None:
             dist_mat = self.env.distance_matrix
             euclid_dist_mat = getattr(self.env, 'euclid_distance_matrix', None)  # Precomputed Euclidean distance
             
@@ -914,50 +889,11 @@ class TSPTrainer:
                     unreachable_threshold=edge_sup_cfg.get('unreachable_threshold', None),
                     eps=float(edge_sup_cfg.get('eps', 1e-6)),
                 )
-            if edge_rank_enable and hasattr(self.model, 'compute_edge_hard_ranking_loss'):
-                # Check if multi-level ranking is enabled
-                use_multilevel = bool(edge_rank_cfg.get('multilevel', False))
-                k_levels = edge_rank_cfg.get('k_levels', [5, 10])
-                level_weights = edge_rank_cfg.get('level_weights', None)
-                
-                if use_multilevel and hasattr(self.model, 'compute_edge_multilevel_ranking_loss'):
-                    # Multi-level Hard Negative Mining
-                    loss_edge_rank = self.model.compute_edge_multilevel_ranking_loss(
-                        problems=reset_state.problems,
-                        distance_matrix=dist_mat,
-                        euclid_distance_matrix=euclid_dist_mat,
-                        k_levels=k_levels,
-                        level_weights=level_weights,
-                        margin=float(edge_rank_cfg.get('margin', 0.5)),
-                        unreachable_threshold=edge_rank_cfg.get('unreachable_threshold', edge_sup_cfg.get('unreachable_threshold', None)),
-                        eps=float(edge_rank_cfg.get('eps', 1e-6)),
-                    )
-                else:
-                    # Single-level (original implementation)
-                    loss_edge_rank = self.model.compute_edge_hard_ranking_loss(
-                        problems=reset_state.problems,
-                        distance_matrix=dist_mat,
-                        euclid_distance_matrix=euclid_dist_mat,
-                        euclid_topk=int(edge_rank_cfg.get('euclid_topk', 5)),
-                        margin=float(edge_rank_cfg.get('margin', 0.5)),
-                        unreachable_threshold=edge_rank_cfg.get('unreachable_threshold', edge_sup_cfg.get('unreachable_threshold', None)),
-                        eps=float(edge_rank_cfg.get('eps', 1e-6)),
-                    )
             
             # Compute symmetry loss
             if edge_sym_enable and hasattr(self.model, 'compute_edge_symmetry_loss'):
                 loss_edge_sym = self.model.compute_edge_symmetry_loss(
                     reduction=edge_sym_cfg.get('reduction', 'mean'),
-                )
-            
-            # Compute huber loss
-            if edge_huber_enable and hasattr(self.model, 'compute_edge_huber_loss'):
-                loss_edge_huber = self.model.compute_edge_huber_loss(
-                    distance_matrix=dist_mat,
-                    euclid_distance_matrix=euclid_dist_mat,
-                    problems=reset_state.problems,
-                    delta=float(edge_huber_cfg.get('delta', 1.0)),
-                    eps=float(edge_huber_cfg.get('eps', 1e-6)),
                 )
 
         # Optional pretrain stage: for first K epochs, train only edge losses (no RL rollout)
@@ -967,10 +903,8 @@ class TSPTrainer:
 
         if in_pretrain:
             lam_sup = float(edge_sup_cfg.get('weight', 1.0))
-            lam_rank = float(edge_rank_cfg.get('weight', 0.1))
             lam_sym = float(edge_sym_cfg.get('weight', 0.1))
-            lam_huber = float(edge_huber_cfg.get('weight', 0.1))
-            loss_mean = lam_sup * loss_edge_sup + lam_rank * loss_edge_rank + lam_sym * loss_edge_sym + lam_huber * loss_edge_huber
+            loss_mean = lam_sup * loss_edge_sup + lam_sym * loss_edge_sym
             if costmap_enable and lambda_costmap > 0:
                 loss_mean = loss_mean + lambda_costmap * loss_costmap
 
@@ -992,9 +926,7 @@ class TSPTrainer:
                 'advantage_std': 0.0,
                 'advantage_mean': 0.0,
                 'edge_sup_loss': float(loss_edge_sup.item()),
-                'edge_rank_loss': float(loss_edge_rank.item()),
                 'edge_sym_loss': float(loss_edge_sym.item()),
-                'edge_huber_loss': float(loss_edge_huber.item()),
                 'costmap_loss': float(loss_costmap.item()) if (costmap_enable and lambda_costmap > 0) else 0.0,
                 'in_pretrain': 1.0,
             }
@@ -1042,12 +974,10 @@ class TSPTrainer:
         loss_mean = tch_loss.mean()
 
         # Add edge-aware auxiliary losses (multi-task)
-        if (edge_sup_enable or edge_rank_enable or edge_sym_enable or edge_huber_enable):
+        if (edge_sup_enable or edge_sym_enable):
             lam_sup = float(edge_sup_cfg.get('weight', 0.0))
-            lam_rank = float(edge_rank_cfg.get('weight', 0.0))
             lam_sym = float(edge_sym_cfg.get('weight', 0.0))
-            lam_huber = float(edge_huber_cfg.get('weight', 0.0))
-            loss_mean = loss_mean + lam_sup * loss_edge_sup + lam_rank * loss_edge_rank + lam_sym * loss_edge_sym + lam_huber * loss_edge_huber
+            loss_mean = loss_mean + lam_sup * loss_edge_sup + lam_sym * loss_edge_sym
 
         # Add cost-map auxiliary loss
         if costmap_enable and lambda_costmap > 0:
@@ -1095,9 +1025,7 @@ class TSPTrainer:
             'advantage_std': advantage_std,
             'advantage_mean': advantage_mean,
             'edge_sup_loss': float(loss_edge_sup.item()),
-            'edge_rank_loss': float(loss_edge_rank.item()),
             'edge_sym_loss': float(loss_edge_sym.item()),
-            'edge_huber_loss': float(loss_edge_huber.item()),
             'costmap_loss': float(loss_costmap.item()) if (costmap_enable and lambda_costmap > 0) else 0.0,
             'in_pretrain': 0.0,
         }

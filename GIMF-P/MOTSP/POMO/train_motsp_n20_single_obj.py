@@ -39,17 +39,13 @@ parser.add_argument('--split_seed', type=int, default=None,
                     help='Random seed for random_per_city split (default: None uses system random)')
 
 # Environment settings
-parser.add_argument('--use_basemap', type=int, default=1, help='Use basemap as additional channel (default: 1)')
 parser.add_argument('--point_style', type=str, default='white_on_black', 
                     choices=['white_on_black', 'black_on_white'], help='Point representation style')
 parser.add_argument('--point_dilation', type=str, default='3x3', 
                     choices=['3x3', '1x1'], help='Point dilation size')
-parser.add_argument('--basemap_normalize', type=str, default='none',
-                    choices=['none', 'zscore'], help='Basemap normalization method')
-parser.add_argument('--basemap_norm_clip', type=float, default=3.0, help='Clip value after zscore (default: 3.0)')
 parser.add_argument('--use_distance_matrix', type=int, default=1, help='Use roadnet distance matrix (default: 1)')
 parser.add_argument('--multimodal_augment', type=int, default=1, 
-                    help='Enable multimodal augmentation: synchronized random transforms on coords and basemap (default: 1)')
+                    help='Enable multimodal augmentation: synchronized random transforms on coords and satdino (default: 1)')
 
 # Cost-map auxiliary supervision (GT=roadnet_*.png), Vision stream from SatDINO fmap (no GT basemap in input)
 parser.add_argument('--costmap_aux_enable', type=int, default=1,
@@ -78,12 +74,6 @@ parser.add_argument('--use_distance_in_encoder', type=int, default=0,
                     help='Enable distance matrix injection into encoder embedding (方案B: 将路网距离矩阵注入到encoder embedding, default: 0)')
 parser.add_argument('--distance_use_stats', type=int, default=1,
                     help='Use statistical features (mean/min/max) instead of full distance matrix (default: 1, more stable)')
-
-# 方案B变体: 在attention score中加距离bias（方式1）
-parser.add_argument('--use_distance_in_attention', type=int, default=0,
-                    help='Enable distance matrix bias in encoder attention scores (方案B变体: 在attention中加距离bias, default: 0)')
-parser.add_argument('--distance_attention_beta', type=float, default=1.0,
-                    help='Beta coefficient for distance attention bias: score = QK^T/sqrt(d) - beta * D (default: 1.0, range 1~5 recommended)')
 parser.add_argument('--edge_head_use_roi', type=int, default=0,
                     help='Use node ROI embeddings in edge head (0=off, 1=on, default: 0)')
 parser.add_argument('--edge_head_roi_dim', type=int, default=None,
@@ -98,20 +88,12 @@ parser.add_argument('--edge_sparse_k', type=int, default=10,
 # Auxiliary loss settings
 parser.add_argument('--edge_pretrain_enable', type=int, default=1, help='Enable pretrain stage (default: 1)')
 parser.add_argument('--edge_pretrain_epochs', type=int, default=20, help='Pretrain epochs (default: 20)')
-parser.add_argument('--edge_sup_enable', type=int, default=0, help='Enable edge supervised loss (default: 0, 消融实验显示禁用更好)')
+parser.add_argument('--edge_sup_enable', type=int, default=0, help='Enable edge supervised loss (default: 0)')
 parser.add_argument('--edge_sup_weight', type=float, default=1.0, help='Edge supervised loss weight (default: 1.0)')
-parser.add_argument('--edge_rank_enable', type=int, default=1, help='Enable edge ranking loss (default: 1)')
-parser.add_argument('--edge_rank_weight', type=float, default=1.0, help='Edge ranking loss weight (default: 1.0, 消融实验显示较高权重更好)')
-parser.add_argument('--edge_rank_multilevel', type=int, default=0, help='Enable multi-level Hard Negative Mining (default: 0)')
-parser.add_argument('--edge_rank_k_levels', type=str, default='5,10', help='Comma-separated k values for multi-level ranking (default: "5,10")')
-parser.add_argument('--edge_rank_level_weights', type=str, default='', nargs='?', const='', help='Comma-separated weights for each level (default: empty=equal weights)')
 
-# NEW: Symmetry and Huber losses
+# Symmetry loss
 parser.add_argument('--edge_sym_enable', type=int, default=0, help='Enable symmetry consistency loss (default: 0)')
 parser.add_argument('--edge_sym_weight', type=float, default=0.1, help='Symmetry loss weight (default: 0.1)')
-parser.add_argument('--edge_huber_enable', type=int, default=0, help='Enable Huber regression loss (default: 0)')
-parser.add_argument('--edge_huber_weight', type=float, default=0.1, help='Huber loss weight (default: 0.1)')
-parser.add_argument('--edge_huber_delta', type=float, default=1.0, help='Huber loss delta parameter (default: 1.0)')
 
 # NEW: Corridor Sampling for Edge Prediction
 parser.add_argument('--edge_head_use_corridor', type=int, default=0, help='Enable corridor sampling in edge head (default: 0)')
@@ -130,87 +112,6 @@ parser.add_argument('--three_branch_fusion_resolution', type=int, default=56,
 parser.add_argument('--use_film_fusion', type=int, default=0, help='Use FiLM modulation instead of concat fusion (default: 0)')
 parser.add_argument('--use_node_branch', type=int, default=1, 
                     help='Enable node branch in three-branch fusion (default: 1, set 0 to disable)')
-
-# Node Basemap (方案A) - 为每个节点提取ROI特征
-parser.add_argument('--use_node_basemap', type=int, default=1, help='Enable node basemap ROI features (方案A, default: 1)')
-parser.add_argument('--basemap_roi_embed', type=str, default='cnn', choices=['flat', 'cnn'],   # default: cnn
-                    help='ROI embedding method: flat (flatten+MLP) or cnn (conv layers, default: flat)')
-parser.add_argument('--basemap_roi_k', type=int, default=63, help='ROI size in pixels (default: 63)')
-parser.add_argument('--basemap_roi_ds', type=int, default=16, help='Downsample factor for flat mode (default: 16)')
-parser.add_argument('--basemap_scales', type=str, default='1,2', 
-                    help='Multi-scale factors, comma-separated (e.g., "1,2,4" for 3 scales, default: "1,2")')
-parser.add_argument('--basemap_scales_fuse', type=str, default='concat_linear', 
-                    choices=['concat_linear', 'sum', 'mean'],
-                    help='Multi-scale fusion method (default: concat_linear)')
-parser.add_argument('--basemap_roi_cnn_pool_size', type=int, default=4,
-                    help='AdaptiveAvgPool size for CNN ROI encoder (default: 1, larger retains more spatial info)')
-parser.add_argument('--basemap_node_hidden_dim', type=int, default=128, 
-                    help='Hidden dimension for node basemap MLP (default: 128)')
-parser.add_argument('--basemap_roi_boundary_aware', type=int, default=1,
-                    help='Boundary-aware ROI sampling: adjust center for edge nodes to maximize valid pixels (default: 1)')
-parser.add_argument('--use_basemap_gate', type=int, default=1, 
-                    help='Use learned gate to control basemap feature injection (default: 1, 0=direct add)')
-parser.add_argument('--use_initial_fusion', type=int, default=0,
-                    help='Enable initial fusion of basemap features into node embeddings (default: 1, 0=only per-layer injection)')
-
-# Global Tokens (方案B) - 添加全局上下文token
-parser.add_argument('--use_global_tokens', type=int, default=1, help='Enable global context tokens (方案B, default: 1)')
-parser.add_argument('--global_pool_hw', type=str, default='252,252',
-                    help='Pool basemap to this size before grid split, format: "H,W" (default: "252,252")')
-parser.add_argument('--global_grid', type=str, default='4,4',
-                    help='Grid size for global tokens, format: "H,W" (e.g., "4,4" = 16 tokens, default: "4,4")')
-parser.add_argument('--global_patch_ds', type=int, default=16, help='Downsample factor for global patches (default: 16)')
-parser.add_argument('--global_pool', type=str, default='mean_max', choices=['mean', 'max', 'mean_max'],
-                    help='Pooling method for global patches (default: mean_max)')
-parser.add_argument('--global_roi_embed', type=str, default='cnn', choices=['flat', 'cnn', 'stats'],
-                    help='ROI embedding method for global tokens, independent from local (default: cnn)')
-parser.add_argument('--global_roi_cnn_pool_size', type=int, default=4,
-                    help='AdaptiveAvgPool size for global CNN encoder (default: 4)')
-parser.add_argument('--share_local_global_cnn', type=int, default=1,
-                    help='Share CNN conv layers between local ROI and global tokens (0=separate, 1=share, default: 1)')
-parser.add_argument('--share_local_global_mlp', type=int, default=1,
-                    help='Share MLP (FC layers) after CNN between local ROI and global tokens (0=separate, 1=share, default: 1)')
-parser.add_argument('--global_use_point_channel', type=int, default=1,
-                    help='Include point channel in global tokens to see node distribution (0=off, 1=on, default: 1)')
-
-# Common basemap parameters
-parser.add_argument('--basemap_channel_start', type=int, default=1, 
-                    help='Channel index where basemap starts (C0=points, default: 1)')
-parser.add_argument('--basemap_dropout_p', type=float, default=0.0, 
-                    help='Dropout probability for basemap features (default: 0.0)')
-parser.add_argument('--basemap_smooth_kernel', type=int, default=1, 
-                    help='Smoothing kernel size for node ROI sampling (1 to disable, default: 1)')
-parser.add_argument('--global_smooth_kernel', type=int, default=1,
-                    help='Smoothing kernel size for global tokens (default: 1, 禁用平滑保留清晰度)')
-
-# New: Enhanced image-graph fusion parameters
-parser.add_argument('--local_use_point_channel', type=int, default=1,
-                    help='Include point channel in local ROI to see nearby node distribution (0=off, 1=on, default: 1)')
-parser.add_argument('--use_img_layers_when_node_basemap', type=int, default=1,
-                    help='Run img transformer layers in node-basemap mode so global tokens are feature-extracted before fusion (0=off, 1=on, default: 1)')
-parser.add_argument('--roi_inject_each_layer', type=int, default=0,
-                    help='Inject ROI token into node stream at each encoder layer (0=off, 1=on, default: 0)')
-parser.add_argument('--roi_inject_init', type=float, default=0.10,
-                    help='Initial alpha value for per-layer ROI injection (default: 0.10, range: 0.05~0.15)')
-
-# NEW: Treat local ROI as independent img-stream tokens (recommended for better modality separation)
-parser.add_argument('--local_roi_as_img_tokens', type=int, default=0,
-                    help='Treat local ROI as independent img-stream tokens instead of injecting into node stream (0=off/inject, 1=on/independent, default: 0)')
-parser.add_argument('--local_roi_in_fusion', type=int, default=0,
-                    help='Allow local ROI to participate in node/img fusion (0=edge-only, 1=use in fusion, default: 0)')
-parser.add_argument('--local_roi_add_pos', type=int, default=1,
-                    help='Add position embedding to local ROI tokens for node-ROI alignment (0=off, 1=on, default: 1)')
-parser.add_argument('--local_roi_add_type', type=int, default=1,
-                    help='Add type embedding to distinguish local vs global tokens in img stream (0=off, 1=on, default: 1)')
-
-# ROI-Node Fusion: Concat node features with ROI features, project and add as weighted residual
-parser.add_argument('--roi_node_fusion_mode', type=str, default='concat_linear_residual',
-                    choices=['none', 'concat_linear_residual'],
-                    help='ROI-Node fusion mode: none (no fusion) or concat_linear_residual (default: concat_linear_residual)')
-parser.add_argument('--roi_node_fusion_alpha_init', type=float, default=0.1,
-                    help='Initial alpha value for ROI-Node fusion residual (default: 0.1)')
-parser.add_argument('--roi_node_fusion_use_refined', type=int, default=0,
-                    help='Use refined ROI from out_img[:,:N] instead of cached_node_roi (0=off, 1=on, default: 0)')
 
 # Ablation: No Global Image Mode (消融实验配置)
 parser.add_argument('--encoder_drop_img_tokens', type=int, default=0,
@@ -236,30 +137,11 @@ parser.add_argument('--satdino_ckpt_path', type=str,
                     default='../../../SatDINO/SatDINO-main/checkpoints/satdino-vit_small-16.pth',
                     help='Path to SatDINO checkpoint (only used when pretrained_satdino=1)')
 
-# Multi-token ROI mode: represent each node's ROI as multiple spatial tokens for richer information
-parser.add_argument('--basemap_roi_multi_tokens', type=int, default=0,
-                    help='Enable multi-token ROI mode: each node ROI becomes multiple spatial tokens (0=off, 1=on, default: 0)')
-parser.add_argument('--use_roi_scale_embed', type=int, default=0,
-                    help='Add learnable scale embedding to distinguish tokens from different ROI scales (0=off, 1=on, default: 0)')
-parser.add_argument('--roi_read_twice', type=int, default=0,
-                    help='Read ROI tokens twice per layer for iterative refinement (0=off, 1=on, default: 0)')
-parser.add_argument('--basemap_roi_token_grid', type=int, default=3,
-                    help='Grid size for multi-token ROI in flat mode (e.g., 3 means 3x3=9 tokens per scale, default: 3)')
-
 # Script path for saving the training script to result folder
 parser.add_argument('--script_path', type=str, default=None,
                     help='Path to the bash script that launched this training (will be copied to result/src/)')
 
 args = parser.parse_args()
-
-# Parse tuple-like string arguments
-def parse_int_tuple(s):
-    """Parse comma-separated string to tuple of ints, e.g., '1,2,4' -> (1,2,4)"""
-    return tuple(int(x.strip()) for x in s.split(','))
-
-args.basemap_scales_parsed = parse_int_tuple(args.basemap_scales)
-args.global_pool_hw_parsed = parse_int_tuple(args.global_pool_hw)
-args.global_grid_parsed = parse_int_tuple(args.global_grid)
 
 ##########################################################################################
 # Region name to coordinate mapping
@@ -399,17 +281,14 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
             if folder_idx not in folder_indices:
                 continue
             
-            # Find npz and basemap files (use npz_suffix to match correct file)
+            # Find npz files (use npz_suffix to match correct file)
             # Support both old format (distance_dataset_train_*) and new format (distance_dataset_all_*)
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
-            # For costmap auxiliary supervision, we prefer high-quality roadnet_*.png
-            roadnet_files = glob.glob(os.path.join(subfolder, 'roadnet_*.png'))
-            basemap_files = roadnet_files if roadnet_files else glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
-            if not npz_files or not basemap_files:
-                print(f"Warning: Missing files in {subfolder} (looking for *_{npz_suffix}.npz)")
+            if not npz_files:
+                print(f"Warning: Missing npz files in {subfolder} (looking for *_{npz_suffix}.npz)")
                 continue
             
             # Find SatDINO embedding files (optional, for precomputed features)
@@ -435,7 +314,7 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices, npz_suffi
             datasets.append({
                 'name': f'{region_name}_{loc_name}',
                 'npz_path': npz_files[0],
-                'basemap_path': basemap_files[0],
+                'basemap_path': None,  # Basemap disabled
                 'satdino_emb_path': satdino_emb_files[0] if satdino_emb_files else None,
                 'satdino_fmap_path': satdino_fmap_files[0] if satdino_fmap_files else None,
                 'region': region_coord,
@@ -495,10 +374,8 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
             npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_train_*_{npz_suffix}.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, f'distance_dataset_all_*_{npz_suffix}.npz'))
-            roadnet_files = glob.glob(os.path.join(subfolder, 'roadnet_*.png'))
-            basemap_files = roadnet_files if roadnet_files else glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
-            if not npz_files or not basemap_files:
+            if not npz_files:
                 continue
             
             # Find SatDINO embedding files (optional, for precomputed features)
@@ -518,7 +395,7 @@ def build_datasets_with_random_split(dataset_root, regions, split_seed=None, npz
                 'folder_idx': folder_idx,
                 'name': f'{region_name}_{loc_name}',
                 'npz_path': npz_files[0],
-                'basemap_path': basemap_files[0],
+                'basemap_path': None,  # Basemap disabled
                 'satdino_emb_path': satdino_emb_files[0] if satdino_emb_files else None,
                 'satdino_fmap_path': satdino_fmap_files[0] if satdino_fmap_files else None,
                 'region': region_coord,
@@ -645,29 +522,20 @@ env_params = {
     'problem_size': args.problem_size,
     'pomo_size': args.problem_size,  # POMO size equals problem size
     'num_objectives': 1,
-    # NOTE: In costmap-aux mode, basemap/roadnet is loaded ONLY for auxiliary supervision
-    # and is NOT fed into model input (xy_img stays points-only with in_channels=1).
-    'use_basemap': bool(args.use_basemap or args.costmap_aux_enable),
+    'use_basemap': False,  # Basemap disabled
     
     # Point representation configuration
     'point_style': args.point_style,  # 'white_on_black' or 'black_on_white'
     'point_dilation': args.point_dilation,  # '3x3' or '1x1'
-    'basemap_normalize': args.basemap_normalize,  # 'none' or 'zscore'
-    'basemap_norm_clip': args.basemap_norm_clip if args.basemap_norm_clip > 0 else None,  # clip after zscore
     
     # Multi-dataset configuration
     'use_custom_dataset': True,  # Set to False to use random generated problems (BENCHMARK TEST)
     'datasets': DATASETS,  # List of dataset configurations
     'use_distance_matrix': bool(args.use_distance_matrix),  # Use pre-computed road network distance matrix
-    'dataset_switch_interval': 1,  # Batches before switching to next dataset (reduces basemap overhead)
+    'dataset_switch_interval': 1,  # Batches before switching to next dataset
     
-    # Multimodal augmentation: synchronized random transforms on node coordinates and basemap
+    # Multimodal augmentation: synchronized random transforms on node coordinates and satdino
     'multimodal_augment': bool(args.multimodal_augment),
-    
-    # Default basemap for random generation mode (when use_custom_dataset=False)
-    'basemap_dir': 'data',
-    'basemap_pattern': 'basemap_{id}.tif',
-    'default_basemap_id': '0',
     
     # SatDINO global context: precomputed cls_token embedding from satellite imagery
     'use_satdino_global': bool(args.use_satdino_global),
@@ -689,8 +557,8 @@ model_params = {
     'num_objectives': 1,  # Single objective!
     # Enable auxiliary cost-map head in encoder (required when costmap_aux is enabled in trainer)
     'costmap_aux_enable': bool(args.costmap_aux_enable),
-    # CRITICAL: points-only input when costmap_aux_enable=1 (avoid GT leakage)
-    'in_channels': 1 if args.costmap_aux_enable else (2 if args.use_basemap else 1),
+    # Points-only input (basemap disabled)
+    'in_channels': 1,
     'patch_size': args.patch_size,
     'pixel_density': args.pixel_density,  # 56 for 256x256, 10 for 48x48  todo: import params  origin: 56
     'fusion_layer_num': args.fusion_layer_num,
@@ -702,8 +570,6 @@ model_params = {
     'use_edge_bias': bool(args.use_edge_bias),  # 禁用edge_bias，避免干扰RL决策
     'use_distance_in_encoder': bool(args.use_distance_in_encoder),  # 方案B: 将距离矩阵注入到encoder embedding
     'distance_use_stats': bool(args.distance_use_stats),  # 使用统计特征(mean/min/max)而非完整距离矩阵
-    'use_distance_in_attention': bool(args.use_distance_in_attention),  # 方案B变体: 在attention score中加距离bias
-    'distance_attention_beta': float(args.distance_attention_beta),  # Beta系数: score = QK^T/sqrt(d) - beta * D
     'edge_head_hidden_dim': 256,
     'edge_head_use_euclid': True,
     'edge_head_use_roi': bool(args.edge_head_use_roi),
@@ -796,65 +662,11 @@ env_params['img_size'] = model_params['img_size']
 env_params['patch_size'] = model_params['patch_size']
 env_params['in_channels'] = model_params['in_channels']
 
-# Node Basemap (方案A) and Global Tokens (方案B) configuration from args
+# Ablation and other configuration
 model_params.update({
-    # 方案A: Node Basemap ROI Features
-    "use_node_basemap": bool(args.use_node_basemap),
-    "basemap_roi_embed": args.basemap_roi_embed,     # "flat" 或 "cnn"
-    "basemap_roi_k": args.basemap_roi_k,
-    "basemap_roi_ds": args.basemap_roi_ds,           # flat 模式强烈建议给
-    "basemap_scales": args.basemap_scales_parsed,    # e.g., (1,2,4)
-    "basemap_scales_fuse": args.basemap_scales_fuse,
-
-    # 方案B: Global Context Tokens
-    "use_global_tokens": bool(args.use_global_tokens),
-    "global_pool_hw": args.global_pool_hw_parsed,    # e.g., (144, 144)
-    "global_grid": args.global_grid_parsed,          # e.g., (3, 3) = 9 tokens
-    "global_patch_ds": args.global_patch_ds,
-    "global_pool": args.global_pool,                 # "mean", "max", or "mean_max"
-    "global_roi_embed": args.global_roi_embed,       # Separate embed mode for global (flat/cnn/stats)
-    "global_roi_cnn_pool_size": args.global_roi_cnn_pool_size,  # CNN pool size for global
-    "global_use_point_channel": bool(args.global_use_point_channel),  # Include point channel in global tokens
-    "share_local_global_cnn": bool(args.share_local_global_cnn),  # Share CNN conv layers
-    "share_local_global_mlp": bool(args.share_local_global_mlp),  # Share MLP (FC layers) after CNN
-
-    # Common basemap parameters
-    "basemap_channel_start": args.basemap_channel_start,
-    "basemap_dropout_p": args.basemap_dropout_p,
-    "basemap_smooth_kernel": args.basemap_smooth_kernel,
-    "global_smooth_kernel": args.global_smooth_kernel,  # Separate smooth for global tokens (1=no smooth)
-    "basemap_roi_cnn_pool_size": args.basemap_roi_cnn_pool_size,  # CNN pooling size (4 retains more spatial info)
-    "basemap_node_hidden_dim": args.basemap_node_hidden_dim,
-    "basemap_roi_boundary_aware": bool(args.basemap_roi_boundary_aware),  # Boundary-aware ROI sampling
-    "use_basemap_gate": bool(args.use_basemap_gate),  # Gate for adaptive basemap feature injection
-    "use_initial_fusion": bool(args.use_initial_fusion),  # Enable initial fusion (0=only per-layer injection)
-    
-    # Enhanced image-graph fusion parameters
-    "local_use_point_channel": bool(args.local_use_point_channel),  # Local ROI includes point channel
-    "use_img_layers_when_node_basemap": bool(args.use_img_layers_when_node_basemap),  # Run img layers in node-basemap mode
-    "roi_inject_each_layer": bool(args.roi_inject_each_layer),  # Per-layer ROI injection
-    "roi_inject_init": args.roi_inject_init,  # Initial alpha for per-layer injection
-    
-    # NEW: Local ROI as independent img-stream tokens (modality separation)
-    "local_roi_as_img_tokens": bool(args.local_roi_as_img_tokens),  # Treat local ROI as img-stream tokens
-    "local_roi_in_fusion": bool(args.local_roi_in_fusion),          # If False: local ROI only for edge head
-    "local_roi_add_pos": bool(args.local_roi_add_pos),  # Position embedding for node-ROI alignment
-    "local_roi_add_type": bool(args.local_roi_add_type),  # Type embedding for local vs global distinction
-    
-    # ROI-Node Fusion: fuse node features with ROI before fusion layers
-    "roi_node_fusion_mode": args.roi_node_fusion_mode,  # 'none' or 'concat_linear_residual'
-    "roi_node_fusion_alpha_init": args.roi_node_fusion_alpha_init,  # Initial alpha for fusion residual
-    "roi_node_fusion_use_refined": bool(args.roi_node_fusion_use_refined),  # Use refined ROI from out_img[:,:N]
-    
     # Ablation: No Global Image Mode
     "encoder_drop_img_tokens": bool(args.encoder_drop_img_tokens),  # Drop img tokens from encoder output
     "use_mean_pool_global_context": bool(args.use_mean_pool_global_context),  # Use mean pooling as global context
-    
-    # Multi-token ROI mode parameters
-    "basemap_roi_multi_tokens": bool(args.basemap_roi_multi_tokens),  # Enable multi-token ROI mode
-    "use_roi_scale_embed": bool(args.use_roi_scale_embed),  # Scale embedding for multi-scale tokens
-    "roi_read_twice": bool(args.roi_read_twice),  # Read ROI twice per layer
-    "basemap_roi_token_grid": args.basemap_roi_token_grid,  # Grid size for flat mode multi-token
 })
 
 
@@ -866,19 +678,13 @@ num_objectives = model_params['num_objectives']
 in_channels = model_params['in_channels']
 
 if num_objectives == 1:
-    # Single objective: in_channels=1 (points only) or in_channels>1 (with basemap)
-    if in_channels > 1:
-        assert env_params.get('use_basemap', False), \
-            f"Single objective with in_channels={in_channels} requires basemap (set use_basemap=True)"
-        print(f"Using {in_channels}-channel input: Channel 0=Points, Channel 1+=Basemap")
+    # Single objective: in_channels=1 (points only)
+    assert in_channels == 1, f"Single objective requires in_channels=1, got {in_channels}"
+    if args.costmap_aux_enable:
+        print(f"Using {in_channels}-channel input: Points only (with costmap auxiliary loss)")
+        assert env_params.get('use_precomputed_satdino', False), "costmap_aux_enable=1 requires use_precomputed_satdino=True"
     else:
-        if args.costmap_aux_enable:
-            print(f"Using {in_channels}-channel input: Points only (GT roadnet loaded for aux loss only)")
-            assert env_params.get('use_basemap', False), "costmap_aux_enable=1 requires use_basemap=True to load roadnet GT"
-            assert env_params.get('use_precomputed_satdino', False), "costmap_aux_enable=1 requires use_precomputed_satdino=True"
-            assert args.basemap_normalize == 'none', "costmap_aux_enable=1 requires basemap_normalize=none (GT must be 0~1 mask)"
-        else:
-            print(f"Using {in_channels}-channel input: Points only (no basemap)")
+        print(f"Using {in_channels}-channel input: Points only")
 else:
     # Multi-objective: in_channels must equal num_objectives
     assert in_channels == num_objectives, \
@@ -924,30 +730,11 @@ trainer_params = {
         'unreachable_threshold': None,
         'eps': 1e-6,
     },
-    'edge_ranking': {
-        'enable': bool(args.edge_rank_enable),
-        'weight': args.edge_rank_weight,
-        'euclid_topk': 10,
-        'margin': 0.5,
-        'unreachable_threshold': None,
-        'eps': 1e-6,
-        # Multi-level Hard Negative Mining
-        'multilevel': bool(args.edge_rank_multilevel),
-        'k_levels': [int(k) for k in args.edge_rank_k_levels.split(',')],
-        'level_weights': [float(w) for w in args.edge_rank_level_weights.split(',') if w.strip()] if (args.edge_rank_level_weights and args.edge_rank_level_weights.strip()) else None,
-    },
-    # NEW: Symmetry consistency loss
+    # Symmetry consistency loss
     'edge_sym_loss': {
         'enable': bool(args.edge_sym_enable),
         'weight': args.edge_sym_weight,
         'reduction': 'mean',
-    },
-    # NEW: Huber regression loss
-    'edge_huber_loss': {
-        'enable': bool(args.edge_huber_enable),
-        'weight': args.edge_huber_weight,
-        'delta': args.edge_huber_delta,
-        'eps': 1e-6,
     },
 
     'logging': {
@@ -1049,23 +836,16 @@ def _get_model_config_suffix():
     """Generate suffix based on model configuration for avoiding overwrites"""
     suffix_parts = []
     
-    # Basemap configuration & point representation
-    use_basemap = env_params.get('use_basemap', False)
-    point_style = env_params.get('point_style', 'white_on_black' if use_basemap else 'black_on_white')
-    point_dilation = env_params.get('point_dilation', '3x3' if use_basemap else '1x1')
+    # Point representation
+    point_style = env_params.get('point_style', 'white_on_black')
+    point_dilation = env_params.get('point_dilation', '3x3')
     
-    if use_basemap:
-        suffix_parts.append(f"ch{model_params['in_channels']}")  # e.g., ch2
-        # Point style: white_on_black -> blackW, black_on_white -> whiteB
-        if point_style == 'white_on_black':
-            style_str = "blackW"  # black background, white points
-        else:
-            style_str = "whiteB"  # white background, black points
-        # Point dilation: 3x3 or 1x1
-        dilation_str = point_dilation
-        suffix_parts.append(f"{style_str}{dilation_str}")
+    # Point style: white_on_black -> blackW, black_on_white -> whiteB
+    if point_style == 'white_on_black':
+        style_str = "blackW"  # black background, white points
     else:
-        suffix_parts.extend(["no_basemap", "whiteB1px"])  # white background, black points, 1 pixel
+        style_str = "whiteB"  # white background, black points
+    suffix_parts.append(f"{style_str}{point_dilation}")
     
     # Distance matrix configuration
     if env_params.get('use_distance_matrix', False):

@@ -614,14 +614,6 @@ class TSPModel(nn.Module):
         if self.use_edge_head and self.edge_head is not None:
             node_size = reset_state.problems.size(1)
             node_tokens = self.encoded_nodes[:, :node_size, :]
-            # Optional: node-aligned ROI embeddings from encoder (for edge head)
-            # When using ROI-Node fusion mode, node_tokens already contain ROI info,
-            # so we don't pass separate roi_embed to edge head.
-            roi_node_fusion_mode = getattr(self.encoder, 'roi_node_fusion_mode', 'none')
-            if roi_node_fusion_mode == 'concat_linear_residual':
-                roi_tokens = None  # Node features already fused with ROI
-            else:
-                roi_tokens = getattr(self.encoder, 'cached_node_roi', None)
             # Pass precomputed Euclidean distance matrix if available (for correct detour calculation)
             euclid_dist = getattr(reset_state, 'euclid_distance_matrix', None)
             
@@ -655,7 +647,7 @@ class TSPModel(nn.Module):
                 self.edge_pred = self.edge_head(
                     node_tokens, reset_state.problems, euclid_dist,
                     sparse_idx=self.sparse_topk_idx,
-                    roi_embed=roi_tokens,
+                    roi_embed=None,
                     corridor_fmap=self.corridor_fmap,
                 )  # (B, N, k)
             else:
@@ -667,7 +659,7 @@ class TSPModel(nn.Module):
                 self.edge_pred = self.edge_head(
                     node_tokens, reset_state.problems, euclid_dist,
                     sparse_idx=None,
-                    roi_embed=roi_tokens,
+                    roi_embed=None,
                     corridor_fmap=self.corridor_fmap,
                 )  # (B, N, N)
 
@@ -798,217 +790,6 @@ class TSPModel(nn.Module):
             loss_elem = F.smooth_l1_loss(pred, target, reduction='none')
             return (loss_elem * valid).sum() / (valid.sum() + 1e-8)
 
-    def compute_edge_hard_ranking_loss(
-        self,
-        problems: torch.Tensor,
-        distance_matrix: torch.Tensor,
-        euclid_distance_matrix: Optional[torch.Tensor] = None,
-        euclid_topk: int = 5,
-        margin: float = 0.5,
-        unreachable_threshold: Optional[float] = None,
-        eps: float = 1e-6,
-    ) -> torch.Tensor:
-        """Hard-negative ranking loss within Euclidean-near neighbors.
-
-        For each node i, among Euclidean top-k nearest candidates, pick:
-            pos = road-nearest, neg = road-farthest
-        Enforce:
-            pred(i,pos) + margin <= pred(i,neg)
-
-        pred is log-detour proxy: larger => worse.
-        
-        Supports both dense mode (edge_pred: B,N,N) and sparse mode (edge_pred: B,N,k).
-        """
-        if self.edge_pred is None:
-            return torch.zeros((), device=problems.device)
-
-        B, N, _ = distance_matrix.shape
-        k = int(min(max(1, euclid_topk), max(1, N - 1)))
-        
-        # Check if we're in sparse mode
-        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
-            # ============ Sparse mode ============
-            # edge_pred: (B, N, k_sparse)
-            # sparse_topk_idx: (B, N, k_sparse) - already sorted by Euclidean distance
-            
-            sparse_idx = self.sparse_topk_idx  # (B, N, k_sparse) 
-            k_sparse = sparse_idx.size(-1)
-            
-            # Use at most k neighbors from the sparse k_sparse neighbors
-            # sparse_topk_idx is already sorted by Euclidean distance (ascending)
-            k_use = min(k, k_sparse)
-            
-            # Take the first k_use (closest Euclidean neighbors)
-            topk_idx = sparse_idx[:, :, :k_use]  # (B, N, k_use)
-            pred_sparse = self.edge_pred[:, :, :k_use]  # (B, N, k_use)
-            
-            # Gather road distances for these k neighbors
-            d_road_cand = torch.gather(distance_matrix, 2, topk_idx)  # (B, N, k_use)
-            
-            if unreachable_threshold is not None:
-                d_road_cand = d_road_cand.clone()
-                d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
-            
-            # Find pos (road-nearest) and neg (road-farthest) within k neighbors
-            pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)  # (B, N, 1)
-            neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)  # (B, N, 1)
-            
-            # Gather predictions for pos and neg
-            # In sparse mode, we directly index into pred_sparse using pos_in_k/neg_in_k
-            pred_pos = torch.gather(pred_sparse, 2, pos_in_k).squeeze(-1)  # (B, N)
-            pred_neg = torch.gather(pred_sparse, 2, neg_in_k).squeeze(-1)  # (B, N)
-            
-        else:
-            # ============ Dense mode (original logic) ============
-            # edge_pred: (B, N, N)
-            
-            # Use precomputed Euclidean distance if available (correct normalization)
-            if euclid_distance_matrix is not None:
-                d_e = euclid_distance_matrix
-            else:
-                # Fallback: compute from coordinates (may have scale mismatch!)
-                d_e = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)  # (B,N,N)
-
-            # Exclude self
-            d_e = d_e + torch.eye(N, device=d_e.device, dtype=d_e.dtype).unsqueeze(0) * 1e6
-
-            topk_idx = torch.topk(d_e, k=k, largest=False, dim=-1).indices  # (B,N,k)
-            d_road_cand = torch.gather(distance_matrix, 2, topk_idx)  # (B,N,k)
-
-            if unreachable_threshold is not None:
-                d_road_cand = d_road_cand.clone()
-                d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
-
-            pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)  # (B,N,1)
-            neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
-
-            pos_j = torch.gather(topk_idx, 2, pos_in_k).squeeze(-1)  # (B,N)
-            neg_j = torch.gather(topk_idx, 2, neg_in_k).squeeze(-1)
-
-            pred = self.edge_pred
-            pred_pos = torch.gather(pred, 2, pos_j.unsqueeze(-1)).squeeze(-1)  # (B,N)
-            pred_neg = torch.gather(pred, 2, neg_j.unsqueeze(-1)).squeeze(-1)
-
-        loss = F.relu(float(margin) + pred_pos - pred_neg)
-        return loss.mean()
-
-    def compute_edge_multilevel_ranking_loss(
-        self,
-        problems: torch.Tensor,
-        distance_matrix: torch.Tensor,
-        euclid_distance_matrix: Optional[torch.Tensor] = None,
-        k_levels: list = [5, 10],
-        level_weights: list = None,
-        margin: float = 0.5,
-        unreachable_threshold: Optional[float] = None,
-        eps: float = 1e-6,
-    ) -> torch.Tensor:
-        """Multi-level Hard-negative ranking loss.
-
-        For each node i, at each level k in k_levels:
-            - Among Euclidean top-k nearest candidates, pick:
-                pos = road-nearest, neg = road-farthest
-            - Enforce: pred(i,pos) + margin <= pred(i,neg)
-
-        This learns both fine-grained (small k) and coarse-grained (large k)
-        road structure patterns simultaneously.
-
-        Args:
-            problems: (B, N, 2*num_objectives) node coordinates
-            distance_matrix: (B, N, N) road network distance matrix
-            euclid_distance_matrix: (B, N, N) Euclidean distance matrix (optional)
-            k_levels: List of k values for multi-level mining, e.g., [5, 10]
-            level_weights: Weights for each level (default: equal weights)
-            margin: Ranking margin
-            unreachable_threshold: Threshold for unreachable edges
-            eps: Small epsilon for numerical stability
-
-        Returns:
-            Averaged ranking loss across all levels
-        """
-        if self.edge_pred is None:
-            return torch.zeros((), device=problems.device)
-
-        B, N, _ = distance_matrix.shape
-
-        # Default: equal weights
-        if level_weights is None:
-            level_weights = [1.0] * len(k_levels)
-
-        # Ensure k_levels is sorted and valid
-        k_levels = [min(max(1, k), N - 1) for k in sorted(k_levels)]
-        k_max = max(k_levels)
-
-        # Check sparse mode
-        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
-            # Sparse mode: use cached sparse indices
-            sparse_idx = self.sparse_topk_idx  # (B, N, k_sparse)
-            k_sparse = sparse_idx.size(-1)
-
-            total_loss = torch.zeros((), device=problems.device)
-
-            for i, k in enumerate(k_levels):
-                k_use = min(k, k_sparse)
-                topk_idx = sparse_idx[:, :, :k_use]
-                pred_sparse = self.edge_pred[:, :, :k_use]
-
-                d_road_cand = torch.gather(distance_matrix, 2, topk_idx)
-
-                if unreachable_threshold is not None:
-                    d_road_cand = d_road_cand.clone()
-                    d_road_cand[d_road_cand >= float(unreachable_threshold)] = 1e6
-
-                pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)
-                neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
-
-                pred_pos = torch.gather(pred_sparse, 2, pos_in_k).squeeze(-1)
-                pred_neg = torch.gather(pred_sparse, 2, neg_in_k).squeeze(-1)
-
-                loss_k = F.relu(float(margin) + pred_pos - pred_neg).mean()
-                total_loss = total_loss + level_weights[i] * loss_k
-
-            return total_loss / sum(level_weights)
-
-        else:
-            # Dense mode
-            if euclid_distance_matrix is not None:
-                d_e = euclid_distance_matrix
-            else:
-                d_e = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)
-
-            # Exclude self
-            d_e = d_e + torch.eye(N, device=d_e.device, dtype=d_e.dtype).unsqueeze(0) * 1e6
-
-            # Do topk once for the largest k
-            topk_idx_full = torch.topk(d_e, k=k_max, largest=False, dim=-1).indices  # (B, N, k_max)
-            d_road_full = torch.gather(distance_matrix, 2, topk_idx_full)  # (B, N, k_max)
-
-            if unreachable_threshold is not None:
-                d_road_full = d_road_full.clone()
-                d_road_full[d_road_full >= float(unreachable_threshold)] = 1e6
-
-            pred = self.edge_pred
-            total_loss = torch.zeros((), device=problems.device)
-
-            for i, k in enumerate(k_levels):
-                # Use first k neighbors
-                topk_idx = topk_idx_full[:, :, :k]
-                d_road_cand = d_road_full[:, :, :k]
-
-                pos_in_k = d_road_cand.argmin(dim=-1, keepdim=True)
-                neg_in_k = d_road_cand.argmax(dim=-1, keepdim=True)
-
-                pos_j = torch.gather(topk_idx, 2, pos_in_k).squeeze(-1)
-                neg_j = torch.gather(topk_idx, 2, neg_in_k).squeeze(-1)
-
-                pred_pos = torch.gather(pred, 2, pos_j.unsqueeze(-1)).squeeze(-1)
-                pred_neg = torch.gather(pred, 2, neg_j.unsqueeze(-1)).squeeze(-1)
-
-                loss_k = F.relu(float(margin) + pred_pos - pred_neg).mean()
-                total_loss = total_loss + level_weights[i] * loss_k
-
-            return total_loss / sum(level_weights)
-
     def compute_edge_symmetry_loss(
         self,
         reduction: str = 'mean',
@@ -1058,78 +839,6 @@ class TSPModel(nn.Module):
             return sym_diff.sum() / (mask.sum() * pred.size(0) + 1e-8)
         else:
             return sym_diff.sum()
-    
-    def compute_edge_huber_loss(
-        self,
-        distance_matrix: torch.Tensor,
-        euclid_distance_matrix: Optional[torch.Tensor] = None,
-        problems: Optional[torch.Tensor] = None,
-        delta: float = 1.0,
-        eps: float = 1e-6,
-    ) -> torch.Tensor:
-        """Huber (smooth L1) loss for edge prediction supervision.
-        
-        Computes loss between predicted log-detour and true log-detour.
-        Huber loss is more robust to outliers than L2 loss.
-        
-        Args:
-            distance_matrix: (B, N, N) road network distance matrix
-            euclid_distance_matrix: (B, N, N) Euclidean distance matrix (optional)
-            problems: (B, N, 2*num_objectives) node coordinates (for computing euclid if not provided)
-            delta: Huber loss delta parameter
-            eps: Small epsilon for numerical stability
-            
-        Returns:
-            Huber loss value
-        """
-        if self.edge_pred is None:
-            return torch.zeros((), device=distance_matrix.device)
-        
-        B, N, _ = distance_matrix.shape
-        
-        # Compute Euclidean distance if not provided
-        if euclid_distance_matrix is not None:
-            d_euclid = euclid_distance_matrix
-        elif problems is not None:
-            d_euclid = EdgeDetourHead.compute_euclid_from_coords(problems, eps=eps)
-        else:
-            # Cannot compute detour without Euclidean distance
-            return torch.zeros((), device=distance_matrix.device)
-        
-        # Compute true log-detour: log(d_road / (d_euclid + eps))
-        # Detour ratio = d_road / d_euclid, should be >= 1
-        detour_ratio = distance_matrix / (d_euclid + eps)
-        log_detour_true = torch.log(detour_ratio.clamp(min=1.0))
-        
-        # Handle sparse vs dense mode
-        if getattr(self, 'edge_sparse_mode', False) and self.sparse_topk_idx is not None:
-            # Sparse mode: only compute loss for sparse edges
-            sparse_idx = self.sparse_topk_idx  # (B, N, K)
-            pred = self.edge_pred  # (B, N, K)
-            
-            # Gather true log-detour for sparse edges
-            log_detour_sparse = torch.gather(log_detour_true, 2, sparse_idx)
-            
-            # Huber loss
-            loss = F.smooth_l1_loss(pred, log_detour_sparse, beta=delta)
-        else:
-            # Dense mode
-            pred = self.edge_pred  # (B, N, N)
-            
-            # Exclude diagonal
-            mask = 1.0 - torch.eye(N, device=pred.device, dtype=pred.dtype).unsqueeze(0)
-            
-            # Huber loss with mask
-            diff = pred - log_detour_true
-            abs_diff = diff.abs()
-            quadratic = torch.clamp(abs_diff, max=delta)
-            linear = abs_diff - quadratic
-            huber = 0.5 * quadratic ** 2 + delta * linear
-            
-            # Apply mask and compute mean
-            loss = (huber * mask).sum() / (mask.sum() * B + 1e-8)
-        
-        return loss
 
 
 def _get_encoding(encoded_nodes, node_index_to_pick):
@@ -1149,92 +858,6 @@ def _get_encoding(encoded_nodes, node_index_to_pick):
 # ENCODER
 ########################################
 
-def sample_basemap_roi(
-    basemap: torch.Tensor,
-    coords01: torch.Tensor,
-    k: int = 11,
-    pool: str = "mean_max",
-    boundary_aware: bool = False,
-) -> torch.Tensor:
-    """
-    Sample a KxK ROI around each node.
-
-    Args:
-        basemap: (B, C, H, W)
-        coords01: (B, N, 2) in [0,1], where coords01[...,0] maps to H, coords01[...,1] maps to W
-        k: odd integer ROI size, e.g., 11/15
-        pool:
-            - "mean" | "max" | "mean_max": pool ROI into (B,N,C) or (B,N,2C)
-            - "none": return raw ROI patches (B,N,C,k,k) for richer patch-embedding-style encoding
-        boundary_aware: if True, adjust ROI center for edge nodes to maximize valid pixels
-                       (shift ROI to stay within image bounds instead of padding)
-
-    Returns:
-        If pool != "none": feat: (B, N, C) or (B, N, 2C)
-        If pool == "none": patches: (B, N, C, k, k)
-    """
-    assert k % 2 == 1, "k should be odd"
-    B, C, H, W = basemap.shape
-    coords01 = torch.clamp(coords01, 0.0, 1.0)
-
-    # ROI half-size in normalized coords
-    r = (k - 1) // 2
-    # Half-width in normalized [0,1] space
-    half_h = r / max(1, (H - 1))
-    half_w = r / max(1, (W - 1))
-
-    if boundary_aware:
-        # Adjust ROI center to keep ROI within image bounds
-        # coords01[..., 0] = row (H), coords01[..., 1] = col (W)
-        adj_h = torch.clamp(coords01[..., 0], min=half_h, max=1.0 - half_h)
-        adj_w = torch.clamp(coords01[..., 1], min=half_w, max=1.0 - half_w)
-        sample_coords = torch.stack([adj_h, adj_w], dim=-1)
-    else:
-        sample_coords = coords01
-
-    # base grid (B,N,2) in [-1,1], grid_sample expects (x=W, y=H)
-    gx = sample_coords[..., 1] * 2.0 - 1.0  # W
-    gy = sample_coords[..., 0] * 2.0 - 1.0  # H
-    base = torch.stack([gx, gy], dim=-1)  # (B, N, 2)
-
-    # offsets in normalized coords
-    dy = torch.linspace(-r, r, steps=k, device=basemap.device, dtype=basemap.dtype) * (2.0 / max(1, (H - 1)))
-    dx = torch.linspace(-r, r, steps=k, device=basemap.device, dtype=basemap.dtype) * (2.0 / max(1, (W - 1)))
-    oy, ox = torch.meshgrid(dy, dx, indexing="ij")           # (k,k)
-    offset = torch.stack([ox, oy], dim=-1)                   # (k,k,2)  (x,y)
-
-    # build ROI grid: (B, N, k, k, 2) -> (B, N, k*k, 2)
-    grid = base[:, :, None, None, :] + offset[None, None, :, :, :]
-    grid = grid.view(B, -1, k * k, 2)  # (B, N, k*k, 2)
-
-    # sample: output (B, C, N, k*k)
-    sampled = F.grid_sample(
-        basemap, grid,
-        mode="bilinear",
-        padding_mode="zeros",  # Use zeros padding (boundary-aware already adjusts center)
-        align_corners=False,   # Better for normalized coords
-    )
-
-    # reshape to (B,N,C,k,k)
-    patches = sampled.view(B, C, -1, k, k).permute(0, 2, 1, 3, 4).contiguous()
-
-    if pool == "none":
-        return patches
-
-    if pool == "mean":
-        feat = patches.mean(dim=(3, 4))              # (B,N,C)
-    elif pool == "max":
-        feat = patches.amax(dim=(3, 4))              # (B,N,C)
-    elif pool == "mean_max":
-        feat_mean = patches.mean(dim=(3, 4))         # (B,N,C)
-        feat_max = patches.amax(dim=(3, 4))          # (B,N,C)
-        feat = torch.cat([feat_mean, feat_max], dim=-1)  # (B,N,2C)
-    else:
-        raise ValueError(f"Unknown pool: {pool}")
-
-    return feat
-
-
 class TSP_Encoder(nn.Module):
     def __init__(self, **model_params):
         super().__init__()
@@ -1251,10 +874,6 @@ class TSP_Encoder(nn.Module):
         # 方案B: 距离矩阵注入到Encoder
         # ================================================================
         self.use_distance_in_encoder = bool(self.model_params.get('use_distance_in_encoder', False))
-        # 方案B变体: 在attention score中加距离bias（方式1）
-        self.use_distance_in_attention = bool(self.model_params.get('use_distance_in_attention', False))
-        if self.use_distance_in_attention:
-            self.distance_attention_beta = float(self.model_params.get('distance_attention_beta', 1.0))
         
         if self.use_distance_in_encoder:
             # 将距离矩阵转换为node特征
@@ -1323,62 +942,6 @@ class TSP_Encoder(nn.Module):
         self._seg_logits: Optional[torch.Tensor] = None
         
         # ================================================================
-        # Scheme A: basemap -> node-level semantic feature injection
-        # (Skip PatchEmbedding / layers_img in forward; keep modules for ckpt compatibility.)
-        #
-        # Typical single-objective layout in env:
-        #   img[:,0]   : point canvas
-        #   img[:,1:]  : basemap / segmentation probabilities
-        # ================================================================
-        self.use_node_basemap = bool(self.model_params.get('use_node_basemap', False))
-        self.basemap_channel_start = int(self.model_params.get('basemap_channel_start', 1))
-        self.basemap_dropout_p = float(self.model_params.get('basemap_dropout_p', 0.0))
-        self.basemap_smooth_kernel = self.model_params.get('basemap_smooth_kernel', 1)
-        # Separate smooth kernel for global tokens (default=1 means no smoothing for global)
-        # Rationale: node ROI benefits from smoothing (suppress alias/noise), 
-        # but global tokens need sharp road skeleton/connectivity
-        self.global_smooth_kernel = self.model_params.get('global_smooth_kernel', 1)
-        
-        # Whether to include node-location/point channel(s) in *local* node ROI sampling
-        # This allows each node's ROI to "see" nearby node distribution, helping learn spatial relationships
-        self.local_use_point_channel = bool(self.model_params.get('local_use_point_channel', True))
-
-        # Whether local ROI tokens are allowed to participate in node/img fusion.
-        # If False: local ROI is still sampled and cached (for edge head), but:
-        #   - NOT injected into node stream
-        #   - NOT included as img-stream tokens
-        # Only global tokens (if enabled) are fused with node tokens.
-        self.local_roi_in_fusion = bool(self.model_params.get('local_roi_in_fusion', True))
-        
-        # Whether to run image-branch transformer layers even when using node-level basemap scheme
-        # This ensures global tokens are feature-extracted before fusion (not just raw statistics)
-        self.use_img_layers_when_node_basemap = bool(self.model_params.get('use_img_layers_when_node_basemap', True))
-        
-        # Inject node ROI image token into node stream at each encoder layer (pre-fusion)
-        # Uses lightweight residual injection with learnable scalar alpha per layer
-        self.roi_inject_each_layer = bool(self.model_params.get('roi_inject_each_layer', True))
-        self.roi_inject_init = float(self.model_params.get('roi_inject_init', 0.10))
-
-        # ================================================================
-        # NEW: Treat local ROI as independent image-modality tokens (recommended)
-        # - Do NOT inject bm_node into node stream
-        # - Put local ROI tokens into img stream, fuse via bottleneck (EncoderFusionLayer)
-        # This keeps node tokens purely from coordinates (graph structure clean)
-        # and lets the model use cross-attention to selectively read ROI information
-        # ================================================================
-        self.local_roi_as_img_tokens = bool(self.model_params.get('local_roi_as_img_tokens', False))
-        self.local_roi_add_pos = bool(self.model_params.get('local_roi_add_pos', True))
-        self.local_roi_add_type = bool(self.model_params.get('local_roi_add_type', True))
-
-        # ================================================================
-        # ROI-Node Fusion: Concatenate node features with ROI features,
-        # project back to embedding_dim, and add as weighted residual.
-        # Applied AFTER pre-fusion self-attention, BEFORE fusion layers.
-        # ================================================================
-        self.roi_node_fusion_mode = str(self.model_params.get('roi_node_fusion_mode', 'none'))
-        self.roi_node_fusion_alpha_init = float(self.model_params.get('roi_node_fusion_alpha_init', 0.1))
-        self.roi_node_fusion_use_refined = bool(self.model_params.get('roi_node_fusion_use_refined', False))
-        
         # ================================================================
         # Ablation: No Global Image Mode
         # - encoder_drop_img_tokens: Only return node tokens from encoder
@@ -1386,546 +949,14 @@ class TSP_Encoder(nn.Module):
         # ================================================================
         self.encoder_drop_img_tokens = bool(self.model_params.get('encoder_drop_img_tokens', False))
 
-        if self.use_node_basemap:
-            in_channels = int(self.model_params.get('in_channels', 1))
-            
-            # Sanity check: when use_node_basemap=True, we need actual basemap channels
-            # (not just point channel) to avoid dimension mismatch in ROI encoding
-            assert in_channels > self.basemap_channel_start, (
-                f"use_node_basemap=True requires in_channels ({in_channels}) > "
-                f"basemap_channel_start ({self.basemap_channel_start}). "
-                f"Otherwise there's no basemap data to sample from."
-            )
-            
-            c_bm = in_channels - self.basemap_channel_start  # guaranteed > 0 by assertion above
-            # Local ROI can optionally include point/location channel(s)
-            # This allows each node's ROI to "see" nearby node distribution
-            c_local = c_bm + (self.basemap_channel_start if self.local_use_point_channel else 0)
-            hidden = int(self.model_params.get('basemap_node_hidden_dim', embedding_dim))
-
-            # --- ROI encoding mode ---
-            # "stats": mean/max/mean_max over ROI (legacy, very compressed)
-            # "flat" : ViT-style flatten + Linear on ROI patch (Scheme A)
-            # "cnn"  : small CNN + pool + projection on ROI patch (Scheme B)
-            self.basemap_roi_embed = str(self.model_params.get('basemap_roi_embed', 'stats')).lower()
-            self.basemap_roi_k = int(self.model_params.get('basemap_roi_k', 11))
-            self.basemap_roi_pool = str(self.model_params.get('basemap_roi_pool', 'mean_max'))
-            # Default scales changed from (1,2,4) to (2,4) for larger receptive field
-            # This captures broader road structure while avoiding fine-grained texture noise
-            self.basemap_scales = tuple(self.model_params.get('basemap_scales', (2, 4)))
-
-            # Project basemap ROI -> embedding_dim
-            # Use c_local (which may include point channel) for local ROI input dimensions
-            if self.basemap_roi_embed == 'stats':
-                mult = 2 if self.basemap_roi_pool == 'mean_max' else 1
-                # IMPORTANT: _build_multiscale_feat() concatenates across scales
-                in_dim = c_local * mult * max(1, len(self.basemap_scales))
-
-                self.basemap_node_proj = nn.Sequential(
-                    nn.Linear(in_dim, hidden),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(hidden, embedding_dim),
-                )
-                self.basemap_token_proj = nn.Sequential(
-                    nn.Linear(in_dim, hidden),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(hidden, embedding_dim),
-                )
-
-            elif self.basemap_roi_embed == 'flat':
-                # Downsample ROI to a fixed spatial size before flattening to control params/overfit
-                self.basemap_roi_ds = int(self.model_params.get('basemap_roi_ds', min(self.basemap_roi_k, 16)))
-                # Use c_local to include point channel if enabled
-                in_dim_flat = c_local * self.basemap_roi_ds * self.basemap_roi_ds
-                self.roi_flat = nn.Sequential(
-                    nn.Linear(in_dim_flat, hidden),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(hidden, embedding_dim),
-                    nn.LayerNorm(embedding_dim),
-                )
-
-                # Multi-scale fusion (tokens per scale -> token)
-                self.basemap_scales_fuse = str(self.model_params.get('basemap_scales_fuse', 'concat_linear')).lower()
-                if len(self.basemap_scales) > 1 and self.basemap_scales_fuse == 'concat_linear':
-                    self.basemap_scale_fuse_proj = nn.Sequential(
-                        nn.Linear(embedding_dim * len(self.basemap_scales), embedding_dim),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(embedding_dim, embedding_dim),
-                        nn.LayerNorm(embedding_dim),
-                    )
-                else:
-                    self.basemap_scale_fuse_proj = None
-
-            elif self.basemap_roi_embed == 'cnn':
-                # A small CNN encoder for ROI patch -> embedding token
-                hcnn = int(self.model_params.get('basemap_roi_cnn_hidden', max(32, embedding_dim // 4)))
-                self.roi_cnn_pool_size = int(self.model_params.get('basemap_roi_cnn_pool_size', 4))
-                pool_sz = self.roi_cnn_pool_size
-                self._c_local = c_local  # Store for sharing check
-                self._hcnn = hcnn        # Store for sharing check
-                # Use c_local to include point channel if enabled
-                self.roi_cnn = nn.Sequential(
-                    nn.Conv2d(c_local, hcnn, kernel_size=3, padding=1),
-                    nn.ReLU(inplace=True),
-                    nn.Conv2d(hcnn, hcnn, kernel_size=3, stride=2, padding=1),
-                    nn.ReLU(inplace=True),
-                    nn.Conv2d(hcnn, hcnn, kernel_size=3, stride=2, padding=1),
-                    nn.ReLU(inplace=True),
-                    nn.AdaptiveAvgPool2d((pool_sz, pool_sz)),  # (4,4) retains more spatial info than (1,1)
-                )
-                self.roi_cnn_fc = nn.Sequential(
-                    nn.Flatten(),
-                    nn.Linear(hcnn * pool_sz * pool_sz, embedding_dim),  # hcnn*16 -> embedding_dim
-                    nn.LayerNorm(embedding_dim),
-                )
-
-                self.basemap_scales_fuse = str(self.model_params.get('basemap_scales_fuse', 'concat_linear')).lower()
-                if len(self.basemap_scales) > 1 and self.basemap_scales_fuse == 'concat_linear':
-                    self.basemap_scale_fuse_proj = nn.Sequential(
-                        nn.Linear(embedding_dim * len(self.basemap_scales), embedding_dim),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(embedding_dim, embedding_dim),
-                        nn.LayerNorm(embedding_dim),
-                    )
-                else:
-                    self.basemap_scale_fuse_proj = None
-
-            else:
-                raise ValueError(f"Unknown basemap_roi_embed: {self.basemap_roi_embed}")
-
-            # Whether to perform initial fusion (inject basemap features into node embeddings)
-            # When disabled, only per-layer injection is used (roi_inject_each_layer)
-            self.use_initial_fusion = bool(self.model_params.get('use_initial_fusion', True))
-            
-            # Learned alpha to control how much basemap feature is injected into each node
-            # use_basemap_gate controls whether to use alpha injection or concat+projection
-            self.use_basemap_gate = bool(self.model_params.get('use_basemap_gate', True))
-            if self.use_initial_fusion:
-                if self.use_basemap_gate:
-                    # Use learnable scalar alpha (same as per-layer injection for consistency)
-                    # tanh bounds the value to [-1, 1], initialized small for stability
-                    self.basemap_alpha = nn.Parameter(torch.tensor(self.roi_inject_init))
-                    self.basemap_fusion_proj = None
-                else:
-                    # No alpha: use concatenation + projection instead of direct addition
-                    # This preserves information from both coord_emb and bm_node
-                    self.basemap_alpha = None
-                    self.basemap_fusion_proj = nn.Sequential(
-                        nn.Linear(embedding_dim * 2, embedding_dim),
-                        nn.LayerNorm(embedding_dim),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(embedding_dim, embedding_dim),
-                        nn.LayerNorm(embedding_dim),
-                    )
-            else:
-                # No initial fusion: basemap features only injected via per-layer mechanism
-                self.basemap_alpha = None
-                self.basemap_fusion_proj = None
-
-            # --- Optional: shared global tokens (coarse map context) ---
-            self.use_global_tokens = bool(self.model_params.get('use_global_tokens', False))
-            self.global_pool_hw = self.model_params.get('global_pool_hw', (96, 96))
-            self.global_grid = self.model_params.get('global_grid', (2, 2))
-            self.global_pool = str(self.model_params.get('global_pool', self.basemap_roi_pool))
-            
-            # Whether to include point channel (node positions) in global tokens
-            # This allows global tokens to "see" the node distribution pattern
-            self.global_use_point_channel = bool(self.model_params.get('global_use_point_channel', False))
-            
-            # Calculate input channels for global CNN/projection
-            # c_bm = basemap channels only; c_global = basemap + optional point channel
-            if self.global_use_point_channel:
-                c_global = c_bm + self.basemap_channel_start  # basemap + point channel(s)
-            else:
-                c_global = c_bm
-            
-            # Separate ROI embed mode for global tokens (default: same as local, or 'cnn')
-            # This allows local to use 'flat' while global uses 'cnn'
-            self.global_roi_embed = str(self.model_params.get('global_roi_embed', self.basemap_roi_embed)).lower()
-            
-            if self.global_roi_embed == 'flat':
-                self.global_patch_ds = int(self.model_params.get('global_patch_ds', getattr(self, 'basemap_roi_ds', 16)))
-            else:
-                self.global_patch_ds = int(self.model_params.get('global_patch_ds', 0))  # unused for stats/cnn
-
-            if self.use_global_tokens:
-                self.global_pos_proj = nn.Sequential(
-                    nn.Linear(2, embedding_dim),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(embedding_dim, embedding_dim),
-                )
-
-                if self.global_roi_embed == 'stats':
-                    mult_g = 2 if self.global_pool == 'mean_max' else 1
-                    in_dim_g = c_global * mult_g  # Use c_global (includes point channel if enabled)
-                    self.basemap_global_proj = nn.Sequential(
-                        nn.Linear(in_dim_g, hidden),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(hidden, embedding_dim),
-                    )
-                elif self.global_roi_embed == 'cnn':
-                    # Check if we should share CNN with local ROI
-                    self.share_local_global_cnn = bool(self.model_params.get('share_local_global_cnn', False))
-                    self.share_local_global_mlp = bool(self.model_params.get('share_local_global_mlp', False))
-                    hcnn_g = int(self.model_params.get('global_roi_cnn_hidden', max(32, embedding_dim // 4)))
-                    self.global_cnn_pool_size = int(self.model_params.get('global_roi_cnn_pool_size', 4))
-                    pool_sz_g = self.global_cnn_pool_size
-                    
-                    # Check if sharing CNN is possible (same input channels and hidden dim)
-                    can_share_cnn = (
-                        self.share_local_global_cnn and 
-                        self.basemap_roi_embed == 'cnn' and
-                        hasattr(self, '_c_local') and 
-                        c_global == self._c_local and
-                        hcnn_g == self._hcnn
-                    )
-                    
-                    # Check if sharing MLP is possible (same pool size and hidden dim)
-                    can_share_mlp = (
-                        self.share_local_global_mlp and
-                        can_share_cnn and  # MLP sharing requires CNN sharing
-                        pool_sz_g == self.roi_cnn_pool_size  # Same pool size
-                    )
-                    
-                    if can_share_cnn:
-                        # Share the CNN conv layers with local ROI
-                        # Note: We share roi_cnn but use separate pool sizes via adaptive pooling
-                        self.global_roi_cnn = None  # Will use self.roi_cnn instead
-                        self._global_share_cnn = True
-                        # Global needs its own adaptive pool if pool size differs
-                        if pool_sz_g != self.roi_cnn_pool_size:
-                            self.global_adaptive_pool = nn.AdaptiveAvgPool2d((pool_sz_g, pool_sz_g))
-                        else:
-                            self.global_adaptive_pool = None
-                    else:
-                        # Separate CNN for global tokens
-                        self._global_share_cnn = False
-                        self.global_roi_cnn = nn.Sequential(
-                            nn.Conv2d(c_global, hcnn_g, kernel_size=3, padding=1),
-                            nn.ReLU(inplace=True),
-                            nn.Conv2d(hcnn_g, hcnn_g, kernel_size=3, stride=2, padding=1),
-                            nn.ReLU(inplace=True),
-                            nn.Conv2d(hcnn_g, hcnn_g, kernel_size=3, stride=2, padding=1),
-                            nn.ReLU(inplace=True),
-                            nn.AdaptiveAvgPool2d((pool_sz_g, pool_sz_g)),
-                        )
-                        if self.share_local_global_cnn and not can_share_cnn:
-                            import warnings
-                            warnings.warn(
-                                f"share_local_global_cnn=True but cannot share: "
-                                f"c_local={getattr(self, '_c_local', 'N/A')}, c_global={c_global}, "
-                                f"hcnn={getattr(self, '_hcnn', 'N/A')}, hcnn_g={hcnn_g}. "
-                                f"Using separate CNNs."
-                            )
-                    
-                    # MLP (FC layer) sharing
-                    if can_share_mlp:
-                        # Share the MLP with local ROI
-                        self.global_roi_cnn_fc = None  # Will use self.roi_cnn_fc instead
-                        self._global_share_mlp = True
-                    else:
-                        # Separate MLP for global tokens
-                        self._global_share_mlp = False
-                        self.global_roi_cnn_fc = nn.Sequential(
-                            nn.Flatten(),
-                            nn.Linear(hcnn_g * pool_sz_g * pool_sz_g, embedding_dim),
-                            nn.LayerNorm(embedding_dim),
-                        )
-                        if self.share_local_global_mlp and not can_share_mlp:
-                            import warnings
-                            warnings.warn(
-                                f"share_local_global_mlp=True but cannot share: "
-                                f"can_share_cnn={can_share_cnn}, "
-                                f"pool_sz_local={getattr(self, 'roi_cnn_pool_size', 'N/A')}, pool_sz_global={pool_sz_g}. "
-                                f"Using separate MLPs."
-                            )
-                elif self.global_roi_embed == 'flat':
-                    # Global uses flat mode: reuse or create separate flat projection
-                    # We'll create a separate one for global to allow different patch sizes
-                    in_dim_flat_g = c_global * self.global_patch_ds * self.global_patch_ds  # c_global instead of c_bm
-                    self.global_roi_flat = nn.Sequential(
-                        nn.Linear(in_dim_flat_g, hidden),
-                        nn.ReLU(inplace=True),
-                        nn.Linear(hidden, embedding_dim),
-                        nn.LayerNorm(embedding_dim),
-                    )
-                else:
-                    self.basemap_global_proj = None
-
-            # ----------------------------------------------------------------
-            # NEW: Position/type embeddings for local ROI tokens when treating
-            # them as independent img-stream tokens (local_roi_as_img_tokens=True)
-            # ----------------------------------------------------------------
-            if self.local_roi_as_img_tokens and self.local_roi_add_pos:
-                # Give each local ROI token its (x,y) position so img-stream tokens are node-aligned
-                # This is crucial for bottleneck fusion to establish node-ROI correspondence
-                self.local_pos_proj = nn.Sequential(
-                    nn.Linear(2, embedding_dim),
-                    nn.ReLU(inplace=True),
-                    nn.Linear(embedding_dim, embedding_dim),
-                )
-            else:
-                self.local_pos_proj = None
-
-            if self.local_roi_as_img_tokens and self.local_roi_add_type:
-                # Distinguish local-ROI tokens vs global-map tokens inside img stream
-                # Helps model learn different interaction patterns for local vs global context
-                self.local_type_embed = nn.Parameter(torch.zeros(1, 1, embedding_dim))
-                self.global_type_embed = nn.Parameter(torch.zeros(1, 1, embedding_dim))
-            else:
-                self.local_type_embed = None
-                self.global_type_embed = None
-
-            # Optional: a light norm helps stabilize early training (esp. RL)
-            if self.local_roi_as_img_tokens:
-                self.local_img_norm = nn.LayerNorm(embedding_dim)
-            else:
-                self.local_img_norm = None
-
         self.layers = nn.ModuleList([EncoderLayer(**model_params) for _ in range(encoder_layer_num - fusion_layer_num)])
         self.layers_img = nn.ModuleList([EncoderLayer(**model_params) for _ in range(encoder_layer_num - fusion_layer_num)])
         self.fusion_layers = nn.ModuleList([EncoderFusionLayer(**model_params) for _ in range(fusion_layer_num)])
         
-        # ------------------------------------------------------------
-        # Per-layer injection of node ROI image tokens into node stream
-        # This ensures image information persists through graph reasoning layers
-        # Uses lightweight residual injection with learnable scalar alpha per layer
-        # ------------------------------------------------------------
         self._num_pre_fusion_layers = int(encoder_layer_num - fusion_layer_num)
-        if self.use_node_basemap and self.roi_inject_each_layer and self._num_pre_fusion_layers > 0:
-            # Learnable scalar per layer (initialized small for stability)
-            self.roi_inject_alpha = nn.Parameter(torch.full((self._num_pre_fusion_layers,), self.roi_inject_init))
-            # Lightweight projection: LayerNorm + Linear for each layer
-            self.roi_inject_proj = nn.ModuleList([
-                nn.Sequential(
-                    nn.LayerNorm(embedding_dim),
-                    nn.Linear(embedding_dim, embedding_dim, bias=True),
-                )
-                for _ in range(self._num_pre_fusion_layers)
-            ])
-        else:
-            self.roi_inject_alpha = None
-            self.roi_inject_proj = None
         
         self.fcp = nn.Parameter(torch.randn(1, self.model_params['bn_num'], embedding_dim))
         self.fcp_img = nn.Parameter(torch.randn(1, self.model_params['bn_img_num'], embedding_dim))
-        # Cache for node-aligned ROI tokens (used by edge head)
-        self.cached_node_roi: Optional[torch.Tensor] = None
-
-        # ================================================================
-        # ROI-Node Fusion Module: Concat + Linear + Residual
-        # ================================================================
-        if self.roi_node_fusion_mode == 'concat_linear_residual':
-            self.roi_node_fusion_proj = nn.Sequential(
-                nn.Linear(embedding_dim * 2, embedding_dim),
-                nn.LayerNorm(embedding_dim),
-            )
-            self.roi_node_fusion_alpha = nn.Parameter(
-                torch.tensor(self.roi_node_fusion_alpha_init)
-            )
-        else:
-            self.roi_node_fusion_proj = None
-            self.roi_node_fusion_alpha = None
-
-    def _sample_basemap_roi(self, basemap: torch.Tensor, coords01: torch.Tensor, k: int = 11,
-                            pool: str = "mean_max") -> torch.Tensor:
-        """Wrapper method that calls the module-level sample_basemap_roi function."""
-        return sample_basemap_roi(basemap, coords01, k=k, pool=pool)
-
-    def _embed_patches_to_token(self, patches: torch.Tensor, ds: Optional[int] = None) -> torch.Tensor:
-        """Embed ROI patches into tokens with richer info than mean/max.
-
-        Args:
-            patches: (B, N, C, H, W)
-            ds: if set and basemap_roi_embed=="flat", adaptively pool patch to (ds,ds) before flattening
-
-        Returns:
-            tokens: (B, N, E)
-        """
-        B, N, C, H, W = patches.shape
-        x = patches.view(B * N, C, H, W)
-
-        if self.basemap_roi_embed == 'flat':
-            # ViT-style: (C,ds,ds) -> flatten -> Linear
-            ds_ = int(ds) if ds is not None else int(getattr(self, 'basemap_roi_ds', min(H, W)))
-            if (H != ds_) or (W != ds_):
-                x = F.adaptive_avg_pool2d(x, output_size=(ds_, ds_))
-            x = x.flatten(1)  # (B*N, C*ds*ds)
-            tok = self.roi_flat(x)  # (B*N, E)
-
-        elif self.basemap_roi_embed == 'cnn':
-            # Small CNN: keep spatial structure then pool
-            tok = self.roi_cnn_fc(self.roi_cnn(x))  # (B*N, E)
-
-        else:
-            raise ValueError(f"_embed_patches_to_token called with basemap_roi_embed={self.basemap_roi_embed}")
-
-        return tok.view(B, N, -1)
-
-    def _build_multiscale_feat(self, basemap, coords01, k=None, pool=None, scales=None):
-        """Build node-aligned basemap representation (either stats features or rich tokens).
-
-        Returns:
-            - stats mode: (B, N, feat_dim * len(scales))
-            - flat/cnn mode: (B, N, E)
-        """
-        k = int(k) if k is not None else int(getattr(self, 'basemap_roi_k', 11))
-        scales = tuple(scales) if scales is not None else tuple(getattr(self, 'basemap_scales', (1,)))
-        boundary_aware = bool(self.model_params.get('basemap_roi_boundary_aware', False))
-
-        if self.basemap_roi_embed == 'stats':
-            pool_ = str(pool) if pool is not None else str(getattr(self, 'basemap_roi_pool', 'mean_max'))
-            feats = []
-            for s in scales:
-                s = int(s)
-                bm = basemap if s == 1 else F.avg_pool2d(basemap, kernel_size=s, stride=s)
-                f = sample_basemap_roi(bm, coords01, k=k, pool=pool_, boundary_aware=boundary_aware)
-                feats.append(f)
-            return torch.cat(feats, dim=-1)
-
-        # Rich patch embedding modes: produce (B,N,E) per scale then fuse
-        tokens = []
-        for s in scales:
-            s = int(s)
-            bm = basemap if s == 1 else F.avg_pool2d(basemap, kernel_size=s, stride=s)
-            patches = sample_basemap_roi(bm, coords01, k=k, pool='none', boundary_aware=boundary_aware)  # (B,N,C,k,k)
-            tok = self._embed_patches_to_token(patches, ds=getattr(self, 'basemap_roi_ds', None))
-            tokens.append(tok)
-
-        if len(tokens) == 1:
-            return tokens[0]
-
-        fuse = str(getattr(self, 'basemap_scales_fuse', 'concat_linear')).lower()
-        if fuse == 'mean':
-            return torch.stack(tokens, dim=0).mean(dim=0)
-
-        # default: concat + projection
-        cat = torch.cat(tokens, dim=-1)  # (B,N,E*len(scales))
-        proj = getattr(self, 'basemap_scale_fuse_proj', None)
-        if proj is not None:
-            return proj(cat)
-        return torch.stack(tokens, dim=0).mean(dim=0)
-
-    def _build_global_tokens(self, basemap: torch.Tensor, basemap_for_global: torch.Tensor = None,
-                             point_channel: torch.Tensor = None) -> torch.Tensor:
-        """Build shared coarse-grid global tokens from basemap.
-
-        This provides global structural context and reduces the "node-island" effect.
-
-        Args:
-            basemap: original basemap (used as fallback if basemap_for_global is None)
-            basemap_for_global: if provided, use this (typically unsmoothed or less smoothed) 
-                                basemap for global tokens to preserve road skeleton/connectivity
-            point_channel: (B, C_point, H, W) node position indicator image (optional)
-                          When global_use_point_channel is True, this will be concatenated with basemap
-
-        Returns:
-            global_tokens: (B, G, E), where G = gh*gw (or empty if disabled)
-        """
-        if not getattr(self, 'use_global_tokens', False):
-            return torch.empty((basemap.size(0), 0, self.model_params['embedding_dim']),
-                               device=basemap.device, dtype=basemap.dtype)
-        
-        # Use separate basemap for global tokens if provided (e.g., unsmoothed to preserve structure)
-        if basemap_for_global is not None:
-            basemap = basemap_for_global
-
-        # Concatenate point channel if enabled (allows global tokens to see node distribution)
-        if getattr(self, 'global_use_point_channel', False) and point_channel is not None:
-            # Ensure point_channel and basemap have matching spatial dimensions
-            if point_channel.shape[2:] != basemap.shape[2:]:
-                point_channel = F.interpolate(point_channel, size=basemap.shape[2:], 
-                                              mode='bilinear', align_corners=False)
-            # Concatenate: basemap (B, C_bm, H, W) + point_channel (B, C_point, H, W) -> (B, C_bm+C_point, H, W)
-            basemap = torch.cat([basemap, point_channel], dim=1)
-
-        ph, pw = self.global_pool_hw
-        pooled = F.adaptive_avg_pool2d(basemap, output_size=(int(ph), int(pw)))  # (B,C,ph,pw)
-
-        B, C, H, W = pooled.shape
-        gh, gw = self.global_grid
-        gh, gw = int(gh), int(gw)
-        # Make divisible by grid
-        patch_h = max(1, H // gh)
-        patch_w = max(1, W // gw)
-        pooled = pooled[:, :, :patch_h * gh, :patch_w * gw]
-
-        # Split into grid patches -> (B, gh*gw, C, patch_h, patch_w)
-        patches = pooled.unfold(2, patch_h, patch_h).unfold(3, patch_w, patch_w)  # (B,C,gh,gw,ph,pw)
-        patches = patches.permute(0, 2, 3, 1, 4, 5).contiguous().view(B, gh * gw, C, patch_h, patch_w)
-
-        # Use global_roi_embed (can differ from local basemap_roi_embed)
-        global_embed_mode = str(getattr(self, 'global_roi_embed', self.basemap_roi_embed)).lower()
-        
-        if global_embed_mode == 'stats':
-            pool_ = str(getattr(self, 'global_pool', 'mean_max'))
-            if pool_ == 'mean':
-                feat = patches.mean(dim=(3, 4))  # (B,G,C)
-            elif pool_ == 'max':
-                feat = patches.amax(dim=(3, 4))  # (B,G,C)
-            elif pool_ == 'mean_max':
-                feat = torch.cat([patches.mean(dim=(3, 4)), patches.amax(dim=(3, 4))], dim=-1)  # (B,G,2C)
-            else:
-                raise ValueError(f"Unknown global_pool: {pool_}")
-            tok = self.basemap_global_proj(feat)  # (B,G,E)
-
-        elif global_embed_mode == 'cnn':
-            # Use CNN (shared with local ROI or separate)
-            B_g, G, C_g, H_g, W_g = patches.shape
-            x = patches.view(B_g * G, C_g, H_g, W_g)
-            
-            if getattr(self, '_global_share_cnn', False):
-                # Shared mode: use local roi_cnn conv layers (without the final adaptive pool)
-                # Apply conv layers manually, then apply global's own adaptive pool
-                for i, layer in enumerate(self.roi_cnn):
-                    if isinstance(layer, nn.AdaptiveAvgPool2d):
-                        # Skip the local adaptive pool, use global's pool size
-                        break
-                    x = layer(x)
-                # Apply global adaptive pool
-                pool_sz_g = self.global_cnn_pool_size
-                if getattr(self, 'global_adaptive_pool', None) is not None:
-                    x = self.global_adaptive_pool(x)
-                else:
-                    x = F.adaptive_avg_pool2d(x, (pool_sz_g, pool_sz_g))
-                # Use shared MLP if available, otherwise use separate global MLP
-                if getattr(self, '_global_share_mlp', False):
-                    tok = self.roi_cnn_fc(x)  # (B*G, E) - shared MLP
-                else:
-                    tok = self.global_roi_cnn_fc(x)  # (B*G, E) - separate MLP
-            else:
-                # Separate CNN mode (also uses separate MLP)
-                tok = self.global_roi_cnn_fc(self.global_roi_cnn(x))  # (B*G, E)
-            
-            tok = tok.view(B_g, G, -1)  # (B, G, E)
-
-        elif global_embed_mode == 'flat':
-            # Use global-specific flat projection
-            B_g, G, C_g, H_g, W_g = patches.shape
-            ds = int(getattr(self, 'global_patch_ds', 16))
-            x = patches.view(B_g * G, C_g, H_g, W_g)
-            if (H_g != ds) or (W_g != ds):
-                x = F.adaptive_avg_pool2d(x, output_size=(ds, ds))
-            x = x.flatten(1)  # (B*G, C*ds*ds)
-            tok = self.global_roi_flat(x)  # (B*G, E)
-            tok = tok.view(B_g, G, -1)  # (B, G, E)
-
-        else:
-            raise ValueError(f"Unknown global_roi_embed: {global_embed_mode}")
-
-        # Add global grid positional embedding
-        device = basemap.device
-        gy, gx = torch.meshgrid(
-            torch.arange(gh, device=device),
-            torch.arange(gw, device=device),
-            indexing='ij'
-        )
-        xy = torch.stack([gy, gx], dim=-1).reshape(1, gh * gw, 2).float()
-        xy[..., 0] = xy[..., 0] / max(1, (gh - 1))
-        xy[..., 1] = xy[..., 1] / max(1, (gw - 1))
-        tok = tok + self.global_pos_proj(xy)
-
-        return tok
 
     def forward(self, data, img, satdino_fmap: Optional[torch.Tensor] = None, distance_matrix: Optional[torch.Tensor] = None):
         """Encode nodes and (optionally) basemap context.
@@ -1936,11 +967,6 @@ class TSP_Encoder(nn.Module):
             satdino_fmap: (B, 384, 14, 14) optional SatDINO feature map
             distance_matrix: (B, N, N) optional road distance matrix for encoder injection (方案B)
 
-        Scheme A (use_node_basemap=True):
-            - Sample basemap/segmentation outputs at node coords (node-aligned semantic feature)
-            - Inject into node tokens with a learned gate
-            - Build a lightweight img-branch token stream from the same sampled features
-            - Skip PatchEmbedding and layers_img
         """
         embedded_input = self.embedding(data)
         
@@ -1984,39 +1010,12 @@ class TSP_Encoder(nn.Module):
             alpha = torch.sigmoid(self.distance_alpha)
             embedded_input = embedded_input + alpha * dist_emb
         
-        # ============ 方案B变体: 在attention score中加距离bias ============
-        # 缓存距离矩阵用于attention bias（如果启用）
-        self._cached_distance_bias = None
-        if self.use_distance_in_attention and distance_matrix is not None:
-            B, N = data.shape[:2]
-            if distance_matrix.dim() == 2:
-                distance_matrix = distance_matrix.unsqueeze(0).expand(B, -1, -1)
-            
-            # 1) bias公式: -β * D (距离越远，attention越低)
-            # 2) 形状: (B, N, N) - 会在multi_head_attention中broadcast到(B, H, N, N)
-            # 3) 对角线处理: 将D_ii设为0（self-attention不加bias）
-            dist_bias = -self.distance_attention_beta * distance_matrix
-            eye_mask = torch.eye(N, device=distance_matrix.device, dtype=torch.bool).unsqueeze(0)  # (1, N, N)
-            dist_bias = dist_bias.masked_fill(eye_mask, 0.0)  # 对角线设为0
-            
-            # 4) 数值尺度控制: 归一化bias，避免把softmax"打死"
-            # 如果bias的std太大，进行缩放
-            bias_std = dist_bias.std()
-            if bias_std > 5.0:  # 如果bias std太大，缩放到合理范围
-                scale_factor = 5.0 / bias_std
-                dist_bias = dist_bias * scale_factor
-            
-            self._cached_distance_bias = dist_bias  # (B, N, N)
-        # Clear cached ROI token and corridor feature map each forward to avoid stale tensors
-        self.cached_node_roi = None
+        # Clear cached corridor feature map each forward to avoid stale tensors
         self.cached_corridor_fmap = None
 
         # ------------------------------------------------------------
         # Build img-branch tokens
         # ------------------------------------------------------------
-        # Initialize roi_token for per-layer injection
-        roi_token = None
-        
         # ============================================================
         # SatDINO token path (preferred when satdino_fmap is provided)
         # - No GT basemap in input
@@ -2078,152 +1077,6 @@ class TSP_Encoder(nn.Module):
             else:
                 self._seg_logits = None
 
-        elif self.use_node_basemap:
-            # Single objective: use objective-0 coords for sampling
-            coords01 = data[..., 0:2]
-
-            # img: (B,C,H,W) from env. Typically:
-            #   img[:, :basemap_channel_start] : point/location canvas (node distribution)
-            #   img[:, basemap_channel_start:] : basemap / road segmentation
-            img_full = img.unsqueeze(1) if img.dim() == 3 else img  # ensure (B,C,H,W)
-
-            point_channel = img_full[:, :self.basemap_channel_start, :, :]  # (B,Cp,H,W)
-            basemap_only = img_full[:, self.basemap_channel_start:, :, :] if img_full.size(1) > self.basemap_channel_start else None
-
-            # Keep raw basemap-only for global tokens (preserve road skeleton/connectivity)
-            basemap_raw = basemap_only if basemap_only is not None else point_channel
-
-            # Optional smoothing to reduce aliasing/noise from segmentation outputs
-            # Apply smoothing ONLY to basemap channels (keep point/location crisp)
-            basemap_smooth = basemap_only
-            if basemap_smooth is not None and self.basemap_smooth_kernel is not None and int(self.basemap_smooth_kernel) > 1:
-                k = int(self.basemap_smooth_kernel)
-                basemap_smooth = F.avg_pool2d(basemap_smooth, kernel_size=k, stride=1, padding=k // 2, count_include_pad=False)
-
-            # Local ROI sampling map: optionally include point/location channel(s)
-            # This allows each node's ROI to "see" nearby node distribution
-            if self.local_use_point_channel:
-                basemap = torch.cat([point_channel, basemap_smooth], dim=1) if basemap_smooth is not None else point_channel
-            else:
-                basemap = basemap_smooth if basemap_smooth is not None else point_channel
-
-            # Prepare basemap for global tokens (separate smoothing, default=1 means no smooth)
-            # Rationale: node ROI benefits from smoothing (suppress alias/noise),
-            # but global tokens need sharp road skeleton/connectivity - smoothing may blur important structure
-            global_smooth_k = int(getattr(self, 'global_smooth_kernel', 1))
-            if global_smooth_k > 1:
-                basemap_for_global = F.avg_pool2d(
-                    basemap_raw, kernel_size=global_smooth_k, stride=1,
-                    padding=global_smooth_k // 2, count_include_pad=False
-                )
-            else:
-                basemap_for_global = basemap_raw
-
-            # (B, N, C_bm)
-            # bm_feat = self._sample_basemap_at_nodes(basemap, coords01)
-            # bm_feat = sample_basemap_roi(
-            #     basemap, coords01,
-            #     k=int(self.model_params.get("basemap_roi_k", 11)),
-            #     pool=str(self.model_params.get("basemap_roi_pool", "mean_max"))
-            # )
-            bm_rep = self._build_multiscale_feat(
-                basemap, coords01,
-                k=self.model_params.get("basemap_roi_k", 11),
-                pool=self.model_params.get("basemap_roi_pool", "mean_max"),
-                scales=self.basemap_scales  # Uses (2,4) by default for larger receptive field
-            )
-
-            # Node injection + img-branch tokens
-            if self.basemap_roi_embed == 'stats':
-                bm_node = self.basemap_node_proj(bm_rep)   # (B,N,E)
-                out_img = self.basemap_token_proj(bm_rep)  # (B,N,E)
-            else:
-                # flat/cnn mode: bm_rep already is (B,N,E)
-                bm_node = bm_rep
-                out_img = bm_rep
-
-            if self.training and self.basemap_dropout_p > 0.0:
-                bm_node = F.dropout(bm_node, p=self.basemap_dropout_p, training=True)
-
-            # Cache node-aligned ROI tokens for downstream modules (e.g., edge head).
-            # This is computed from local ROI sampling, independent of whether we inject it into node stream.
-            self.cached_node_roi = bm_node
-
-            # ------------------------------------------------------------
-            # Option: local ROI is for edge prediction only (no fusion)
-            # ------------------------------------------------------------
-            if not self.local_roi_in_fusion:
-                # Ensure local ROI does not affect node stream at all
-                roi_token = None
-                # Ensure local ROI does not appear in img stream; keep only global tokens (if enabled)
-                out_img = torch.empty((data.size(0), 0, self.model_params['embedding_dim']),
-                                      device=embedded_input.device, dtype=embedded_input.dtype)
-                # NOTE: we still allow global tokens below to be appended to out_img.
-            else:
-
-                # ----------------------------------------------------------------
-                # Two fusion modes based on local_roi_as_img_tokens
-                # ----------------------------------------------------------------
-                if self.local_roi_as_img_tokens:
-                    # Mode A: Local ROI as independent img-stream tokens
-                    roi_token = None  # Disable per-layer injection (handled via bottleneck fusion instead)
-
-                    # Add node-aligned position embedding to local tokens
-                    if self.local_pos_proj is not None:
-                        out_img = out_img + self.local_pos_proj(coords01)
-
-                    # Add type embedding to distinguish local vs global tokens
-                    if self.local_type_embed is not None:
-                        out_img = out_img + self.local_type_embed
-
-                    # LayerNorm for stability
-                    if self.local_img_norm is not None:
-                        out_img = self.local_img_norm(out_img)
-
-                    # Dropout for img tokens (local ROI tokens)
-                    if self.training and self.basemap_dropout_p > 0.0:
-                        out_img = F.dropout(out_img, p=self.basemap_dropout_p, training=True)
-
-                else:
-                    # Mode B: Injection-based fusion (legacy)
-                    roi_token = bm_node  # Enable per-layer injection
-
-                    # Inject basemap features into node embeddings (initial fusion)
-                    if self.use_initial_fusion:
-                        if self.use_basemap_gate and self.basemap_alpha is not None:
-                            alpha = torch.tanh(self.basemap_alpha)
-                            embedded_input = embedded_input + alpha * bm_node
-                        else:
-                            fused = torch.cat([embedded_input, bm_node], dim=-1)  # (B, N, 2E)
-                            embedded_input = self.basemap_fusion_proj(fused)       # (B, N, E)
-
-                    if self.training and self.basemap_dropout_p > 0.0:
-                        out_img = F.dropout(out_img, p=self.basemap_dropout_p, training=True)
-
-            # ----------------------------------------------------------------
-            # Optional shared global tokens (append to img-branch stream)
-            # Use basemap_for_global (unsmoothed or less smoothed) to preserve road structure
-            # ----------------------------------------------------------------
-            if getattr(self, 'use_global_tokens', False):
-                # Extract point channel if enabled (node position indicator image)
-                point_channel_for_global = None
-                if getattr(self, 'global_use_point_channel', False):
-                    # img original input: (B, C, H, W), channel 0:basemap_channel_start is point channel
-                    img_full_g = img.unsqueeze(1) if img.dim() == 3 else img
-                    point_channel_for_global = img_full_g[:, :self.basemap_channel_start, :, :]  # (B, C_point, H, W)
-                
-                global_tok = self._build_global_tokens(
-                    basemap, 
-                    basemap_for_global=basemap_for_global,
-                    point_channel=point_channel_for_global
-                )  # (B,G,E)
-                if global_tok.numel() > 0:
-                    # Add type embedding for global tokens (if in new mode)
-                    if self.local_roi_as_img_tokens and self.global_type_embed is not None:
-                        global_tok = global_tok + self.global_type_embed
-                    if self.training and self.basemap_dropout_p > 0.0:
-                        global_tok = F.dropout(global_tok, p=self.basemap_dropout_p, training=True)
-                    out_img = torch.cat([out_img, global_tok], dim=1)
         else:
             # Original path: full patch embedding + img transformer
             out_img = self.embedding_patch(img)
@@ -2233,42 +1086,10 @@ class TSP_Encoder(nn.Module):
         # Encode node tokens (and optionally img tokens)
         # ------------------------------------------------------------
         out = embedded_input
-        # 获取距离bias（如果启用）
-        distance_bias = getattr(self, '_cached_distance_bias', None)
         for i in range(self.model_params['encoder_layer_num'] - self.model_params['fusion_layer_num']):
-            out = self.layers[i](out, distance_bias=distance_bias)
-            
-            # Per-layer injection of node ROI image token into node stream (pre-fusion)
-            # This ensures image information persists through graph reasoning layers
-            # Uses lightweight residual with tanh-bounded alpha for stability
-            if self.use_node_basemap and self.roi_inject_alpha is not None and roi_token is not None:
-                alpha = torch.tanh(self.roi_inject_alpha[i])  # tanh bounded for stability
-                out = out + alpha * self.roi_inject_proj[i](roi_token)
-
-            # Run image-branch transformer layers even in node-basemap scheme
-            # so that global image tokens are feature-extracted before fusion.
-            if ((not self.use_node_basemap) or self.use_img_layers_when_node_basemap) and out_img.size(1) > 0:
+            out = self.layers[i](out)
+            if out_img.size(1) > 0:
                 out_img = self.layers_img[i](out_img)
-
-        # ------------------------------------------------------------
-        # ROI-Node Fusion: Concat + Linear + Residual
-        # Applied AFTER pre-fusion self-attention, BEFORE fusion layers.
-        # This makes node features "road-network aware" before cross-modal fusion.
-        # ------------------------------------------------------------
-        if self.roi_node_fusion_mode == 'concat_linear_residual' and self.cached_node_roi is not None:
-            # Choose ROI source: refined (out_img[:,:N]) or original (cached_node_roi)
-            node_count = data.size(1)  # N
-            if self.roi_node_fusion_use_refined and out_img.size(1) >= node_count:
-                # Use refined ROI tokens from img stream (local ROI tokens are the first N)
-                roi_feat = out_img[:, :node_count, :]  # (B, N, E)
-            else:
-                # Use original cached_node_roi (before img layers refine)
-                roi_feat = self.cached_node_roi  # (B, N, E)
-            
-            fused_input = torch.cat([out, roi_feat], dim=-1)  # (B, N, 2E)
-            proj_out = self.roi_node_fusion_proj(fused_input)  # (B, N, E)
-            alpha = torch.sigmoid(self.roi_node_fusion_alpha)  # bounded [0, 1]
-            out = out + alpha * proj_out
 
         # ------------------------------------------------------------
         # Fusion
@@ -2356,11 +1177,10 @@ class EncoderLayer(nn.Module):
         self.feedForward = Feed_Forward_Module(**model_params)
         self.addAndNormalization2 = Add_And_Normalization_Module(**model_params)
 
-    def forward(self, input1, distance_bias=None):
+    def forward(self, input1):
         """
         Args:
             input1: (B, N, E) input embeddings
-            distance_bias: (B, N, N) optional distance matrix bias for attention
         """
         head_num = self.model_params['head_num']
 
@@ -2368,7 +1188,7 @@ class EncoderLayer(nn.Module):
         k = reshape_by_heads(self.Wk(input1), head_num=head_num)
         v = reshape_by_heads(self.Wv(input1), head_num=head_num)
 
-        out_concat = multi_head_attention(q, k, v, distance_bias=distance_bias)
+        out_concat = multi_head_attention(q, k, v)
         multi_head_out = self.multi_head_combine(out_concat)
 
         out1 = self.addAndNormalization1(input1, multi_head_out)
@@ -2452,9 +1272,6 @@ class TSP_Decoder(nn.Module):
         head_num = self.model_params['head_num']
         qkv_dim = self.model_params['qkv_dim']
 
-        # Track whether we're using node-level basemap (affects image token count)
-        self.use_node_basemap = bool(self.model_params.get('use_node_basemap', False))
-        
         # Ablation: Use mean pooling of node embeddings as global context
         self.use_mean_pool_global_context = bool(self.model_params.get('use_mean_pool_global_context', False))
 
@@ -2500,14 +1317,10 @@ class TSP_Decoder(nn.Module):
         total_tokens = int(encoded_nodes.shape[1])
 
         if node_size is None:
-            if self.use_node_basemap:
-                # Backward-compat fallback (works only when img tokens == node tokens and no extra globals)
-                node_size = total_tokens // 2
-            else:
-                num_patches = (self.model_params['img_size'] // self.model_params['patch_size']) * (
-                    self.model_params['img_size'] // self.model_params['patch_size']
-                )
-                node_size = total_tokens - num_patches
+            num_patches = (self.model_params['img_size'] // self.model_params['patch_size']) * (
+                self.model_params['img_size'] // self.model_params['patch_size']
+            )
+            node_size = total_tokens - num_patches
 
         self.node_size = int(node_size)
         self.num_img_tokens = int(total_tokens - self.node_size)
@@ -2556,17 +1369,14 @@ class TSP_Decoder(nn.Module):
             pomo_size = q.size(2)
             q = q + self.graph_q.expand(-1, -1, pomo_size, -1)
 
-        # Number of non-node tokens appended after nodes (patch tokens / node ROIs / global tokens)
+        # Number of non-node tokens appended after nodes (patch tokens / global tokens)
         # Note: num_img_tokens=0 is valid when use_mean_pool_global_context=True (no img tokens in K/V)
         num_img_tokens = int(getattr(self, 'num_img_tokens', -1))
         if num_img_tokens < 0:
             # Fallback (should not happen if set_kv() was called correctly)
-            if self.use_node_basemap:
-                num_img_tokens = ninf_mask.shape[2]
-            else:
-                num_img_tokens = (self.model_params['img_size'] // self.model_params['patch_size']) * (
-                    self.model_params['img_size'] // self.model_params['patch_size']
-                )
+            num_img_tokens = (self.model_params['img_size'] // self.model_params['patch_size']) * (
+                self.model_params['img_size'] // self.model_params['patch_size']
+            )
         zeros = torch.zeros(
             ninf_mask.shape[0], ninf_mask.shape[1], num_img_tokens,
             device=ninf_mask.device, dtype=ninf_mask.dtype
@@ -2612,15 +1422,14 @@ def reshape_by_heads(qkv, head_num):
     return q_transposed
 
 
-def multi_head_attention(q, k, v, rank2_ninf_mask=None, rank3_ninf_mask=None, distance_bias=None):
+def multi_head_attention(q, k, v, rank2_ninf_mask=None, rank3_ninf_mask=None):
     """
-    Multi-head attention with optional distance bias.
+    Multi-head attention.
     
     Args:
         q, k, v: (B, H, N, d) query, key, value tensors
         rank2_ninf_mask: (B, N) or (B, input_s) mask
         rank3_ninf_mask: (B, N, input_s) mask
-        distance_bias: (B, N, N) optional distance matrix bias to add to attention scores
     """
     batch_s = q.size(0)
     head_num = q.size(1)
@@ -2631,12 +1440,6 @@ def multi_head_attention(q, k, v, rank2_ninf_mask=None, rank3_ninf_mask=None, di
 
     score = torch.matmul(q, k.transpose(2, 3))
     score_scaled = score / torch.sqrt(torch.tensor(key_dim, dtype=torch.float, device=score.device))
-
-    # Add distance bias if provided: -β * D (distance越远，attention越低)
-    if distance_bias is not None:
-        # distance_bias: (B, N, N) -> broadcast to (B, H, N, N)
-        distance_bias_expanded = distance_bias[:, None, :, :]  # (B, 1, N, N)
-        score_scaled = score_scaled + distance_bias_expanded
 
     if rank2_ninf_mask is not None:
         score_scaled = score_scaled + rank2_ninf_mask[:, None, None, :].expand(batch_s, head_num, n, input_s)

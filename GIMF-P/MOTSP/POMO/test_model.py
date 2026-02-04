@@ -6,9 +6,6 @@ Usage:
     # 测试单个模型 (自动使用默认参数)
     python test_model.py --checkpoint path/to/checkpoint.pt
     
-    # 指定配置测试
-    python test_model.py --checkpoint path/to/checkpoint.pt --config basemap
-    
     # 指定测试区域
     python test_model.py --checkpoint path/to/checkpoint.pt --regions hangzhou,shanghai
 """
@@ -81,186 +78,17 @@ DEFAULT_CONFIG = {
 
 # 模型配置
 MODEL_CONFIGS = {
-    # Baseline: 无 basemap
-    # Baseline 配置 (无basemap)
-    # 与 train_n20_single_obj_baseline.sh 参数保持一致 (20260122 模型, adaptive_patch_size=1)
-    # 注意: adaptive_patch_size 会自动计算 patch_size=42 (target_patches_per_dim=6, img_size=252)
-    'no_basemap': {
-        'name': 'No Basemap (黑点白底 1x1 baseline)',
+    # 默认配置 (Points only with SatDINO)
+    'default': {
+        'name': 'Default (Points + SatDINO)',
         'use_basemap': False,
         'in_channels': 1,
-        'point_style': 'black_on_white',
-        'point_dilation': '1x1',
-        'basemap_normalize': 'none',
-        'basemap_norm_clip': None,
+        'point_style': 'white_on_black',
+        'point_dilation': '3x3',
         'use_edge_head': False,
         'use_edge_bias': False,
         'patch_size': 42,  # adaptive: 252 / 6 = 42
-        'pixel_density': 56,  # 与 basemap 模型一致
-        # 以下模块全部禁用
-        'use_node_basemap': False,
-        'use_global_tokens': False,
-        'use_basemap_gate': False,
-    },
-    # With basemap: 白点黑底 + 3x3膨胀 + zscore + Node ROI + Global Tokens
-    # 与 train_n20_single_obj.sh 参数保持一致 (20260122 模型, adaptive_patch_size=1)
-    # 注意: adaptive_patch_size 会自动计算 patch_size=42 (target_patches_per_dim=6, img_size=252)
-    'basemap': {
-        'name': 'Basemap (白点黑底 3x3 + Node ROI + Global Tokens)',
-        'use_basemap': True,
-        'in_channels': 2,
-        'point_style': 'white_on_black',
-        'point_dilation': '3x3',
-        'basemap_normalize': 'zscore',
-        'basemap_norm_clip': 3.0,
-        'use_edge_head': True,
-        'use_edge_bias': False,
-        'patch_size': 42,  # adaptive: 252 / 6 = 42
         'pixel_density': 56,
-        # Node Basemap (方案A) 参数 - 与 train_n20_single_obj.sh 一致
-        'use_node_basemap': True,
-        'basemap_roi_embed': 'cnn',
-        'basemap_roi_k': 43,
-        'basemap_roi_ds': 16,
-        'basemap_scales': (1, 2),
-        'basemap_scales_fuse': 'concat_linear',
-        'basemap_roi_cnn_pool_size': 4,
-        'basemap_node_hidden_dim': 128,
-        'use_basemap_gate': True,
-        # Global Tokens (方案B) 参数 - 与 train_n20_single_obj.sh 一致
-        'use_global_tokens': True,
-        'global_pool_hw': (144, 144),
-        'global_grid': (3, 3),
-        'global_patch_ds': 16,
-        'global_pool': 'mean_max',
-        'global_roi_embed': 'cnn',
-        'global_roi_cnn_pool_size': 4,
-        'global_use_point_channel': True,
-        # 通用 basemap 参数
-        'basemap_channel_start': 1,
-        'basemap_dropout_p': 0.0,
-        'basemap_smooth_kernel': 3,
-        'global_smooth_kernel': 3,
-    },
-    # Gate消融实验 with_gate: 启用门控机制 (20260122训练的模型)
-    'with_gate': {
-        'name': 'With Gate (Node Basemap + Global Tokens)',
-        'use_basemap': True,
-        'in_channels': 2,
-        'point_style': 'white_on_black',
-        'point_dilation': '3x3',
-        'basemap_normalize': 'zscore',
-        'basemap_norm_clip': 3.0,
-        'use_edge_head': True,
-        'use_edge_bias': False,
-        'patch_size': 42,  # 从训练日志: img_size=252, 实际使用42
-        'pixel_density': 56,
-        # Node Basemap (方案A) 参数
-        'use_node_basemap': True,
-        'basemap_roi_embed': 'cnn',
-        'basemap_roi_k': 43,
-        'basemap_roi_ds': 16,
-        'basemap_scales': (1, 2),
-        'basemap_scales_fuse': 'concat_linear',
-        'basemap_roi_cnn_pool_size': 4,
-        'basemap_node_hidden_dim': 128,
-        'use_basemap_gate': True,  # 关键: 启用门控
-        # Global Tokens (方案B) 参数
-        'use_global_tokens': True,
-        'global_pool_hw': (144, 144),
-        'global_grid': (3, 3),
-        'global_patch_ds': 16,
-        'global_pool': 'mean_max',
-        'global_roi_embed': 'cnn',
-        'global_roi_cnn_pool_size': 4,
-        'global_use_point_channel': True,  # 让global tokens看到节点分布
-        # 通用 basemap 参数
-        'basemap_channel_start': 1,
-        'basemap_dropout_p': 0.0,
-        'basemap_smooth_kernel': 3,
-        'global_smooth_kernel': 3,
-    },
-    # Gate消融实验 without_gate: 禁用门控机制
-    'without_gate': {
-        'name': 'Without Gate (Direct Addition)',
-        'use_basemap': True,
-        'in_channels': 2,
-        'point_style': 'white_on_black',
-        'point_dilation': '3x3',
-        'basemap_normalize': 'zscore',
-        'basemap_norm_clip': 3.0,
-        'use_edge_head': True,
-        'use_edge_bias': False,
-        'patch_size': 42,
-        'pixel_density': 56,
-        # Node Basemap (方案A) 参数
-        'use_node_basemap': True,
-        'basemap_roi_embed': 'cnn',
-        'basemap_roi_k': 43,
-        'basemap_roi_ds': 16,
-        'basemap_scales': (1, 2),
-        'basemap_scales_fuse': 'concat_linear',
-        'basemap_roi_cnn_pool_size': 4,
-        'basemap_node_hidden_dim': 128,
-        'use_basemap_gate': False,  # 关键: 禁用门控
-        # Global Tokens (方案B) 参数
-        'use_global_tokens': True,
-        'global_pool_hw': (144, 144),
-        'global_grid': (3, 3),
-        'global_patch_ds': 16,
-        'global_pool': 'mean_max',
-        'global_roi_embed': 'cnn',
-        'global_roi_cnn_pool_size': 4,
-        'global_use_point_channel': True,  # 让global tokens看到节点分布
-        # 通用 basemap 参数
-        'basemap_channel_start': 1,
-        'basemap_dropout_p': 0.0,
-        'basemap_smooth_kernel': 3,
-        'global_smooth_kernel': 3,
-    },
-    # 20260123 模型: scale(2,4) + pretrain50 + rank10.0 + roi_inject_each_layer
-    # 与 with_gate 类似，但 basemap_scales 不同，且增加了 roi_inject_each_layer 等增强融合参数
-    'scale24_pretrain50': {
-        'name': 'Scale(2,4) + Pretrain50 + Rank10 (20260123 Model)',
-        'use_basemap': True,
-        'in_channels': 2,
-        'point_style': 'white_on_black',
-        'point_dilation': '3x3',
-        'basemap_normalize': 'zscore',
-        'basemap_norm_clip': 3.0,
-        'use_edge_head': True,
-        'use_edge_bias': False,
-        'patch_size': 42,
-        'pixel_density': 56,
-        # Node Basemap (方案A) 参数 - 与 20260123 训练一致
-        'use_node_basemap': True,
-        'basemap_roi_embed': 'cnn',
-        'basemap_roi_k': 43,
-        'basemap_roi_ds': 16,
-        'basemap_scales': (2, 4),  # 关键: 与 20260122 模型不同
-        'basemap_scales_fuse': 'concat_linear',
-        'basemap_roi_cnn_pool_size': 4,
-        'basemap_node_hidden_dim': 128,
-        'use_basemap_gate': True,
-        # Global Tokens (方案B) 参数
-        'use_global_tokens': True,
-        'global_pool_hw': (144, 144),
-        'global_grid': (3, 3),
-        'global_patch_ds': 16,
-        'global_pool': 'mean_max',
-        'global_roi_embed': 'cnn',
-        'global_roi_cnn_pool_size': 4,
-        'global_use_point_channel': True,
-        # 通用 basemap 参数
-        'basemap_channel_start': 1,
-        'basemap_dropout_p': 0.0,
-        'basemap_smooth_kernel': 3,
-        'global_smooth_kernel': 3,
-        # 增强融合参数 (20260123 新增)
-        'local_use_point_channel': True,
-        'use_img_layers_when_node_basemap': True,
-        'roi_inject_each_layer': True,
-        'roi_inject_init': 0.1,
     },
 }
 
@@ -321,9 +149,8 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
             npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_all_*.npz'))
-            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
-            if not npz_files or not basemap_files:
+            if not npz_files:
                 continue
             
             parts = folder_name.split('_')
@@ -333,7 +160,7 @@ def build_datasets_from_regions(dataset_root, regions, folder_indices):
             datasets.append({
                 'name': f'{region_name}_{loc_name}',
                 'npz_path': npz_files[0],
-                'basemap_path': basemap_files[0],
+                'basemap_path': None,  # Basemap disabled
                 'region': region_coord,
             })
     
@@ -386,7 +213,6 @@ def load_test_data(datasets_list):
         source_data[name] = {
             'matched_node_norm': src_data['matched_node_norm'][sample_indices],
             'undirected_dist_norm': src_data['undirected_dist_norm'][sample_indices],
-            'basemap_path': ds.get('basemap_path'),
         }
     
     return optimal_data, source_data
@@ -403,7 +229,7 @@ def get_params(config):
         'problem_size': problem_size,
         'pomo_size': DEFAULT_CONFIG['pomo_size'],
         'num_objectives': DEFAULT_CONFIG['num_objectives'],
-        'use_basemap': config['use_basemap'],
+        'use_basemap': False,  # Basemap disabled
         'point_style': config['point_style'],
         'point_dilation': config['point_dilation'],
         'use_custom_dataset': True,
@@ -412,8 +238,6 @@ def get_params(config):
         'img_size': img_size,
         'patch_size': patch_size,
         'in_channels': config['in_channels'],
-        'basemap_normalize': config['basemap_normalize'],
-        'basemap_norm_clip': config['basemap_norm_clip'],
     }
     
     model_params = {
@@ -441,49 +265,6 @@ def get_params(config):
         'edge_bias_alpha': 1.0,
         'edge_bias_clip': 5.0,
     }
-    
-    # ================================================================
-    # Node Basemap (方案A) 参数 - 用于 with_gate / without_gate 配置
-    # ================================================================
-    if config.get('use_node_basemap', False):
-        model_params['use_node_basemap'] = True
-        model_params['basemap_roi_embed'] = config.get('basemap_roi_embed', 'cnn')
-        model_params['basemap_roi_k'] = config.get('basemap_roi_k', 43)
-        model_params['basemap_roi_ds'] = config.get('basemap_roi_ds', 16)
-        model_params['basemap_scales'] = config.get('basemap_scales', (1, 2))
-        model_params['basemap_scales_fuse'] = config.get('basemap_scales_fuse', 'concat_linear')
-        model_params['basemap_roi_cnn_pool_size'] = config.get('basemap_roi_cnn_pool_size', 4)
-        model_params['basemap_node_hidden_dim'] = config.get('basemap_node_hidden_dim', 128)
-        model_params['use_basemap_gate'] = config.get('use_basemap_gate', True)
-        model_params['basemap_channel_start'] = config.get('basemap_channel_start', 1)
-        model_params['basemap_dropout_p'] = config.get('basemap_dropout_p', 0.0)
-        model_params['basemap_smooth_kernel'] = config.get('basemap_smooth_kernel', 3)
-    
-    # ================================================================
-    # Global Tokens (方案B) 参数
-    # ================================================================
-    if config.get('use_global_tokens', False):
-        model_params['use_global_tokens'] = True
-        model_params['global_pool_hw'] = config.get('global_pool_hw', (144, 144))
-        model_params['global_grid'] = config.get('global_grid', (3, 3))
-        model_params['global_patch_ds'] = config.get('global_patch_ds', 16)
-        model_params['global_pool'] = config.get('global_pool', 'mean_max')
-        model_params['global_roi_embed'] = config.get('global_roi_embed', 'cnn')
-        model_params['global_roi_cnn_pool_size'] = config.get('global_roi_cnn_pool_size', 4)
-        model_params['global_smooth_kernel'] = config.get('global_smooth_kernel', 3)
-        model_params['global_use_point_channel'] = config.get('global_use_point_channel', True)
-    
-    # ================================================================
-    # 增强融合参数 (20260123 新增)
-    # ================================================================
-    if config.get('local_use_point_channel') is not None:
-        model_params['local_use_point_channel'] = config.get('local_use_point_channel', True)
-    if config.get('use_img_layers_when_node_basemap') is not None:
-        model_params['use_img_layers_when_node_basemap'] = config.get('use_img_layers_when_node_basemap', True)
-    if config.get('roi_inject_each_layer') is not None:
-        model_params['roi_inject_each_layer'] = config.get('roi_inject_each_layer', True)
-    if config.get('roi_inject_init') is not None:
-        model_params['roi_inject_init'] = config.get('roi_inject_init', 0.1)
     
     return env_params, model_params
 
@@ -585,7 +366,7 @@ def compute_estimated_tour_distance(selected_node_list, edge_pred, euclid_dist_m
     return tour_scores
 
 
-def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basemap, device, 
+def evaluate_model(model, env, optimal_data, source_data, batch_size, device, 
                    selection_method='real_distance'):
     """
     评估模型性能
@@ -596,7 +377,6 @@ def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basema
         optimal_data: 最优解数据
         source_data: 源数据
         batch_size: 批次大小
-        use_basemap: 是否使用basemap
         device: 设备
         selection_method: POMO解的选择方法
             - 'real_distance': 使用真实路网距离选择最佳解 (默认，需要知道真实距离)
@@ -635,15 +415,13 @@ def evaluate_model(model, env, optimal_data, source_data, batch_size, use_basema
                 problems = torch.from_numpy(src['matched_node_norm'][batch_indices]).float().to(device)
                 dist_matrix = torch.from_numpy(src['undirected_dist_norm'][batch_indices]).float().to(device)
                 opt_dist = opt['optimal_distances_norm'][batch_indices]
-                basemap_path = src['basemap_path'] if use_basemap else None
                 
                 # 计算欧式距离矩阵 (用于 estimated 选择方法)
                 euclid_dist_matrix = compute_euclidean_distance_matrix(problems) if selection_method == 'estimated' else None
                 
                 env.load_problems(actual_batch_size, problems=problems, 
                                   distance_matrix=dist_matrix, 
-                                  euclid_distance_matrix=euclid_dist_matrix,
-                                  basemap_path=basemap_path)
+                                  euclid_distance_matrix=euclid_dist_matrix)
                 
                 pref = torch.tensor([1.0]).float().to(device)
                 reset_state, _, _ = env.reset()
@@ -854,9 +632,8 @@ def build_datasets_with_split(dataset_root, regions, split_info, split_type='all
             npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_train_*.npz'))
             if not npz_files:
                 npz_files = glob.glob(os.path.join(subfolder, 'distance_dataset_all_*.npz'))
-            basemap_files = glob.glob(os.path.join(subfolder, 'mask_prob_*.tif'))
             
-            if not npz_files or not basemap_files:
+            if not npz_files:
                 continue
             
             parts = folder_name.split('_')
@@ -865,7 +642,7 @@ def build_datasets_with_split(dataset_root, regions, split_info, split_type='all
             datasets.append({
                 'name': f'{region_name}_{loc_name}',
                 'npz_path': npz_files[0],
-                'basemap_path': basemap_files[0],
+                'basemap_path': None,  # Basemap disabled
                 'region': region_coord,
                 'folder_idx': folder_idx,
             })
@@ -964,9 +741,9 @@ def main():
     
     # 核心参数
     parser.add_argument('--checkpoint', type=str, required=True, help='Model checkpoint path')
-    parser.add_argument('--config', type=str, default=None, 
-                        choices=['no_basemap', 'basemap', 'with_gate', 'without_gate', 'scale24_pretrain50'],
-                        help='Model config (auto-detect if not specified): no_basemap, basemap, with_gate, without_gate, scale24_pretrain50')
+    parser.add_argument('--config', type=str, default='default', 
+                        choices=['default'],
+                        help='Model config (default: default)')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device (-1 for CPU)')
     
     # 数据集参数 (使用默认值)
@@ -997,24 +774,8 @@ def main():
     
     args = parser.parse_args()
     
-    # 自动检测配置
+    # 使用默认配置
     config_name = args.config
-    if config_name is None:
-        checkpoint_lower = args.checkpoint.lower()
-        if 'no_basemap' in checkpoint_lower:
-            config_name = 'no_basemap'
-        elif 'without_gate' in checkpoint_lower:
-            config_name = 'without_gate'
-        elif 'pretrain50ep' in checkpoint_lower or 'rank10.0' in checkpoint_lower:
-            # 20260123 模型: scale(2,4) + pretrain50 + rank10.0
-            config_name = 'scale24_pretrain50'
-        elif 'with_gate' in checkpoint_lower or 'aux_rank' in checkpoint_lower:
-            # aux_rank 是 20260122 with_gate 模型的标志
-            config_name = 'with_gate'
-        else:
-            config_name = 'basemap'
-        print(f"Auto-detected config: {config_name}")
-    
     config = MODEL_CONFIGS[config_name]
     
     # 设置设备
@@ -1034,7 +795,6 @@ def main():
     print(f"{'='*60}")
     print(f"Checkpoint: {args.checkpoint}")
     print(f"Config: {config['name']}")
-    print(f"  use_basemap: {config['use_basemap']}")
     print(f"  point_style: {config['point_style']}")
     print(f"  patch_size: {config['patch_size']}, pixel_density: {config['pixel_density']}")
     print(f"Regions: {args.regions}")
@@ -1104,7 +864,7 @@ def main():
     # 评估
     print("\nEvaluating...")
     results = evaluate_model(model, env, optimal_data, source_data, 
-                             args.batch_size, config['use_basemap'], device,
+                             args.batch_size, device,
                              selection_method=args.selection)
     
     # 打印结果
